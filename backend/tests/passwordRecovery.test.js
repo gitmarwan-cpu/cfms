@@ -8,6 +8,7 @@ const {
   issuePasswordResetToken,
   resetPasswordWithToken,
 } = require('../src/services/passwordRecoveryService');
+const emailService = require('../src/services/emailService');
 const { createUserWithRole, getDefaultOrg } = require('./setup');
 
 const uniqueEmail = (label) => `${label}.${Date.now()}.${Math.random().toString(36).slice(2)}@cfms.local`;
@@ -25,17 +26,22 @@ describe('Password recovery foundation', () => {
   });
 
   it('returns the same generic response for existing and nonexistent emails', async () => {
-    const existing = await request(app)
-      .post('/api/auth/forgot-password')
-      .send({ email: user.email });
-    const missing = await request(app)
-      .post('/api/auth/forgot-password')
-      .send({ email: uniqueEmail('missing') });
+    const sendEmailSpy = jest.spyOn(emailService, 'sendPasswordResetEmail').mockResolvedValue({ accepted: true });
+    try {
+      const existing = await request(app)
+        .post('/api/auth/forgot-password')
+        .send({ email: user.email });
+      const missing = await request(app)
+        .post('/api/auth/forgot-password')
+        .send({ email: uniqueEmail('missing') });
 
-    expect(existing.status).toBe(200);
-    expect(missing.status).toBe(200);
-    expect(existing.body).toEqual(missing.body);
-    expect(existing.body).not.toHaveProperty('token');
+      expect(existing.status).toBe(200);
+      expect(missing.status).toBe(200);
+      expect(existing.body).toEqual(missing.body);
+      expect(existing.body).not.toHaveProperty('token');
+    } finally {
+      sendEmailSpy.mockRestore();
+    }
   });
 
   it('stores only a hash of a high-entropy reset token', async () => {

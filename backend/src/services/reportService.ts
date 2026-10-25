@@ -1,15 +1,23 @@
 import { Prisma } from '@prisma/client';
 import prisma from '../prisma/client';
+import ApiError from '../utils/ApiError';
 
 export interface ComplaintReportFilters {
   from?: string;
   to?: string;
 }
 
+const isRealIsoDate = (value: string): boolean => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [year, month, day] = value.split('-').map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+};
+
 const parseDate = (value: string | undefined, endOfDay = false): Date | undefined => {
   if (!value) return undefined;
-  const date = new Date(`${value}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}Z`);
-  return Number.isNaN(date.getTime()) ? undefined : date;
+  if (!isRealIsoDate(value)) throw new ApiError(400, 'تاريخ التقرير غير صالح');
+  return new Date(`${value}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}Z`);
 };
 
 const toIsoDate = (value: Date | undefined): string | null => (value ? value.toISOString() : null);
@@ -17,6 +25,9 @@ const toIsoDate = (value: Date | undefined): string | null => (value ? value.toI
 export const getComplaintSummary = async (organizationId: number, filters: ComplaintReportFilters = {}) => {
   const from = parseDate(filters.from);
   const to = parseDate(filters.to, true);
+  if (from && to && from.getTime() > to.getTime()) {
+    throw new ApiError(400, 'تاريخ النهاية يجب أن يكون في يوم البداية أو بعده');
+  }
   const createDate: Prisma.DateTimeFilter = {};
   if (from) createDate.gte = from;
   if (to) createDate.lte = to;
@@ -26,7 +37,7 @@ export const getComplaintSummary = async (organizationId: number, filters: Compl
     ...(Object.keys(createDate).length ? { create_date: createDate } : {}),
   };
 
-  const [total, assigned, sensitive, statusGroups, categoryGroups, monthRows] = await Promise.all([
+  const [total, assigned, assignedToUser, assignedToOrganization, sensitive, statusGroups, categoryGroups, monthRows] = await Promise.all([
     prisma.complaints.count({ where }),
     prisma.complaints.count({
       where: {
@@ -37,6 +48,8 @@ export const getComplaintSummary = async (organizationId: number, filters: Compl
         ],
       },
     }),
+    prisma.complaints.count({ where: { ...where, assigned_to_user_id: { not: null } } }),
+    prisma.complaints.count({ where: { ...where, assigned_to_organization_id: { not: null } } }),
     prisma.complaints.count({ where: { ...where, is_sensitive: true } }),
     prisma.complaints.groupBy({ by: ['status'], where, _count: { _all: true } }),
     prisma.complaints.groupBy({ by: ['category_item_id'], where, _count: { _all: true } }),
@@ -62,7 +75,7 @@ export const getComplaintSummary = async (organizationId: number, filters: Compl
 
   return {
     period: { from: toIsoDate(from), to: toIsoDate(to) },
-    summary: { total, assigned, unassigned: total - assigned, sensitive },
+    summary: { total, assigned, assignedToUser, assignedToOrganization, unassigned: total - assigned, sensitive },
     byStatus: statusGroups.map((group) => ({ status: group.status, total: group._count._all })),
     byCategory: categoryGroups.map((group) => {
       const category = categoryById.get(group.category_item_id);

@@ -5,6 +5,7 @@ require('./setup');
 const request = require('supertest');
 const { default: app } = require('../src/app');
 const { createUserWithRole, createOrganization, getSeedGovernorateId, prisma } = require('./setup');
+const notificationService = require('../src/services/notificationService.ts');
 
 describe('SLA and escalation API', () => {
   let organization;
@@ -112,6 +113,9 @@ describe('SLA and escalation API', () => {
     expect(evaluated.status).toBe(200);
     expect(evaluated.body.data.overdue).toBeGreaterThanOrEqual(1);
     expect(evaluated.body.data.escalated).toBeGreaterThanOrEqual(1);
+    // Flush the notification outbox so that prisma.notifications is populated.
+    // The SLA evaluator writes to the outbox first; delivery is a separate step.
+    await notificationService.processNotificationOutboxBatch(50);
 
     const after = await request(app)
       .get(`/api/complaints/${complaintId}`)

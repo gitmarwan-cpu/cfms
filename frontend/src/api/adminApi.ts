@@ -375,6 +375,8 @@ export interface ReportData {
   summary: {
     total: number;
     assigned: number;
+    assignedToUser?: number;
+    assignedToOrganization?: number;
     unassigned: number;
     sensitive: number;
   };

@@ -987,7 +987,7 @@ export default function ComplaintDetailPage() {
                 </div>
               </div>
               <div className="cd-spaced">
-                <div className="admin-detail-label">مستوى التصعيد</div>`n{" "}
+                <div className="admin-detail-label">مستوى التصعيد</div>
                 <div
                   className={
                     "cd-kpi cd-kpi--lg" +
@@ -996,6 +996,9 @@ export default function ComplaintDetailPage() {
                 >
                   {data.escalationLevel}
                 </div>
+                <p className="cd-assign-hint">
+                  يسجّل التصعيد مستوى متابعة ويحاول إشعار الجهة المعنية؛ ولا يغيّر جهة الإسناد تلقائياً.
+                </p>
               </div>
               <div className="cd-spaced">
                 <div className="admin-detail-label">تاريخ الاستحقاق</div>

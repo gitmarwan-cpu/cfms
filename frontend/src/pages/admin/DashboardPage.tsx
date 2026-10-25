@@ -610,9 +610,27 @@ export default function DashboardPage() {
             loading={loadingReport}
           />
         )}
+        {summary?.assignedToUser != null && (
+          <KpiCard
+            label="مُعيَّن لموظف"
+            value={num(summary.assignedToUser)}
+            icon={<Users size={18} />}
+            tone="neutral"
+            loading={loadingReport}
+          />
+        )}
+        {summary?.assignedToOrganization != null && (
+          <KpiCard
+            label="مُعيَّن لوحدة تنظيمية"
+            value={num(summary.assignedToOrganization)}
+            icon={<Layers size={18} />}
+            tone="neutral"
+            loading={loadingReport}
+          />
+        )}
         {summary?.unassigned != null && (
           <KpiCard
-            label="غير مُعيَّن"
+            label="غير مُسنَد"
             value={num(summary.unassigned)}
             icon={<XCircle size={18} />}
             tone="neutral"

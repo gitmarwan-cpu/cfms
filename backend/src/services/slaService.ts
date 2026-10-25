@@ -128,7 +128,9 @@ export const computeSlaStatus = ({
   now: Date;
 }): SlaStatus => {
   if (!slaDueAt) return 'none';
-  if ((TERMINAL_STATUSES as readonly string[]).includes(status)) return 'met';
+  if ((TERMINAL_STATUSES as readonly string[]).includes(status)) {
+    return now.getTime() <= slaDueAt.getTime() ? 'met' : 'overdue';
+  }
   if (now.getTime() >= slaDueAt.getTime()) return 'overdue';
   return 'on_track';
 };

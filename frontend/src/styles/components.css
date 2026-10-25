@@ -828,7 +828,7 @@ a.dash-row:hover, a.dash-row:focus-visible { background: var(--color-bg-subtle, 
 .cd-ev-time { font-size: 11px; color: var(--color-text-muted, #6b7280); margin-top: 4px; }
 .cd-alert-sm { margin-bottom: 12px; font-size: 13px; }
 .cd-mb-sm { margin-bottom: 8px; }
-.cd-escalate-btn { width: 100%; background: var(--color-danger, #c0392b); color: white; border: none; }
+.cd-escalate-btn { width: 100%; background: var(--color-danger-bg, #fbeceb); color: var(--color-danger, #b3261e); border: 1px solid var(--color-danger-border, #f0c8c5); }
 /* Phase C: complaints-adjacent + audit (complaint list / audit detail) */
 .cl-card { margin-bottom: 20px; }
 .cl-filter-row { padding: 16px 20px; display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-end; }

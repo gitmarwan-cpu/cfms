@@ -128,6 +128,11 @@ describe('Prisma complaint service', () => {
   let organization;
   let locations;
 
+  it('rejects impossible and reversed report date ranges before querying', async () => {
+    await expect(reportService.getComplaintSummary(1, { from: '2026-02-30' })).rejects.toMatchObject({ statusCode: 400 });
+    await expect(reportService.getComplaintSummary(1, { from: '2026-10-20', to: '2026-10-19' })).rejects.toMatchObject({ statusCode: 400 });
+  });
+
   beforeAll(async () => {
     organization = await makeOrganization('service');
     locations = await getLocations();
@@ -693,6 +698,53 @@ describe('Prisma complaint service', () => {
     expect(first.complaint.organizationId).toBe(organization.id);
     expect(second.complaint.organizationId).toBe(organization.id);
     expect(report.summary.total).not.toBe(before + 3);
+
+    // ── assignedToUser / assignedToOrganization field assertions ──────────────
+    // Use a date-scoped report limited to today so only the two complaints
+    // created above are counted, isolating these assertions from earlier tests
+    // in the suite that assigned other complaints in the same organization.
+    const today = new Date().toISOString().slice(0, 10); // YYYY-MM-DD (UTC)
+    const unassignedReport = await reportService.getComplaintSummary(organization.id, { from: today, to: today });
+    // Both complaints were just created with no assignment — both counts must be 0.
+    expect(unassignedReport.summary.assignedToUser).toBe(0);
+    expect(unassignedReport.summary.assignedToOrganization).toBe(0);
+
+    // Assign `first` to a user and `second` to an org node directly via Prisma.
+    // This tests the count-query logic in reportService, not the assignment service.
+    const reportUser = await makeUser('report-user');
+    await prisma.complaints.update({
+      where: { id: first.complaint.id },
+      data: { assigned_to_user_id: reportUser.id },
+    });
+    const reportOrgNode = await prisma.organizations.create({
+      data: {
+        legal_name: 'Report Org Node',
+        slug: `report-org-node-${Date.now()}`,
+        country: 'Yemen',
+        governorate_id: (await prisma.governorates.findUnique({ where: { name_en: 'Ibb' } })).id,
+        default_language: 'ar',
+        timezone: 'Asia/Aden',
+        date_format: 'DD/MM/YYYY',
+        anonymous_complaints_policy: 'allowed',
+        parent_id: organization.id,
+        root_organization_id: organization.id,
+        create_date: new Date(),
+        write_date: new Date(),
+      },
+    });
+    await prisma.complaints.update({
+      where: { id: second.complaint.id },
+      data: { assigned_to_organization_id: reportOrgNode.id },
+    });
+
+    const assignedReport = await reportService.getComplaintSummary(organization.id, { from: today, to: today });
+    // `first` has a user assignment  → assignedToUser === 1.
+    expect(assignedReport.summary.assignedToUser).toBe(1);
+    // `second` has an org assignment → assignedToOrganization === 1.
+    expect(assignedReport.summary.assignedToOrganization).toBe(1);
+    // Both complaints are now assigned (one each via different assignment types).
+    expect(assignedReport.summary.assigned).toBe(2);
+    // `unassigned` is derived (total − assigned) — its correctness follows from the above.
   });
 
   it('tracks with the valid PIN and uses the same 404 for invalid PIN/reference', async () => {

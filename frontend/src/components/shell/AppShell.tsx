@@ -53,7 +53,12 @@ export default function AppShell() {
       <div className={cn('app-shell', collapsed && 'app-shell--collapsed')}>
         <Sidebar collapsed={collapsed} onToggleCollapse={toggleCollapse} />
         <div className="app-shell__body">
-          <Header onMenuClick={openMobile} onOpenCommand={openCommand} showOrganizationSwitcher={!isPlatformRoute} />
+          <Header
+            onMenuClick={openMobile}
+            onOpenCommand={openCommand}
+            showOrganizationSwitcher={!isPlatformRoute}
+            isMobileOpen={mobileOpen}
+          />
           <main id="main-content" className="app-shell__main">
             <Outlet />
           </main>

@@ -45,7 +45,7 @@
    that were previously only in :root.dark .app-shell, extended to :root.dark
    so portal elements also pick up the correct dark palette. */
 :root.dark {
-  --sh-on-primary: #04201d;
+  --sh-on-primary: #021412;
   --sh-hover-bg: var(--color-bg-subtle, #192724);
   --sh-hover-fg: var(--color-ink, #e8f5ef);
   --sh-selected-bg: color-mix(
@@ -217,13 +217,20 @@
   display: none;
   align-items: center;
   justify-content: center;
-  padding: 8px;
+  inline-size: 44px;
+  block-size: 44px;
+  min-inline-size: 44px;
+  min-block-size: 44px;
+  padding: 0;
   border: none;
   background: transparent;
   color: var(--sh-text);
   cursor: pointer;
   border-radius: 8px;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, color 120ms ease;
 }
+.header__menu-btn:hover { background: var(--sh-hover-bg); color: var(--sh-hover-fg); }
 .header__org { min-inline-size: 0; }
 .header__spacer { flex: 1; }
 .header__command-btn {
@@ -337,40 +344,102 @@
   inset-inline-start: 0;
   z-index: 71;
   inline-size: min(300px, 84vw);
+  max-inline-size: 320px;
+  block-size: 100vh;
+  block-size: 100dvh;
   background: var(--sh-surface);
   box-shadow: var(--sh-e2);
   display: flex;
   flex-direction: column;
-  animation: sh-slide-in 180ms ease;
+  animation: sh-slide-in-rtl 180ms ease;
 }
-.mnav-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-block-end: 1px solid var(--sh-border); }
+[dir='ltr'] .mnav-panel,
+:root[dir='ltr'] .mnav-panel {
+  animation: sh-slide-in-ltr 180ms ease;
+}
+
+.mnav-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: max(12px, env(safe-area-inset-top, 0px)) 16px 12px;
+  border-block-end: 1px solid var(--sh-border);
+  flex-shrink: 0;
+}
 .mnav-title { margin: 0; font-size: 15px; font-weight: 700; }
 .mnav-close {
   display: inline-flex;
-  padding: 6px;
-  border-radius: 7px;
+  align-items: center;
+  justify-content: center;
+  inline-size: 44px;
+  block-size: 44px;
+  min-inline-size: 44px;
+  min-block-size: 44px;
+  padding: 0;
+  border-radius: 8px;
   border: none;
   background: transparent;
   color: var(--sh-muted);
   cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, color 120ms ease;
 }
-.mnav-close:hover { background: var(--sh-bg); color: var(--sh-text); }
-.mnav-nav { padding: 10px 8px; overflow-y: auto; }
-.mnav-group-label { padding: 12px 10px 4px; font-size: 11px; font-weight: 600; color: var(--sh-muted); }
+.mnav-close:hover { background: var(--sh-hover-bg); color: var(--sh-text); }
+.mnav-nav {
+  flex: 1 1 auto;
+  min-block-size: 0;
+  padding: 10px 8px max(16px, env(safe-area-inset-bottom, 0px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--sh-scroll-thumb) var(--sh-scroll-track);
+}
+.mnav-nav::-webkit-scrollbar {
+  inline-size: 6px;
+}
+.mnav-nav::-webkit-scrollbar-thumb {
+  background: var(--sh-scroll-thumb);
+  border-radius: var(--radius-full, 999px);
+}
+.mnav-group { display: flex; flex-direction: column; gap: 2px; }
+.mnav-group + .mnav-group { margin-block-start: 14px; }
+.mnav-group-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.mnav-group-label {
+  padding: 0 10px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--sh-muted);
+}
 .mnav-link {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 11px 10px;
+  gap: 12px;
+  min-block-size: 44px;
+  padding: 10px 12px;
   border-radius: 8px;
   color: var(--sh-text);
   text-decoration: none;
   font-size: 14px;
   font-weight: 500;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: normal;
+  transition: background-color 120ms ease, color 120ms ease;
 }
-.mnav-link--active {
+.mnav-link:hover {
+  background: var(--sh-hover-bg);
+  color: var(--sh-hover-fg);
+}
+.mnav-link--active,
+.mnav-link--active:hover {
   background: var(--sh-primary);
   color: var(--sh-on-primary);
+}
+.mnav-link-text {
+  flex: 1;
+  min-inline-size: 0;
 }
 
 /* ---------------- Command menu (cmdk) ---------------- */
@@ -558,6 +627,7 @@
 
 /* ---------------- Focus visibility ---------------- */
 .sidebar__link:focus-visible,
+.mnav-link:focus-visible,
 .header__command-btn:focus-visible,
 .header__menu-btn:focus-visible,
 .usermenu-trigger:focus-visible,
@@ -572,8 +642,10 @@
 /* ---------------- Motion ---------------- */
 @keyframes sh-fade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes sh-pop { from { opacity: 0; transform: scale(0.98); } to { opacity: 1; transform: scale(1); } }
-/* RTL: the drawer is anchored to the inline-start edge (the right edge in
-   Arabic), so it slides in from off-screen right. */
+/* RTL: drawer slides from the inline-start edge (right edge in Arabic) */
+@keyframes sh-slide-in-rtl { from { transform: translateX(100%); } to { transform: translateX(0); } }
+/* LTR: drawer slides from the inline-start edge (left edge in English) */
+@keyframes sh-slide-in-ltr { from { transform: translateX(-100%); } to { transform: translateX(0); } }
 @keyframes sh-slide-in { from { transform: translateX(100%); } to { transform: translateX(0); } }
 
 @media (prefers-reduced-motion: reduce) {
@@ -595,9 +667,56 @@
   .header__menu-btn { display: inline-flex; }
   .header__command-label,
   .header__kbd { display: none; }
+  .header__command-btn {
+    padding: 0;
+    inline-size: 38px;
+    block-size: 38px;
+    min-inline-size: 38px;
+    min-block-size: 38px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
   .app-shell__main { padding: 14px; }
 }
+
+@media (max-width: 640px) {
+  .header {
+    gap: 8px;
+    padding-inline: 12px;
+  }
+  .theme-toggle {
+    margin-inline: 0;
+    inline-size: 38px;
+    block-size: 38px;
+    flex-shrink: 0;
+  }
+  .header__menu-btn {
+    inline-size: 44px;
+    block-size: 44px;
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+  .header__org {
+    min-inline-size: 0;
+    flex-shrink: 1;
+  }
+}
+
 @media (max-width: 480px) {
+  .header {
+    gap: 6px;
+    padding-inline: 8px;
+  }
   .usermenu-name { display: none; }
   .app-shell__main { padding: 10px; }
+}
+
+@media (max-width: 350px) {
+  /* On ultra-narrow screens (<= 350px e.g. 320px), hide the quick-search button to preserve
+     adequate width for the organization switcher and prevent header blowout */
+  .header__command-btn {
+    display: none;
+  }
 }

@@ -9,17 +9,30 @@ interface HeaderProps {
   onMenuClick: () => void;
   onOpenCommand: () => void;
   showOrganizationSwitcher?: boolean;
+  isMobileOpen?: boolean;
 }
 
 /** Application header: mobile menu, org context, command trigger,
  *  notifications, account menu. Kept deliberately uncluttered. */
-export default function Header({ onMenuClick, onOpenCommand, showOrganizationSwitcher = true }: HeaderProps) {
+export default function Header({
+  onMenuClick,
+  onOpenCommand,
+  showOrganizationSwitcher = true,
+  isMobileOpen = false,
+}: HeaderProps) {
   const location = useLocation();
   const isPlatformRoute = location.pathname === '/admin/platform' || location.pathname.startsWith('/admin/platform/');
 
   return (
     <header className="header">
-      <button type="button" className="header__menu-btn" onClick={onMenuClick} aria-label="فتح قائمة التنقل">
+      <button
+        type="button"
+        className="header__menu-btn"
+        onClick={onMenuClick}
+        aria-label="فتح قائمة التنقل"
+        aria-expanded={isMobileOpen}
+        aria-controls="mobile-nav-panel"
+      >
         <Menu size={20} />
       </button>
       {showOrganizationSwitcher && (

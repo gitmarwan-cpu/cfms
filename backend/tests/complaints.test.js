@@ -372,6 +372,7 @@ describe("Complaint close authorization (complaints.close)", () => {
   let adminToken;
   let assignOnlyToken;
   let assignOnlyUserId;
+  let eligibleAssigneeUserId;
   let assignAndCloseToken;
   let assignAndCloseUserId;
   let closeOnlyToken;
@@ -542,6 +543,17 @@ describe("Complaint close authorization (complaints.close)", () => {
     );
     adminToken = await loginToken(adminUser.email);
 
+    const { user: eligibleAssignee } = await createUserWithRole(
+      {
+        fullName: "مستفيد تعيين صالح",
+        email: `close-guard.assignee.${Date.now()}@cfms.local`,
+        roleCode: "staff",
+        organizationId: organization.id,
+      },
+      "Password123",
+    );
+    eligibleAssigneeUserId = eligibleAssignee.id;
+
     const suffix = Date.now();
     assignOnlyRoleId = (
       await createCustomRole(`close_guard_assign_${suffix}`, [
@@ -615,7 +627,7 @@ describe("Complaint close authorization (complaints.close)", () => {
     await request(app)
       .patch(`/api/complaints/${complaintId}/assignment`)
       .set("Authorization", `Bearer ${assignOnlyToken}`)
-      .send({ assigneeUserId: assignOnlyUserId, assigneeOrganizationId: null })
+      .send({ assigneeUserId: eligibleAssigneeUserId, assigneeOrganizationId: null })
       .expect(200);
 
     expect(
@@ -639,7 +651,7 @@ describe("Complaint close authorization (complaints.close)", () => {
       .patch(`/api/complaints/${complaintId}/assignment`)
       .set("Authorization", `Bearer ${assignAndCloseToken}`)
       .send({
-        assigneeUserId: assignAndCloseUserId,
+        assigneeUserId: eligibleAssigneeUserId,
         assigneeOrganizationId: null,
       })
       .expect(200);

@@ -5,6 +5,7 @@ require('./setup');
 const { default: prisma } = require('../src/prisma/client');
 const complaintService = require('../src/services/complaintService.ts');
 const reportService = require('../src/services/reportService.ts');
+const userAdminService = require('../src/services/userAdminService.ts');
 const referenceDataService = require('../src/services/referenceDataService');
 
 const makeOrganization = async (suffix) => {
@@ -40,6 +41,45 @@ const makeUser = async (suffix) => prisma.users.create({
     write_date: new Date(),
   },
 });
+
+const grantComplaintVisibilityRole = async (userId, organizationId) => {
+  let permission = await prisma.permissions.findFirst({ where: { code: 'complaints.view_own' } });
+  if (!permission) {
+    permission = await prisma.permissions.create({
+      data: {
+        code: 'complaints.view_own',
+        module: 'complaints',
+        description_ar: 'اختبار صلاحية الاطلاع على الشكاوى',
+        create_date: new Date(),
+        write_date: new Date(),
+      },
+    });
+  }
+  const role = await prisma.roles.create({
+    data: {
+      code: `test-complaint-assignee-${userId}`,
+      name_ar: 'دور اختبار إسناد الشكاوى',
+      scope: 'tenant',
+      is_active: true,
+      organization_id: organizationId,
+      create_date: new Date(),
+      write_date: new Date(),
+      role_permissions: {
+        create: { permission_id: permission.id, created_at: new Date() },
+      },
+    },
+  });
+  await prisma.user_roles.create({
+    data: {
+      user_id: userId,
+      role_id: role.id,
+      organization_id: organizationId,
+      organization_node_id: null,
+      create_date: new Date(),
+      write_date: new Date(),
+    },
+  });
+};
 
 const getLocations = async () => {
   const actualGovernorate = await prisma.governorates.findUnique({ where: { name_en: 'Ibb' } });
@@ -271,9 +311,53 @@ describe('Prisma complaint service', () => {
         write_date: new Date(),
       },
     });
+    await grantComplaintVisibilityRole(assignee.id, organization.id);
+    await grantComplaintVisibilityRole(secondAssignee.id, organization.id);
+    const candidates = await userAdminService.listComplaintAssignees(organization.id);
+    expect(candidates.data.map((candidate) => candidate.id)).toContain(assignee.id);
+    expect(candidates.data.map((candidate) => candidate.id)).toContain(secondAssignee.id);
+
     const created = await complaintService.createComplaint(organization.id, makePayload(locations));
     const complaintId = created.complaint.id;
     const auditCounts = () => complaintAuditCounts(organization.id, complaintId);
+
+    await expect(complaintService.assertComplaintAssignmentAccess(
+      organization.id,
+      complaintId,
+      scopeFor(assignee.id, organization.id, { code: 'complaints.view_own', orgUnitId: null })
+    )).rejects.toMatchObject({ statusCode: 404 });
+    await expect(complaintService.assertComplaintAssignmentAccess(
+      organization.id,
+      complaintId,
+      scopeFor(assignee.id, organization.id, { code: 'complaints.assign', orgUnitId: null })
+    )).resolves.toBeUndefined();
+    await expect(complaintService.assertComplaintAssignmentAccess(
+      organization.id,
+      complaintId,
+      scopeFor(assignee.id, organization.id, { code: 'complaints.assign', orgUnitId: 123456 }),
+      123456
+    )).rejects.toMatchObject({ statusCode: 404 });
+
+    const memberWithoutComplaintRole = await makeUser('member-without-complaint-role');
+    await prisma.user_organizations.create({
+      data: {
+        user_id: memberWithoutComplaintRole.id,
+        organization_id: organization.id,
+        is_primary: true,
+        is_active: true,
+        create_date: new Date(),
+        write_date: new Date(),
+      },
+    });
+    const candidatesAfterInactiveScopeCheck = await userAdminService.listComplaintAssignees(organization.id);
+    expect(candidatesAfterInactiveScopeCheck.data.map((candidate) => candidate.id)).not.toContain(memberWithoutComplaintRole.id);
+    await expect(complaintService.assignComplaint(
+      organization.id,
+      complaintId,
+      { assigneeUserId: memberWithoutComplaintRole.id },
+      assignee.id,
+      scopeFor(assignee.id, organization.id, { code: 'complaints.assign', orgUnitId: null })
+    )).rejects.toMatchObject({ statusCode: 422 });
 
     // nothing -> user only: complaint.assigned
     let before = await auditCounts();
@@ -396,6 +480,31 @@ describe('Prisma complaint service', () => {
     expect(teamAssigned.assignedToUserId).toBeNull();
     expect(teamAssigned.assignedToOrganization).toMatchObject({ id: orgNode.id, name: 'Complaints Team' });
     expect(auditDelta(before, await auditCounts())).toEqual({ assigned: 1, reassigned: 0, unassigned: 0 });
+
+    // Candidate enumeration must respect both the complaint's source node and selected target.
+    await expect(complaintService.assertComplaintAssignmentAccess(
+      organization.id,
+      complaintId,
+      scopeFor(actor.id, organization.id, { code: 'complaints.assign', orgUnitId: orgNode.id }),
+      orgNode.id
+    )).resolves.toBeUndefined();
+    await expect(complaintService.assertComplaintAssignmentAccess(
+      organization.id,
+      complaintId,
+      scopeFor(actor.id, organization.id, { code: 'complaints.assign', orgUnitId: orgNode.id }),
+      secondOrgNode.id
+    )).rejects.toMatchObject({ statusCode: 404 });
+    await expect(complaintService.assertComplaintAssignmentAccess(
+      organization.id,
+      complaintId,
+      scopeFor(actor.id, organization.id, { code: 'complaints.transfer', orgUnitId: orgNode.id }),
+      secondOrgNode.id
+    )).resolves.toBeUndefined();
+    await expect(complaintService.assertComplaintAssignmentAccess(
+      organization.id,
+      complaintId,
+      scopeFor(actor.id, organization.id, { code: 'complaints.transfer', orgUnitId: orgNode.id })
+    )).rejects.toMatchObject({ statusCode: 404 });
     const firstAssignAudit = await prisma.audit_logs.findFirst({
       where: { organization_id: organization.id, entity_id: complaintId, action: 'complaint.assigned' },
       orderBy: { id: 'desc' },
@@ -442,6 +551,7 @@ describe('Prisma complaint service', () => {
         write_date: new Date(),
       },
     });
+    await grantComplaintVisibilityRole(assignee.id, organization.id);
     // node only -> node + user: complaint.assigned (no existing value was replaced)
     before = await auditCounts();
     const bothAssigned = await complaintService.assignComplaint(

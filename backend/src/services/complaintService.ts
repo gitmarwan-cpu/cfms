@@ -205,6 +205,60 @@ export const hasNodePermission = (
   );
 };
 
+/**
+ * Authorizes access to assignment candidates against the existing complaint, not only
+ * against a client-supplied target organization node. Mirrors the source-scope gate used
+ * by assignComplaint so a caller cannot enumerate staff by changing query parameters.
+ */
+export const assertComplaintAssignmentAccess = async (
+  organizationId: IdInput,
+  id: IdInput,
+  actorScope: ComplaintActorScope,
+  targetOrganizationNodeId?: unknown
+): Promise<void> => {
+  const parsedOrganizationId = requireOrganizationId(organizationId);
+  const parsedId = requireComplaintId(id);
+  assertComplaintActorScopeTenant(parsedOrganizationId, actorScope);
+
+  const hasTargetNodeId = targetOrganizationNodeId !== undefined && targetOrganizationNodeId !== null && targetOrganizationNodeId !== '';
+  const targetNodeId = !hasTargetNodeId
+    ? null
+    : (typeof targetOrganizationNodeId === 'string' || typeof targetOrganizationNodeId === 'number')
+      ? toPositiveInteger(targetOrganizationNodeId)
+      : null;
+  if (hasTargetNodeId && targetNodeId === null) {
+    throw new ApiError(400, 'الوحدة التنظيمية المحددة غير صالحة');
+  }
+
+  const complaint = await prisma.complaints.findFirst({
+    where: { id: parsedId, organization_id: parsedOrganizationId },
+    select: { id: true, assigned_to_organization_id: true },
+  });
+  if (!complaint) throw new ApiError(404, NOT_FOUND_ERROR);
+
+  const sourceNodeId = complaint.assigned_to_organization_id;
+  // A node-assigned complaint with no target node is a return-to-central operation,
+  // which clears the employee assignment. There are no employee candidates to enumerate.
+  if (sourceNodeId !== null && targetNodeId === null) {
+    throw new ApiError(404, NOT_FOUND_ERROR);
+  }
+
+  const hasTenantWideAssignment = hasNodePermission(actorScope, 'complaints.assign', null);
+  let authorized = hasTenantWideAssignment;
+
+  if (!authorized && sourceNodeId === null) {
+    // An unassigned complaint can only be routed by a tenant-wide assignment grant.
+    authorized = false;
+  } else if (!authorized && sourceNodeId !== null && targetNodeId === sourceNodeId) {
+    authorized = hasNodePermission(actorScope, 'complaints.assign', sourceNodeId);
+  } else if (!authorized && sourceNodeId !== null) {
+    // Cross-node transfer and return to central triage require transfer authority on the source.
+    authorized = hasNodePermission(actorScope, 'complaints.transfer', sourceNodeId);
+  }
+
+  if (!authorized) throw new ApiError(404, NOT_FOUND_ERROR);
+};
+
 export const assertComplaintOperationalAuthority = (
   complaint: { id: number; assigned_to_organization_id: number | null },
   scope: ComplaintActorScope,
@@ -1223,15 +1277,33 @@ export const assignComplaint = async (
     }
 
     if (parsedAssigneeUserId !== null) {
+      const assigneeNodeRoleScope = parsedAssigneeOrgNodeId === null
+        ? { organization_node_id: null }
+        : { OR: [{ organization_node_id: parsedAssigneeOrgNodeId }, { organization_node_id: null }] };
       const assignee = await tx.users.findFirst({
         where: {
           id: parsedAssigneeUserId,
           is_active: true,
           user_organizations: { some: { organization_id: parsedOrganizationId, is_active: true } },
+          user_roles: {
+            some: {
+              organization_id: parsedOrganizationId,
+              ...assigneeNodeRoleScope,
+              roles: {
+                is_active: true,
+                OR: [{ organization_id: parsedOrganizationId }, { organization_id: null }],
+                role_permissions: {
+                  some: { permissions: { code: { in: ['complaints.view_own', 'complaints.view_all'] } } },
+                },
+              },
+            },
+          },
         },
         select: { id: true },
       });
-      if (!assignee) throw new ApiError(422, 'المستخدم المعيّن غير نشط أو لا ينتمي إلى مؤسستك');
+      if (!assignee) {
+        throw new ApiError(422, 'الموظف غير نشط أو لا يملك عضوية ودوراً فعالاً يتيح له الاطلاع على الشكاوى في نطاق التعيين المحدد');
+      }
     }
 
     if (parsedAssigneeOrgNodeId !== null) {

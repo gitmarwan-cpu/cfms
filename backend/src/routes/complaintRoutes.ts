@@ -1,5 +1,5 @@
 import express from 'express';
-import { param } from 'express-validator';
+import { param, query } from 'express-validator';
 import * as complaintController from '../controllers/complaintController';
 import validate from '../middlewares/validate';
 import upload, { cleanupUploadedFilesOnError, validateUploadedFileSignatures } from '../middlewares/upload';
@@ -31,6 +31,18 @@ router.get(
   ]),
   complaintController.downloadComplaintAttachment
 );
+router.get(
+  '/:id/assignable-users',
+  authorizeAnyPermission('complaints.assign', 'complaints.transfer'),
+  validate([
+    ...complaintIdParamValidation,
+    query('organizationNodeId').optional().isInt({ min: 1 }).withMessage('الوحدة التنظيمية المحددة غير صالحة'),
+    query('page').optional().isInt({ min: 1 }).withMessage('رقم الصفحة غير صالح'),
+    query('limit').optional().isInt({ min: 1, max: 100 }).withMessage('الحد الأقصى للنتائج يجب أن يكون بين 1 و 100'),
+    query('search').optional().isString().isLength({ max: 150 }).withMessage('نص البحث طويل جداً'),
+  ]),
+  complaintController.listComplaintAssignees
+);
 router.get('/:id/transitions', authorizePermission('complaints.assign'), validate(complaintIdParamValidation), complaintController.listComplaintTransitions);
 router.get('/:id', authorizeAnyPermission(...COMPLAINT_READ_PERMISSIONS), validate(complaintIdParamValidation), complaintController.getComplaint);
 // Closing requires `complaints.close` in addition to the base `complaints.assign` permission;
@@ -42,7 +54,7 @@ router.patch(
   validate(updateStatusValidation),
   complaintController.updateComplaintStatus
 );
-router.patch('/:id/assignment', authorizePermission('complaints.assign'), validate(assignmentValidation), complaintController.assignComplaint);
+router.patch('/:id/assignment', authorizeAnyPermission('complaints.assign', 'complaints.transfer'), validate(assignmentValidation), complaintController.assignComplaint);
 router.post('/:id/escalate', authorizePermission('complaints.escalate'), validate(escalateComplaintValidation), complaintController.escalateComplaint);
 router.post('/:id/regenerate-pin', authorizePermission('complaints.assign'), validate(complaintIdParamValidation), complaintController.regenerateTrackingPin);
 // Post-creation attachment upload (GAP-02 / PADR-02): caseworkers with assign or view_own may

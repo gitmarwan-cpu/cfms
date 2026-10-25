@@ -151,6 +151,94 @@ export const listUsers = async (organizationId: number, filters: UserListFilters
   };
 };
 
+// ─── Complaint assignment candidates ──────────────────────────────────────────
+
+export interface ComplaintAssigneeFilters {
+  organizationNodeId?: unknown;
+  page?: string | number;
+  limit?: string | number;
+  search?: string;
+}
+
+/**
+ * Lists active tenant members who have an active role granting complaint visibility
+ * in the selected node (or a tenant-wide role). It intentionally does not return
+ * users merely because they are members of the tenant.
+ */
+export const listComplaintAssignees = async (
+  organizationId: number,
+  filters: ComplaintAssigneeFilters = {}
+) => {
+  const rawNodeId = filters.organizationNodeId;
+  const organizationNodeId = rawNodeId === undefined || rawNodeId === null || rawNodeId === ''
+    ? null
+    : toPositiveInteger(rawNodeId);
+  if (rawNodeId !== undefined && rawNodeId !== null && rawNodeId !== '' && !organizationNodeId) {
+    throw new ApiError(400, 'الوحدة التنظيمية المحددة غير صالحة');
+  }
+
+  if (organizationNodeId !== null) {
+    const node = await prisma.organizations.findFirst({
+      where: {
+        id: organizationNodeId,
+        is_active: true,
+        deleted_at: null,
+        OR: [{ id: organizationId }, { root_organization_id: organizationId }],
+      },
+      select: { id: true },
+    });
+    if (!node) throw new ApiError(404, 'الوحدة التنظيمية غير موجودة ضمن مؤسستك أو غير نشطة');
+  }
+
+  const page = Math.max(1, Number.parseInt(String(filters.page || ''), 10) || 1);
+  const limit = Math.min(100, Math.max(1, Number.parseInt(String(filters.limit || ''), 10) || 50));
+  const search = filters.search?.trim();
+  const where: Prisma.usersWhereInput = {
+    is_active: true,
+    user_organizations: { some: { organization_id: organizationId, is_active: true } },
+    user_roles: {
+      some: {
+        organization_id: organizationId,
+        ...(organizationNodeId === null
+          ? { organization_node_id: null }
+          : { OR: [{ organization_node_id: organizationNodeId }, { organization_node_id: null }] }),
+        roles: {
+          is_active: true,
+          OR: [{ organization_id: organizationId }, { organization_id: null }],
+          role_permissions: {
+            some: { permissions: { code: { in: ['complaints.view_own', 'complaints.view_all'] } } },
+          },
+        },
+      },
+    },
+    ...(search ? { OR: [
+      { full_name: { contains: search, mode: 'insensitive' as const } },
+      { email: { contains: search, mode: 'insensitive' as const } },
+    ] } : {}),
+  };
+
+  const [users, total] = await Promise.all([
+    prisma.users.findMany({
+      where,
+      select: { id: true, full_name: true, email: true, primary_organization_node_id: true },
+      orderBy: [{ full_name: 'asc' }, { id: 'asc' }],
+      skip: (page - 1) * limit,
+      take: limit,
+    }),
+    prisma.users.count({ where }),
+  ]);
+
+  return {
+    data: users.map((user) => ({
+      id: user.id,
+      fullName: user.full_name,
+      email: user.email,
+      primaryOrganizationNodeId: user.primary_organization_node_id,
+    })),
+    pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
+  };
+};
+
 // ─── Get User By ID ────────────────────────────────────────────────────────────
 
 export const getUserById = async (organizationId: number, userId: unknown) => {

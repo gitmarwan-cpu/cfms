@@ -6,6 +6,7 @@ import catchAsync from '../utils/catchAsync';
 import ApiError from '../utils/ApiError';
 import * as complaintService from '../services/complaintService';
 import * as slaService from '../services/slaService';
+import * as userAdminService from '../services/userAdminService';
 
 /**
  * Derives the complaint read scope of the authenticated caller from trusted RBAC data
@@ -60,6 +61,23 @@ const downloadComplaintAttachment = catchAsync(async (req: AppRequest, res: Resp
   res.sendFile(attachment.filePath, (error) => {
     if (error && !res.headersSent) next(new ApiError(404, 'المرفق غير موجود'));
   });
+});
+
+const listComplaintAssignees = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const actorScope = complaintService.resolveComplaintActorScope(req.organizationId, req.user);
+  await complaintService.assertComplaintAssignmentAccess(
+    req.organizationId,
+    req.params.id,
+    actorScope,
+    req.query.organizationNodeId,
+  );
+  const result = await userAdminService.listComplaintAssignees(req.organizationId!, {
+    organizationNodeId: req.query.organizationNodeId,
+    page: req.query.page,
+    limit: req.query.limit,
+    search: req.query.search,
+  });
+  res.status(200).json({ success: true, ...result });
 });
 
 const listComplaintTransitions = catchAsync(async (req: AppRequest, res: AppResponse) => {
@@ -135,4 +153,4 @@ const addComplaintAttachments = catchAsync(async (req: AppRequest, res: AppRespo
   res.status(201).json({ success: true, message: 'تم رفع المرفقات بنجاح', data: attachments });
 });
 
-export { submitPublicComplaint, trackPublicComplaint, createStaffComplaint, listComplaints, getComplaint, downloadComplaintAttachment, listComplaintTransitions, updateComplaintStatus, assignComplaint, escalateComplaint, regenerateTrackingPin, addComplaintAttachments };
+export { listComplaintAssignees, submitPublicComplaint, trackPublicComplaint, createStaffComplaint, listComplaints, getComplaint, downloadComplaintAttachment, listComplaintTransitions, updateComplaintStatus, assignComplaint, escalateComplaint, regenerateTrackingPin, addComplaintAttachments };

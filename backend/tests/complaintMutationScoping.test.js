@@ -176,6 +176,48 @@ describe('GAP-07 / PADR-OPEN-05: Scope-Aware Authorization & Operational Boundar
         write_date: new Date(),
       },
     });
+    // Grant caseworkerUser a complaints.view_own role so they satisfy the
+    // assignee eligibility guard in complaintService.ts (line 1296).
+    // A tenant-wide role (organization_node_id: null) satisfies the guard
+    // for both tenant-wide and node-scoped assignments per the OR logic at line 1282.
+    {
+      let viewOwnPermission = await prisma.permissions.findFirst({ where: { code: 'complaints.view_own' } });
+      if (!viewOwnPermission) {
+        viewOwnPermission = await prisma.permissions.create({
+          data: {
+            code: 'complaints.view_own',
+            module: 'complaints',
+            description_ar: 'اختبار صلاحية الاطلاع على الشكاوى',
+            create_date: new Date(),
+            write_date: new Date(),
+          },
+        });
+      }
+      const caseworkerViewRole = await prisma.roles.create({
+        data: {
+          code: `test-caseworker-view-${caseworkerUser.id}`,
+          name_ar: 'دور اختبار رؤية الشكاوى - موظف الحالة',
+          scope: 'tenant',
+          is_active: true,
+          organization_id: organization.id,
+          create_date: new Date(),
+          write_date: new Date(),
+          role_permissions: {
+            create: { permission_id: viewOwnPermission.id, created_at: new Date() },
+          },
+        },
+      });
+      await prisma.user_roles.create({
+        data: {
+          user_id: caseworkerUser.id,
+          role_id: caseworkerViewRole.id,
+          organization_id: organization.id,
+          organization_node_id: null,
+          create_date: new Date(),
+          write_date: new Date(),
+        },
+      });
+    }
 
     nodeBUser = await prisma.users.create({
       data: {

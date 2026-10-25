@@ -211,6 +211,7 @@ describe('Complaint read visibility (organization node scoping)', () => {
     await assignRole(nodeAUser.id, nodeReadRoleId, nodeA);
     await assignRole(nodeBUser.id, nodeReadRoleId, nodeB);
     await assignRole(ownUser.id, ownReadRoleId);
+    await assignRole(otherAssignee.id, ownReadRoleId);
     await assignRole(combinedUser.id, ownReadRoleId);
     await assignRole(combinedUser.id, nodeReadRoleId, nodeA);
     await assignRole(assignOnlyUser.id, assignOnlyRoleId);

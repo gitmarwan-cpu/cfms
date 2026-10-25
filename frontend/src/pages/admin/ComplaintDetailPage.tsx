@@ -9,6 +9,8 @@ import {
   downloadComplaintAttachment,
   uploadComplaintAttachments,
   fetchOrganizationNodes,
+  fetchComplaintAssignees,
+  type ComplaintAssigneeDto,
   type AdminComplaintDetail,
   type ComplaintStatus,
   type ComplaintTransition,
@@ -90,6 +92,11 @@ export default function ComplaintDetailPage() {
   const [assignReason, setAssignReason] = useState("");
   const [assignError, setAssignError] = useState("");
   const [assignSaving, setAssignSaving] = useState(false);
+  const [assignableUsers, setAssignableUsers] = useState<ComplaintAssigneeDto[]>([]);
+  const [assignableUsersLoading, setAssignableUsersLoading] = useState(false);
+  const [assignableUsersTotal, setAssignableUsersTotal] = useState(0);
+  const [assignableUsersError, setAssignableUsersError] = useState("");
+  const [assignableUsersSearch, setAssignableUsersSearch] = useState("");
 
   // Escalation state
   const [escalateNote, setEscalateNote] = useState("");
@@ -164,6 +171,50 @@ export default function ComplaintDetailPage() {
           /* Non-critical */
         });
   }, [canAssign, canTransfer]);
+
+  // Load only users eligible to receive complaints in the selected assignment scope.
+  useEffect(() => {
+    if (!canAssign && !canTransfer) {
+      setAssignableUsers([]);
+      setAssignableUsersTotal(0);
+      setAssignableUsersLoading(false);
+      return;
+    }
+    // Returning a node-assigned complaint to central triage clears the employee assignment;
+    // don't fetch or display employee candidates for that operation.
+    if (data?.assignedToOrganization && !assignOrganizationNodeId) {
+      setAssignableUsers([]);
+      setAssignableUsersTotal(0);
+      setAssignableUsersLoading(false);
+      setAssignableUsersError("");
+      return;
+    }
+    let cancelled = false;
+    setAssignableUsersLoading(true);
+    setAssignableUsersError("");
+    fetchComplaintAssignees(
+      Number(id),
+      assignOrganizationNodeId ? Number(assignOrganizationNodeId) : null,
+      assignableUsersSearch,
+    )
+      .then((result) => {
+        if (!cancelled) {
+          setAssignableUsers(result.data);
+          setAssignableUsersTotal(result.pagination.total);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setAssignableUsers([]);
+          setAssignableUsersTotal(0);
+          setAssignableUsersError((err as ApiClientError).message || "تعذر تحميل الموظفين المؤهلين.");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setAssignableUsersLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [id, data?.assignedToOrganization, canAssign, canTransfer, assignOrganizationNodeId, assignableUsersSearch]);
 
   // Closing additionally requires `complaints.close` on the backend. The transitions endpoint keeps
   // returning the real workflow transitions, so the UI hides the actions the active user cannot perform.
@@ -711,27 +762,16 @@ export default function ComplaintDetailPage() {
                     </div>
                   )}
                   <div className="field cd-label-spaced">
-                    <label htmlFor="assignUserId">تعيين لموظف (المعرّف)</label>
-                    <input
-                      id="assignUserId"
-                      type="number"
-                      placeholder="معرّف الموظف"
-                      value={assignUserId}
-                      onChange={(e) => setAssignUserId(e.target.value)}
-                      min="1"
-                      inputMode="numeric"
-                    />
-                  </div>
-                  <div className="field cd-label-spaced">
                     <label htmlFor="assignOrganizationNodeId">
                       تعيين لعقدة تنظيمية
                     </label>
                     <select
                       id="assignOrganizationNodeId"
                       value={assignOrganizationNodeId}
-                      onChange={(e) =>
-                        setAssignOrganizationNodeId(e.target.value)
-                      }
+                      onChange={(e) => {
+                        setAssignOrganizationNodeId(e.target.value);
+                        setAssignUserId("");
+                      }}
                     >
                       <option value="">— لا يوجد —</option>
                       {organizationNodes
@@ -742,6 +782,41 @@ export default function ComplaintDetailPage() {
                           </option>
                         ))}
                     </select>
+                  </div>
+                  <div className="field cd-label-spaced">
+                    <label htmlFor="assignableUsersSearch">البحث عن موظف مؤهل</label>
+                    <input
+                      id="assignableUsersSearch"
+                      type="search"
+                      placeholder="ابحث بالاسم أو البريد الإلكتروني"
+                      value={assignableUsersSearch}
+                      onChange={(e) => setAssignableUsersSearch(e.target.value)}
+                      maxLength={150}
+                    />
+                    <label htmlFor="assignUserId">تعيين لموظف</label>
+                    <select
+                      id="assignUserId"
+                      value={assignUserId}
+                      onChange={(e) => setAssignUserId(e.target.value)}
+                      disabled={assignableUsersLoading || assignableUsers.length === 0}
+                    >
+                      <option value="">— دون تعيين موظف —</option>
+                      {assignableUsers.map((candidate) => (
+                        <option key={candidate.id} value={candidate.id}>
+                          {candidate.fullName} ({candidate.email})
+                        </option>
+                      ))}
+                    </select>
+                    {assignableUsersLoading && <p className="cd-assign-hint">جارٍ تحميل الموظفين…</p>}
+                    {assignableUsersError && <div className="alert alert-danger cd-alert-sm" role="alert">{assignableUsersError}</div>}
+                    {!assignableUsersLoading && !assignableUsersError && assignableUsersTotal > assignableUsers.length && (
+                      <p className="cd-assign-hint">
+                        تظهر {assignableUsers.length} من {assignableUsersTotal} موظفاً مؤهلاً؛ استخدم البحث لتضييق النتائج.
+                      </p>
+                    )}
+                    {!assignableUsersLoading && !assignableUsersError && assignableUsers.length === 0 && (
+                      <p className="cd-assign-hint">لا يوجد موظفون مؤهلون في نطاق التعيين المحدد.</p>
+                    )}
                   </div>
                   <div className="field cd-label-spaced">
                     <label htmlFor="assignReason">

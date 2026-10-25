@@ -231,6 +231,33 @@ export const updateComplaintStatus = async (
   return res.data.data;
 };
 
+export interface ComplaintAssigneeDto {
+  id: number;
+  fullName: string;
+  email: string;
+  primaryOrganizationNodeId: number | null;
+}
+
+export interface ComplaintAssigneeListResponse {
+  data: ComplaintAssigneeDto[];
+  pagination: { total: number; page: number; limit: number; totalPages: number };
+}
+
+export const fetchComplaintAssignees = async (
+  complaintId: number,
+  organizationNodeId: number | null,
+  search = '',
+  page = 1
+): Promise<ComplaintAssigneeListResponse> => {
+  const params: Record<string, string | number> = { page, limit: 50 };
+  if (organizationNodeId !== null) params.organizationNodeId = organizationNodeId;
+  if (search.trim()) params.search = search.trim();
+  const res = await axiosClient.get<{ success: boolean; data: ComplaintAssigneeDto[]; pagination: ComplaintAssigneeListResponse['pagination'] }>(
+    `/complaints/${complaintId}/assignable-users`, { params }
+  );
+  return { data: res.data.data, pagination: res.data.pagination };
+};
+
 export const updateComplaintAssignment = async (
   id: number,
   assigneeUserId: number | null,

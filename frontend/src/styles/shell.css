@@ -1,4 +1,4 @@
-﻿/* ============================================================
+/* ============================================================
    CFMS Shell — application chrome (sidebar, header, mobile nav,
    command menu, user menu). Self-contained: defines its own --sh-*
    variables so it cannot break when other stylesheets evolve.
@@ -454,11 +454,12 @@
 }
 [cmdk-dialog] {
   position: fixed;
-  inset-block-start: 16vh;
-  inset-inline: 0;
+  inset-block-start: clamp(12px, 12vh, 96px);
+  inset-inline: 12px;
   margin-inline: auto;
   z-index: 81;
-  inline-size: min(560px, calc(100vw - 32px));
+  inline-size: min(640px, calc(100vw - 24px));
+  max-block-size: calc(100dvh - 24px);
 }
 [cmdk-root] {
   background: var(--sh-surface);
@@ -466,7 +467,8 @@
   border: 1px solid var(--sh-border);
   border-radius: 12px;
   box-shadow: var(--shadow-overlay, 0 16px 40px rgba(15, 40, 44, 0.22));
-  overflow: clip;
+  max-block-size: 100%;
+  overflow: hidden;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -477,9 +479,13 @@
   position: relative;
   display: flex;
   align-items: center;
-  gap: var(--space-2, 8px);
-  padding-inline: var(--cmdk-pad-inline);
+  gap: var(--space-3, 12px);
+  min-block-size: 56px;
+  padding: 8px var(--cmdk-pad-inline);
   border-block-end: 1px solid var(--sh-border);
+}
+.cmdk-search:focus-within {
+  box-shadow: inset 0 -2px var(--sh-primary);
 }
 .cmdk-search__icon {
   position: absolute;
@@ -491,7 +497,7 @@
 .cmdk-search__input {
   inline-size: 100%;
   min-inline-size: 0;
-  padding-block: 14px;
+  padding-block: 8px;
   padding-inline-start: calc(var(--cmdk-pad-inline) + 24px);
   padding-inline-end: var(--space-2, 8px);
   border: none;
@@ -509,7 +515,8 @@
 }
 .cmdk-esc {
   flex: none;
-  padding: 3px 7px;
+  min-block-size: 30px;
+  padding: 4px 8px;
   border: 1px solid var(--sh-border);
   border-radius: 5px;
   background: var(--sh-bg);
@@ -525,11 +532,11 @@
   color: var(--sh-text);
   border-color: var(--sh-primary);
 }
-[cmdk-list] { max-block-size: 320px; overflow-y: auto; padding: 6px; list-style: none; margin: 0; }
 [cmdk-list] {
+  max-block-size: min(420px, 58vh);
   overscroll-behavior: contain;
-  padding: var(--space-2, 8px);
-  padding-inline-end: calc(var(--cmdk-pad-inline) - 6px);
+  overflow-y: auto;
+  padding: 6px;
   scrollbar-width: thin;
   scrollbar-color: var(--sh-scroll-thumb) var(--sh-scroll-track);
 }
@@ -546,19 +553,20 @@
 [cmdk-list]::-webkit-scrollbar-thumb:hover {
   background: var(--sh-primary);
 }
-[cmdk-group-heading] { padding: 8px 10px 4px; font-size: 11px; font-weight: 600; color: var(--sh-muted); }
 [cmdk-group-heading] {
-  padding-block: var(--space-3, 12px) var(--space-1, 4px);
+  padding-block: 8px 4px;
   padding-inline: var(--cmdk-pad-inline);
   font-size: var(--text-xs, 11px);
   font-weight: var(--fw-semibold, 600);
   letter-spacing: 0.04em;
 }
-[cmdk-item] { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 8px; font-size: 13.5px; cursor: pointer; }
 [cmdk-item] {
   gap: var(--space-3, 12px);
   min-inline-size: 0;
-  padding: var(--space-3, 10px) var(--cmdk-pad-inline);
+  min-block-size: 40px;
+  padding: 9px var(--cmdk-pad-inline);
+  border-radius: 8px;
+  font-size: 13.5px;
   font-weight: var(--fw-medium, 500);
   color: var(--sh-text);
 }
@@ -574,14 +582,11 @@
 [cmdk-item][data-selected='true'] svg {
   color: currentColor;
 }
-[cmdk-empty] { padding: 20px; text-align: center; font-size: 13px; color: var(--sh-muted); }
-
 .cmdk-item__label {
   flex: 1;
   min-inline-size: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
 }
 .cmdk-item__badge {
   flex: none;
@@ -603,6 +608,8 @@
 [cmdk-empty] {
   padding: var(--space-6, 24px);
   font-size: var(--text-sm, 13px);
+  color: var(--sh-muted);
+  text-align: center;
 }
 
 .theme-toggle {
@@ -711,6 +718,15 @@
   }
   .usermenu-name { display: none; }
   .app-shell__main { padding: 10px; }
+  [cmdk-dialog] {
+    inset-block-start: 8px;
+    inset-inline: 8px;
+    inline-size: calc(100vw - 16px);
+    max-block-size: calc(100dvh - 16px);
+  }
+  [cmdk-list] {
+    max-block-size: min(58vh, calc(100dvh - 112px));
+  }
 }
 
 @media (max-width: 350px) {

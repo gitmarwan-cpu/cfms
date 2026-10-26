@@ -874,6 +874,7 @@ textarea:focus-visible {
 .admin-table-wrap { overflow-x:auto; -webkit-overflow-scrolling:touch; }
 .admin-state { padding:42px 20px; text-align:center; background:var(--color-surface); border:1px dashed var(--color-border); border-radius:var(--radius-md); color:var(--color-text-muted); }
 .admin-readonly-note { padding:12px 14px; margin-bottom:16px; border:1px solid var(--color-border); border-radius:var(--radius-sm); background:var(--color-primary-light); color:var(--color-primary-dark); font-size:.9rem; }
+:root.dark .admin-readonly-note, :root.dark .admin-forbidden h2 { color: var(--color-text); }
 .admin-forbidden { max-width:620px; margin:48px auto; padding:40px 24px; text-align:center; background:var(--color-surface); border:1px solid var(--color-border); border-radius:var(--radius-md); box-shadow:var(--shadow-card); }
 .admin-forbidden__icon { font-size:2rem; margin-bottom:12px; }
 .admin-forbidden h2 { margin:0 0 8px; color:var(--color-primary-dark); font-family:var(--font-display); }

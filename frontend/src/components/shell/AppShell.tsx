@@ -6,6 +6,7 @@ import Sidebar from './Sidebar';
 import Header from './Header';
 import MobileNav from './MobileNav';
 import CommandMenu from './CommandMenu';
+import { useAuth } from '../../context/AuthContext';
 
 const COLLAPSE_KEY = 'cfms.sidebar.collapsed';
 
@@ -30,6 +31,7 @@ const writeCollapsed = (value: boolean): void => {
  *  DirectionProvider level so every primitive positions correctly. */
 export default function AppShell() {
   const location = useLocation();
+  const { currentOrganizationId } = useAuth();
   const [collapsed, setCollapsed] = useState<boolean>(readCollapsed);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
@@ -46,6 +48,7 @@ export default function AppShell() {
   const openCommand = useCallback(() => setCommandOpen(true), []);
   const setCommand = useCallback((open: boolean) => setCommandOpen(open), []);
   const isPlatformRoute = location.pathname === '/admin/platform' || location.pathname.startsWith('/admin/platform/');
+  const tenantScopeKey = isPlatformRoute ? 'platform' : String(currentOrganizationId ?? 'none');
 
   return (
     <DirectionProvider dir="rtl">
@@ -59,7 +62,7 @@ export default function AppShell() {
             showOrganizationSwitcher={!isPlatformRoute}
             isMobileOpen={mobileOpen}
           />
-          <main id="main-content" className="app-shell__main">
+          <main key={tenantScopeKey} id="main-content" className="app-shell__main">
             <Outlet />
           </main>
         </div>

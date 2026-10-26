@@ -4,6 +4,7 @@ import OrganizationSwitcher from '../admin/OrganizationSwitcher';
 import NotificationCenter from '../admin/NotificationCenter';
 import ThemeToggle from './ThemeToggle';
 import UserMenu from './UserMenu';
+import { useAuth } from '../../context/AuthContext';
 
 interface HeaderProps {
   onMenuClick: () => void;
@@ -21,6 +22,7 @@ export default function Header({
   isMobileOpen = false,
 }: HeaderProps) {
   const location = useLocation();
+  const { currentOrganizationId } = useAuth();
   const isPlatformRoute = location.pathname === '/admin/platform' || location.pathname.startsWith('/admin/platform/');
 
   return (
@@ -52,7 +54,7 @@ export default function Header({
         <kbd className="header__kbd" dir="ltr" aria-hidden="true">Ctrl K</kbd>
       </button>
       <ThemeToggle />
-      {!isPlatformRoute && <NotificationCenter />}
+      {!isPlatformRoute && <NotificationCenter key={String(currentOrganizationId ?? 'none')} />}
       <UserMenu />
     </header>
   );

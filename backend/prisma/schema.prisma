@@ -157,6 +157,8 @@ model sla_rules {
   reference_list_items_sla_rules_priority_item_idToreference_list_items reference_list_items?         @relation("sla_rules_priority_item_idToreference_list_items", fields: [priority_item_id], references: [id])
   complaints                                                            complaints[]
   complaint_escalation_events                                           complaint_escalation_events[]
+  complaint_sla_history_previous_rule                                   complaint_sla_history[]       @relation("ComplaintSlaHistoryPreviousRule")
+  complaint_sla_history_new_rule                                        complaint_sla_history[]       @relation("ComplaintSlaHistoryNewRule")
 
   @@index([organization_id], map: "sla_rules_organization_id")
   @@index([organization_id, is_active], map: "sla_rules_organization_active")
@@ -185,6 +187,61 @@ model complaint_escalation_events {
 
   @@index([complaint_id], map: "complaint_escalation_events_complaint_id")
   @@index([organization_id, created_at], map: "complaint_escalation_events_organization_created_at")
+}
+
+model complaint_sla_history {
+  id                              Int             @id @default(autoincrement())
+  organization_id                Int
+  complaint_id                   Int
+  actor_user_id                  Int?
+  event_source                   String          @db.VarChar(30)
+  recorded_at                    DateTime        @db.Timestamptz(6)
+  original_cycle_start           DateTime        @db.Timestamptz(6)
+  previous_category_item_id      Int?
+  new_category_item_id           Int?
+  previous_category_code         String          @db.VarChar(60)
+  new_category_code              String          @db.VarChar(60)
+  previous_priority_item_id      Int?
+  new_priority_item_id           Int?
+  previous_priority_code         String?         @db.VarChar(60)
+  new_priority_code              String?         @db.VarChar(60)
+  previous_is_sensitive          Boolean
+  new_is_sensitive               Boolean
+  previous_sla_rule_id           Int?
+  new_sla_rule_id                Int
+  previous_rule_snapshot         Json?
+  new_rule_snapshot              Json
+  previous_first_response_due_at DateTime?       @db.Timestamptz(6)
+  new_first_response_due_at      DateTime        @db.Timestamptz(6)
+  previous_resolution_due_at     DateTime?       @db.Timestamptz(6)
+  new_resolution_due_at          DateTime        @db.Timestamptz(6)
+  previous_sla_status             String?         @db.VarChar(30)
+  new_sla_status                  String          @db.VarChar(30)
+  actual_first_response_at        DateTime?       @db.Timestamptz(6)
+  actual_resolution_at            DateTime?       @db.Timestamptz(6)
+  previous_first_response_outcome String?         @db.VarChar(20)
+  new_first_response_outcome      String          @db.VarChar(20)
+  previous_resolution_outcome     String?         @db.VarChar(20)
+  new_resolution_outcome          String          @db.VarChar(20)
+  evidence_as_of                  DateTime        @db.Timestamptz(6)
+  previous_escalation_level       Int
+  new_escalation_level            Int
+  previous_last_escalated_at      DateTime?       @db.Timestamptz(6)
+  new_last_escalated_at           DateTime?       @db.Timestamptz(6)
+  organizations                   organizations   @relation(fields: [organization_id], references: [id], onDelete: Cascade)
+  complaints                      complaints      @relation(fields: [complaint_id], references: [id], onDelete: Cascade)
+  actor_user                      users?          @relation("ComplaintSlaHistoryActor", fields: [actor_user_id], references: [id], onDelete: SetNull)
+  previous_category               reference_list_items? @relation("ComplaintSlaHistoryPreviousCategory", fields: [previous_category_item_id], references: [id], onDelete: SetNull)
+  new_category                    reference_list_items? @relation("ComplaintSlaHistoryNewCategory", fields: [new_category_item_id], references: [id], onDelete: SetNull)
+  previous_priority               reference_list_items? @relation("ComplaintSlaHistoryPreviousPriority", fields: [previous_priority_item_id], references: [id], onDelete: SetNull)
+  new_priority                    reference_list_items? @relation("ComplaintSlaHistoryNewPriority", fields: [new_priority_item_id], references: [id], onDelete: SetNull)
+  previous_sla_rule               sla_rules?      @relation("ComplaintSlaHistoryPreviousRule", fields: [previous_sla_rule_id], references: [id], onDelete: SetNull)
+  new_sla_rule                    sla_rules       @relation("ComplaintSlaHistoryNewRule", fields: [new_sla_rule_id], references: [id], onDelete: Restrict)
+
+  @@index([organization_id, complaint_id, recorded_at], map: "complaint_sla_history_organization_complaint_recorded_at")
+  @@index([complaint_id, recorded_at], map: "complaint_sla_history_complaint_recorded_at")
+  @@index([organization_id, recorded_at], map: "complaint_sla_history_organization_recorded_at")
+  @@index([actor_user_id, recorded_at], map: "complaint_sla_history_actor_recorded_at")
 }
 
 model audit_logs {
@@ -291,6 +348,7 @@ model complaints {
   complaint_attachments                                                  complaint_attachments[]
   complaint_status_history                                               complaint_status_history[]
   complaint_escalation_events                                            complaint_escalation_events[]
+  complaint_sla_history                                                  complaint_sla_history[]
   notification_outbox                                                    notification_outbox[]
   sla_rules                                                              sla_rules?                    @relation(fields: [sla_rule_id], references: [id])
   users_complaints_assigned_to_user_idTousers                            users?                        @relation("complaints_assigned_to_user_idTousers", fields: [assigned_to_user_id], references: [id])
@@ -481,6 +539,7 @@ model organizations {
   sla_rules                           sla_rules[]
   complaint_escalation_events         complaint_escalation_events[]
   complaint_escalation_events_assigned complaint_escalation_events[] @relation("EscalationAssignedOrganization")
+  complaint_sla_history                complaint_sla_history[]
   notification_outbox                 notification_outbox[]
 
   @@index([country_id], map: "organizations_country_id")
@@ -527,6 +586,10 @@ model reference_list_items {
   complaints_complaints_category_item_idToreference_list_items complaints[]    @relation("complaints_category_item_idToreference_list_items")
   complaints_complaints_channel_item_idToreference_list_items  complaints[]    @relation("complaints_channel_item_idToreference_list_items")
   complaints_complaints_priority_item_idToreference_list_items complaints[]    @relation("complaints_priority_item_idToreference_list_items")
+  complaint_sla_history_previous_category                         complaint_sla_history[] @relation("ComplaintSlaHistoryPreviousCategory")
+  complaint_sla_history_new_category                               complaint_sla_history[] @relation("ComplaintSlaHistoryNewCategory")
+  complaint_sla_history_previous_priority                         complaint_sla_history[] @relation("ComplaintSlaHistoryPreviousPriority")
+  complaint_sla_history_new_priority                               complaint_sla_history[] @relation("ComplaintSlaHistoryNewPriority")
   sla_rules_sla_rules_category_item_idToreference_list_items   sla_rules[]     @relation("sla_rules_category_item_idToreference_list_items")
   sla_rules_sla_rules_priority_item_idToreference_list_items   sla_rules[]     @relation("sla_rules_priority_item_idToreference_list_items")
   reference_lists                                              reference_lists @relation(fields: [reference_list_id], references: [id])
@@ -740,6 +803,7 @@ model users {
   notification_outbox                              notification_outbox[]
   complaint_escalation_events                      complaint_escalation_events[]
   complaint_escalation_events_assigned             complaint_escalation_events[] @relation("EscalationAssignedUser")
+  complaint_sla_history                             complaint_sla_history[] @relation("ComplaintSlaHistoryActor")
   organizations                                    organizations?                @relation(fields: [default_organization_id], references: [id])
   primary_organization_node                        organizations?                @relation("UserPrimaryOrganizationNode", fields: [primary_organization_node_id], references: [id])
 

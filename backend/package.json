@@ -4,11 +4,12 @@
   "description": "Complaints & Feedback Management System - Backend API",
   "main": "dist/server.js",
   "scripts": {
+    "prestart": "npm run build",
     "start": "node dist/server.js",
     "dev": "cross-env NODE_ENV=development nodemon --exec tsx src/server.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
-    "migrate": "prisma migrate deploy",
+    "migrate": "tsx scripts/migrateWithIdentity.ts",
     "seed": "prisma db seed",
     "test": "cross-env NODE_ENV=test jest --runInBand --detectOpenHandles",
     "bootstrap:test": "tsx prisma/bootstrapTestDb.ts"

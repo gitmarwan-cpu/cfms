@@ -5,11 +5,11 @@ import ApiError from '../utils/ApiError';
 import * as locationService from './locationService';
 import { recordAuditEvent } from './auditService';
 import { createNotification } from './notificationService';
-import { resolveComplaintSlaFields, slaStatusForStatusChange } from './slaService';
+import { calculateDueDates, computeSlaStatus, matchSlaRule, resolveComplaintSlaFields, slaStatusForStatusChange } from './slaService';
 import { sendComplaintReceipt, sendTrackingPinUpdate } from './whatsappService';
 import generateReferenceCode from '../utils/generateReferenceCode';
 import { generatePin, hashPin, verifyPin } from '../utils/pin';
-import { resolveActiveItem } from './referenceDataService';
+import { resolveActiveItem, resolveActiveItemWithClient } from './referenceDataService';
 import { cleanupUploadedFiles, resolveStoredUploadPath } from '../middlewares/upload';
 
 type DatabaseClient = typeof prisma | Prisma.TransactionClient;
@@ -413,6 +413,54 @@ const INVALID_TRACKING_ERROR = 'رقم مرجعي أو رمز متابعة غي�
 const INVALID_LOCATION_ERROR = 'المحافظة أو المديرية غير صالحة';
 const WORKFLOW_CODE = 'complaint_default';
 const INVALID_TRANSITION_ERROR = 'انتقال حالة الطلب غير مسموح ضمن سير العمل الحالي';
+const RECLASSIFIABLE_STATUSES = ['new', 'in_review', 'resolved'] as const;
+
+type ReclassificationPayload = {
+  category?: unknown;
+  priority?: unknown;
+};
+
+const jsonDate = (value: Date | null | undefined): string | null => value ? value.toISOString() : null;
+
+const nextWriteDate = (now: Date, previous: Date): Date =>
+  new Date(Math.max(now.getTime(), previous.getTime() + 1));
+
+const ruleSnapshot = (rule: {
+  complaint_type: string | null;
+  category_item_id: number | null;
+  priority_item_id: number | null;
+  is_sensitive: boolean | null;
+  first_response_hours: number;
+  resolution_hours: number;
+  escalation_interval_hours: number;
+  max_escalation_level: number;
+  is_active: boolean;
+}) => ({
+  complaintType: rule.complaint_type,
+  categoryItemId: rule.category_item_id,
+  priorityItemId: rule.priority_item_id,
+  isSensitive: rule.is_sensitive,
+  firstResponseHours: rule.first_response_hours,
+  resolutionHours: rule.resolution_hours,
+  escalationIntervalHours: rule.escalation_interval_hours,
+  maxEscalationLevel: rule.max_escalation_level,
+  isActive: rule.is_active,
+});
+
+const complianceOutcome = (actual: Date | null, due: Date | null, asOf: Date): string | null => {
+  if (!due) return null;
+  if (actual) return actual.getTime() <= due.getTime() ? 'met' : 'breached';
+  return asOf.getTime() <= due.getTime() ? 'pending' : 'breached';
+};
+
+const requiredComplianceOutcome = (actual: Date | null, due: Date, asOf: Date): string => {
+  const outcome = complianceOutcome(actual, due, asOf);
+  if (!outcome) throw new ApiError(500, 'تعذر حساب نتيجة مهلة الشكوى');
+  return outcome;
+};
+
+const forcesSensitive = (meta: Prisma.JsonValue | null): boolean =>
+  !!meta && typeof meta === 'object' && !Array.isArray(meta) && (meta as { forcesSensitive?: unknown }).forcesSensitive === true;
 
 const getWorkflowState = async (client: DatabaseClient, stateCode: string) => {
   const definition = await client.workflow_definitions.findFirst({
@@ -859,7 +907,7 @@ export const createComplaint = async (
   // Safe async WhatsApp notification (fire and forget)
   if (result.phone && result.referenceCode) {
     sendComplaintReceipt(parsedOrganizationId, result.phone, result.referenceCode, result.trackingPin)
-      .catch((error: unknown) => console.error('[WhatsApp] Unhandled error:', error));
+      .catch(() => console.error('[WhatsApp] Receipt delivery failed after dispatch.'));
   }
 
   return { complaint: result.complaint, trackingPin: result.trackingPin };
@@ -1057,6 +1105,7 @@ export const updateComplaintStatus = async (
         assigned_to_organization_id: true,
         sla_due_at: true,
         sla_first_responded_at: true,
+        write_date: true,
       },
     });
     if (!complaint) throw new ApiError(404, NOT_FOUND_ERROR);
@@ -1089,8 +1138,12 @@ export const updateComplaintStatus = async (
     if (newStatus === 'resolved' && (normalizedNote === null || normalizedNote === '')) {
       throw new ApiError(422, 'ملاحظة الحل مطلوبة عند حل الشكوى');
     }
+    if (newStatus === 'rejected' && (normalizedNote === null || normalizedNote === '')) {
+      throw new ApiError(422, 'سبب الرفض مطلوب عند رفض الشكوى');
+    }
 
     const statusChangedAt = new Date();
+    const writeDate = nextWriteDate(statusChangedAt, complaint.write_date);
     const slaPatch = slaStatusForStatusChange({
       previousStatus: complaint.status,
       nextStatus: newStatus,
@@ -1099,11 +1152,16 @@ export const updateComplaintStatus = async (
       now: statusChangedAt,
     });
     const updateResult = await tx.complaints.updateMany({
-      where: { id: complaint.id, organization_id: parsedOrganizationId, status: complaint.status },
+      where: {
+        id: complaint.id,
+        organization_id: parsedOrganizationId,
+        status: complaint.status,
+        write_date: complaint.write_date,
+      },
       data: {
         status: newStatus as Prisma.complaintsUpdateInput['status'],
         workflow_state_id: targetWorkflowState.stateId,
-        write_date: statusChangedAt,
+        write_date: writeDate,
         write_uid: parsedChangedByUserId,
         ...slaPatch,
       },
@@ -1139,6 +1197,254 @@ export const updateComplaintStatus = async (
         metadata: { fromStatus: complaint.status, toStatus: newStatus },
       });
     }
+
+    const updated = await tx.complaints.findFirst({
+      where: { id: complaint.id, organization_id: parsedOrganizationId },
+      select: DETAIL_COMPLAINT_SELECT,
+    });
+    if (!updated) throw new ApiError(404, NOT_FOUND_ERROR);
+    const referenceItems = await loadComplainantReferenceItems([updated], tx);
+    return mapComplaint(updated, referenceItems);
+  });
+};
+
+export const reclassifyComplaint = async (
+  organizationId: IdInput,
+  id: IdInput,
+  payload: ReclassificationPayload,
+  actorUserId: IdInput,
+  actorScope: ComplaintActorScope
+) => {
+  const parsedOrganizationId = requireOrganizationId(organizationId);
+  const parsedId = requireComplaintId(id);
+  const parsedActorUserId = toPositiveInteger(actorUserId);
+  assertComplaintActorScopeTenant(parsedOrganizationId, actorScope);
+
+  const payloadKeys = Object.keys(payload || {});
+  if (payloadKeys.some((key) => key !== 'category' && key !== 'priority') || payloadKeys.length === 0) {
+    throw new ApiError(422, 'يجب تحديد التصنيف أو الأولوية فقط');
+  }
+  const hasCategory = Object.prototype.hasOwnProperty.call(payload, 'category');
+  const hasPriority = Object.prototype.hasOwnProperty.call(payload, 'priority') && payload.priority !== undefined;
+  if (!hasCategory && !hasPriority) throw new ApiError(422, 'يجب تحديد التصنيف أو الأولوية');
+  if (hasCategory && (typeof payload.category !== 'string' || payload.category.trim() === '')) {
+    throw new ApiError(422, 'تصنيف الشكوى غير صالح');
+  }
+  if (hasPriority && payload.priority !== null && (typeof payload.priority !== 'string' || payload.priority.trim() === '')) {
+    throw new ApiError(422, 'أولوية الشكوى غير صالحة');
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const complaint = await tx.complaints.findFirst({
+      where: { id: parsedId, organization_id: parsedOrganizationId },
+      select: {
+        id: true,
+        type: true,
+        status: true,
+        category_item_id: true,
+        priority_item_id: true,
+        is_sensitive: true,
+        create_date: true,
+        write_date: true,
+        sla_rule_id: true,
+        sla_due_at: true,
+        sla_first_response_due_at: true,
+        sla_first_responded_at: true,
+        sla_status: true,
+        escalation_level: true,
+        last_escalated_at: true,
+        assigned_to_organization_id: true,
+        reference_list_items_complaints_category_item_idToreference_list_items: {
+          select: { id: true, code: true, meta: true },
+        },
+        reference_list_items_complaints_priority_item_idToreference_list_items: {
+          select: { id: true, code: true },
+        },
+      },
+    });
+    if (!complaint) throw new ApiError(404, NOT_FOUND_ERROR);
+
+    assertComplaintOperationalAuthority(complaint, actorScope, 'complaints.reclassify');
+    if (!(RECLASSIFIABLE_STATUSES as readonly string[]).includes(complaint.status)) {
+      throw new ApiError(409, 'لا يمكن إعادة تصنيف شكوى نهائية');
+    }
+
+    const categoryCode = hasCategory
+      ? (payload.category as string).trim()
+      : complaint.reference_list_items_complaints_category_item_idToreference_list_items.code;
+    const priorityCode = hasPriority
+      ? (payload.priority === null ? null : (payload.priority as string).trim())
+      : complaint.reference_list_items_complaints_priority_item_idToreference_list_items?.code ?? null;
+
+    const categoryItem = await resolveActiveItemWithClient(tx, 'complaint_category', categoryCode, parsedOrganizationId);
+    const priorityItem = priorityCode === null
+      ? null
+      : await resolveActiveItemWithClient(tx, 'priority', priorityCode, parsedOrganizationId);
+
+    if (categoryItem.id === complaint.category_item_id && (priorityItem?.id ?? null) === complaint.priority_item_id) {
+      throw new ApiError(422, 'التصنيف والأولوية المحددان مطابقان للقيم الحالية');
+    }
+
+    const nextSensitive = complaint.is_sensitive || forcesSensitive(categoryItem.meta);
+    const rule = await matchSlaRule(tx, parsedOrganizationId, {
+      type: complaint.type,
+      categoryItemId: categoryItem.id,
+      priorityItemId: priorityItem?.id ?? null,
+      isSensitive: nextSensitive,
+      createdAt: complaint.create_date,
+    });
+    if (!rule) throw new ApiError(422, 'لا توجد قاعدة مهلة معالجة نشطة للتصنيف والأولوية المحددين');
+
+    const now = new Date();
+    const writeDate = nextWriteDate(now, complaint.write_date);
+    const due = calculateDueDates(complaint.create_date, rule.first_response_hours, rule.resolution_hours);
+    const resolvedHistory = await tx.complaint_status_history.findFirst({
+      where: { complaint_id: complaint.id, to_status: 'resolved' },
+      orderBy: { created_at: 'asc' },
+      select: { created_at: true },
+    });
+    const actualResolutionAt = resolvedHistory?.created_at ?? null;
+    if (complaint.status === 'resolved' && !actualResolutionAt) {
+      throw new ApiError(409, 'لا يمكن إعادة تصنيف شكوى محلولة دون وقت حل موثوق');
+    }
+    const nextSlaStatus = complaint.status === 'resolved' && actualResolutionAt
+      ? (actualResolutionAt.getTime() <= due.dueAt.getTime() ? 'met' : 'overdue')
+      : computeSlaStatus({ slaDueAt: due.dueAt, status: complaint.status, now });
+    const previousRule = complaint.sla_rule_id
+      ? await tx.sla_rules.findUnique({
+          where: { id: complaint.sla_rule_id },
+          select: {
+            complaint_type: true,
+            category_item_id: true,
+            priority_item_id: true,
+            is_sensitive: true,
+            first_response_hours: true,
+            resolution_hours: true,
+            escalation_interval_hours: true,
+            max_escalation_level: true,
+            is_active: true,
+          },
+        })
+      : null;
+    const previousFirstResponseOutcome = complianceOutcome(
+      complaint.sla_first_responded_at,
+      complaint.sla_first_response_due_at,
+      now
+    );
+    const previousResolutionOutcome = complianceOutcome(actualResolutionAt, complaint.sla_due_at, now);
+    const newFirstResponseOutcome = complaint.sla_first_responded_at
+      ? 'not_recomputed'
+      : requiredComplianceOutcome(null, due.firstResponseDueAt, now);
+    const newResolutionOutcome = requiredComplianceOutcome(actualResolutionAt, due.dueAt, now);
+
+    const updateResult = await tx.complaints.updateMany({
+      where: {
+        id: complaint.id,
+        organization_id: parsedOrganizationId,
+        status: complaint.status,
+        category_item_id: complaint.category_item_id,
+        priority_item_id: complaint.priority_item_id,
+        write_date: complaint.write_date,
+      },
+      data: {
+        category_item_id: categoryItem.id,
+        priority_item_id: priorityItem?.id ?? null,
+        is_sensitive: nextSensitive,
+        sla_rule_id: rule.id,
+        sla_due_at: due.dueAt,
+        sla_first_response_due_at: due.firstResponseDueAt,
+        sla_first_responded_at: complaint.sla_first_responded_at,
+        sla_status: nextSlaStatus,
+        escalation_level: complaint.escalation_level,
+        last_escalated_at: complaint.last_escalated_at,
+        write_date: writeDate,
+        write_uid: parsedActorUserId,
+      },
+    });
+    if (updateResult.count !== 1) throw new ApiError(409, 'تغيرت الشكوى أثناء العملية، أعد المحاولة');
+
+    const previousRuleSnapshot = previousRule ? ruleSnapshot(previousRule) : undefined;
+    const newRuleSnapshot = ruleSnapshot(rule);
+    const history = await tx.complaint_sla_history.create({
+      data: {
+        organization_id: parsedOrganizationId,
+        complaint_id: complaint.id,
+        actor_user_id: parsedActorUserId,
+        event_source: 'reclassification',
+        recorded_at: now,
+        original_cycle_start: complaint.create_date,
+        previous_category_item_id: complaint.category_item_id,
+        new_category_item_id: categoryItem.id,
+        previous_category_code: complaint.reference_list_items_complaints_category_item_idToreference_list_items.code,
+        new_category_code: categoryItem.code,
+        previous_priority_item_id: complaint.priority_item_id,
+        new_priority_item_id: priorityItem?.id ?? null,
+        previous_priority_code: complaint.reference_list_items_complaints_priority_item_idToreference_list_items?.code ?? null,
+        new_priority_code: priorityItem?.code ?? null,
+        previous_is_sensitive: complaint.is_sensitive,
+        new_is_sensitive: nextSensitive,
+        previous_sla_rule_id: complaint.sla_rule_id,
+        new_sla_rule_id: rule.id,
+        previous_rule_snapshot: previousRuleSnapshot as Prisma.InputJsonValue | undefined,
+        new_rule_snapshot: newRuleSnapshot as Prisma.InputJsonValue,
+        previous_first_response_due_at: complaint.sla_first_response_due_at,
+        new_first_response_due_at: due.firstResponseDueAt,
+        previous_resolution_due_at: complaint.sla_due_at,
+        new_resolution_due_at: due.dueAt,
+        previous_sla_status: complaint.sla_status,
+        new_sla_status: nextSlaStatus,
+        actual_first_response_at: complaint.sla_first_responded_at,
+        actual_resolution_at: actualResolutionAt,
+        previous_first_response_outcome: previousFirstResponseOutcome,
+        new_first_response_outcome: newFirstResponseOutcome,
+        previous_resolution_outcome: previousResolutionOutcome,
+        new_resolution_outcome: newResolutionOutcome,
+        evidence_as_of: now,
+        previous_escalation_level: complaint.escalation_level,
+        new_escalation_level: complaint.escalation_level,
+        previous_last_escalated_at: complaint.last_escalated_at,
+        new_last_escalated_at: complaint.last_escalated_at,
+      },
+    });
+
+    await recordAuditEvent(tx, {
+      organizationId: parsedOrganizationId,
+      actorUserId: parsedActorUserId,
+      action: 'complaint.reclassified',
+      entityType: 'complaint',
+      entityId: complaint.id,
+      metadata: {
+        previousCategoryItemId: complaint.category_item_id,
+        newCategoryItemId: categoryItem.id,
+        previousCategoryCode: complaint.reference_list_items_complaints_category_item_idToreference_list_items.code,
+        newCategoryCode: categoryItem.code,
+        previousPriorityItemId: complaint.priority_item_id,
+        newPriorityItemId: priorityItem?.id ?? null,
+        previousPriorityCode: complaint.reference_list_items_complaints_priority_item_idToreference_list_items?.code ?? null,
+        newPriorityCode: priorityItem?.code ?? null,
+        previousIsSensitive: complaint.is_sensitive,
+        newIsSensitive: nextSensitive,
+        previousSlaRuleId: complaint.sla_rule_id,
+        newSlaRuleId: rule.id,
+        previousSlaDueAt: jsonDate(complaint.sla_due_at),
+        newSlaDueAt: jsonDate(due.dueAt),
+        previousSlaFirstResponseDueAt: jsonDate(complaint.sla_first_response_due_at),
+        newSlaFirstResponseDueAt: jsonDate(due.firstResponseDueAt),
+        previousFirstResponseOutcome,
+        newFirstResponseOutcome,
+        previousResolutionOutcome,
+        newResolutionOutcome,
+        previousSlaStatus: complaint.sla_status,
+        newSlaStatus: nextSlaStatus,
+        previousEscalationLevel: complaint.escalation_level,
+        newEscalationLevel: complaint.escalation_level,
+        previousLastEscalatedAt: jsonDate(complaint.last_escalated_at),
+        newLastEscalatedAt: jsonDate(complaint.last_escalated_at),
+        slaHistoryId: history.id,
+        originalCycleStart: jsonDate(complaint.create_date),
+        reclassifiedAt: jsonDate(now),
+      } as Prisma.InputJsonValue,
+    });
 
     const updated = await tx.complaints.findFirst({
       where: { id: complaint.id, organization_id: parsedOrganizationId },

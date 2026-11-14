@@ -94,6 +94,7 @@ type SelectedReferenceItem = Prisma.reference_list_itemsGetPayload<{ select: typ
 type ReferenceListForMapping = SelectedReferenceList & {
   reference_list_items?: SelectedReferenceItem[];
 };
+type DatabaseClient = typeof prisma | Prisma.TransactionClient;
 
 const nullableJsonInput = (
   value: Prisma.InputJsonValue | null
@@ -347,6 +348,27 @@ export const updateItem = async (
 export const resolveActiveItem = async (key: string, code: string, organizationId: number) => {
   const list = await getEffectiveList(key, organizationId);
   const item = await prisma.reference_list_items.findFirst({
+    where: { reference_list_id: list.id, code, is_active: true },
+    select: ITEM_SELECT,
+  });
+  if (!item) {
+    throw new ApiError(422, `عنصر القائمة المرجعية '${code}' غير موجود أو غير مفعّل في قائمة '${key}'`);
+  }
+  return item;
+};
+
+/** Transaction-aware resolver for atomic complaint mutations. */
+export const resolveActiveItemWithClient = async (
+  client: DatabaseClient,
+  key: string,
+  code: string,
+  organizationId: number
+) => {
+  const ownList = await client.reference_lists.findFirst({ where: { key, organization_id: organizationId } });
+  const list = ownList || await client.reference_lists.findFirst({ where: { key, organization_id: null } });
+  if (!list) throw new ApiError(422, `القائمة المرجعية '${key}' غير موجودة`);
+
+  const item = await client.reference_list_items.findFirst({
     where: { reference_list_id: list.id, code, is_active: true },
     select: ITEM_SELECT,
   });

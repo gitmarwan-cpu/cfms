@@ -3,12 +3,22 @@
 const { createUserWithRole, createOrganization, prisma } = require('./setup');
 const request = require('supertest');
 const { default: app } = require('../src/app');
+const { decryptSecret, isEncryptedSecretFormat, resolveEncryptionKey } = require('../src/utils/encryption');
+const {
+  WHATSAPP_API_KEY_MAX_LENGTH,
+  WHATSAPP_PHONE_NUMBER_ID_MAX_LENGTH,
+} = require('../src/validations/organizationValidation');
 
 describe('Organization Settings API', () => {
   let adminToken;
   let organization;
+  let foreignAdminToken;
+  let foreignOrganization;
+  const testEncryptionKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  const previousEncryptionKey = process.env.SETTINGS_ENCRYPTION_KEY;
 
   beforeAll(async () => {
+    process.env.SETTINGS_ENCRYPTION_KEY = testEncryptionKey;
     organization = await createOrganization({ legalName: 'مؤسسة تجريبية للاختبار', slug: 'test-org-settings' });
     await prisma.organizations.update({
       where: { id: organization.id },
@@ -22,6 +32,19 @@ describe('Organization Settings API', () => {
 
     const res = await request(app).post('/api/auth/login').send({ email: user.email, password: 'Password123' });
     adminToken = res.body.data.token;
+
+    foreignOrganization = await createOrganization({ legalName: 'مؤسسة أجنبية للاختبار', slug: 'test-org-settings-foreign' });
+    const { user: foreignUser } = await createUserWithRole(
+      { fullName: 'مدير المؤسسة الأجنبية', email: 'org.admin.foreign@cfms.local', roleCode: 'admin', organizationId: foreignOrganization.id },
+      'Password123'
+    );
+    const foreignLogin = await request(app).post('/api/auth/login').send({ email: foreignUser.email, password: 'Password123' });
+    foreignAdminToken = foreignLogin.body.data.token;
+  });
+
+  afterAll(() => {
+    if (previousEncryptionKey === undefined) delete process.env.SETTINGS_ENCRYPTION_KEY;
+    else process.env.SETTINGS_ENCRYPTION_KEY = previousEncryptionKey;
   });
 
   it('يعيد إعدادات المؤسسة العامة (الهوية البصرية) عبر البوابة العامة بدون مصادقة', async () => {
@@ -90,6 +113,302 @@ describe('Organization Settings API', () => {
       .send({ countryId: 'not-an-id' });
 
     expect(res.status).toBe(422);
+  });
+
+  it('يحفظ الإعدادات الجديدة بقيم افتراضية آمنة ويحافظ على مزود الخدمة الحالي', async () => {
+    const update = await request(app)
+      .put('/api/organization')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        notificationSettings: {
+          whatsapp: {
+            enabled: true,
+            provider: 'twilio',
+            phoneNumberId: 'twilio-sender-id',
+          },
+        },
+      });
+
+    expect(update.status).toBe(200);
+    expect(update.body.data.notificationSettings.whatsapp).toMatchObject({
+      enabled: true,
+      provider: 'twilio',
+      phoneNumberId: 'twilio-sender-id',
+      sendReference: true,
+      sendPin: true,
+      sendTrackingUrl: false,
+      notifyOnStatusChange: false,
+      notifyOnResolved: false,
+      notifyOnClosed: false,
+    });
+
+    const read = await request(app)
+      .get('/api/organization')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(read.status).toBe(200);
+    expect(read.body.data.notificationSettings.whatsapp.notifyOnClosed).toBe(false);
+  });
+
+  it('يحفظ كل خيارات Phase 1 ويحافظ على إعدادات الإشعارات غير المرتبطة', async () => {
+    const update = await request(app)
+      .put('/api/organization')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        notificationSettings: {
+          unrelatedChannel: { enabled: true, name: 'preserve-me' },
+          whatsapp: {
+            provider: 'custom',
+            sendTrackingUrl: true,
+            notifyOnStatusChange: true,
+            notifyOnResolved: true,
+            notifyOnClosed: true,
+          },
+        },
+      });
+
+    expect(update.status).toBe(200);
+    expect(update.body.data.notificationSettings).toMatchObject({
+      unrelatedChannel: { enabled: true, name: 'preserve-me' },
+      whatsapp: {
+        provider: 'custom',
+        sendTrackingUrl: true,
+        notifyOnStatusChange: true,
+        notifyOnResolved: true,
+        notifyOnClosed: true,
+      },
+    });
+  });
+
+  it('يشفر credential جديداً ويعيده مقنعاً ويحافظ عليه عند إرسال القناع', async () => {
+    const secret = 'phase-one-whatsapp-secret';
+    const first = await request(app)
+      .put('/api/organization')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ notificationSettings: { whatsapp: { apiKey: secret, provider: 'meta' } } });
+
+    expect(first.status).toBe(200);
+    expect(first.body.data.notificationSettings.whatsapp.apiKey).toBe('********');
+    expect(JSON.stringify(first.body)).not.toContain(secret);
+
+    const storedBeforeMask = await prisma.organizations.findUnique({
+      where: { id: organization.id },
+      select: { notification_settings: true },
+    });
+    const encryptedBeforeMask = storedBeforeMask.notification_settings.whatsapp.apiKey;
+    expect(isEncryptedSecretFormat(encryptedBeforeMask)).toBe(true);
+    expect(decryptSecret(encryptedBeforeMask, resolveEncryptionKey(testEncryptionKey))).toBe(secret);
+
+    for (const submittedMask of ['********', '  ********  ']) {
+      const masked = await request(app)
+        .put('/api/organization')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ notificationSettings: { whatsapp: { apiKey: submittedMask, sendTrackingUrl: false } } });
+
+      expect(masked.status).toBe(200);
+      expect(masked.body.data.notificationSettings.whatsapp.apiKey).toBe('********');
+      const storedAfterMask = await prisma.organizations.findUnique({
+        where: { id: organization.id },
+        select: { notification_settings: true },
+      });
+      expect(storedAfterMask.notification_settings.whatsapp.apiKey).toBe(encryptedBeforeMask);
+    }
+  });
+
+  it('يحافظ على credential عند حذف apiKey من الطلب، ويدعم الإزالة الصريحة فقط', async () => {
+    const secret = 'credential-preserved-until-explicit-removal';
+    const saved = await request(app)
+      .put('/api/organization')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ notificationSettings: { whatsapp: { apiKey: secret, provider: 'custom' } } });
+    expect(saved.status).toBe(200);
+
+    const beforeOmittedUpdate = await prisma.organizations.findUnique({
+      where: { id: organization.id },
+      select: { notification_settings: true },
+    });
+    const omitted = await request(app)
+      .put('/api/organization')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ notificationSettings: { whatsapp: { sendTrackingUrl: true } } });
+    expect(omitted.status).toBe(200);
+
+    const afterOmittedUpdate = await prisma.organizations.findUnique({
+      where: { id: organization.id },
+      select: { notification_settings: true },
+    });
+    expect(afterOmittedUpdate.notification_settings.whatsapp.apiKey)
+      .toBe(beforeOmittedUpdate.notification_settings.whatsapp.apiKey);
+
+    const removed = await request(app)
+      .put('/api/organization')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ notificationSettings: { whatsapp: { removeApiKey: true } } });
+    expect(removed.status).toBe(200);
+    expect(removed.body.data.notificationSettings.whatsapp).not.toHaveProperty('apiKey');
+
+    const afterRemoval = await prisma.organizations.findUnique({
+      where: { id: organization.id },
+      select: { notification_settings: true },
+    });
+    expect(afterRemoval.notification_settings.whatsapp).not.toHaveProperty('apiKey');
+    expect(afterRemoval.notification_settings.whatsapp).not.toHaveProperty('removeApiKey');
+  });
+
+  it('لا يخزن القناع كـ credential عند عدم وجود credential سابق', async () => {
+    await prisma.organizations.update({
+      where: { id: organization.id },
+      data: { notification_settings: { whatsapp: { enabled: true, provider: 'meta' } } },
+    });
+
+    const masked = await request(app)
+      .put('/api/organization')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ notificationSettings: { whatsapp: { apiKey: '  ********  ' } } });
+    expect(masked.status).toBe(200);
+
+    const stored = await prisma.organizations.findUnique({
+      where: { id: organization.id },
+      select: { notification_settings: true },
+    });
+    expect(stored.notification_settings.whatsapp).not.toHaveProperty('apiKey');
+  });
+
+  it('يقبل حدود credential والمعرّف ويرفض القيمة التي تتجاوزها', async () => {
+    const atLimit = await request(app)
+      .put('/api/organization')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        notificationSettings: {
+          whatsapp: {
+            apiKey: 'a'.repeat(WHATSAPP_API_KEY_MAX_LENGTH),
+            phoneNumberId: 'p'.repeat(WHATSAPP_PHONE_NUMBER_ID_MAX_LENGTH),
+          },
+        },
+      });
+    expect(atLimit.status).toBe(200);
+
+    const apiKeyTooLong = await request(app)
+      .put('/api/organization')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ notificationSettings: { whatsapp: { apiKey: 'a'.repeat(WHATSAPP_API_KEY_MAX_LENGTH + 1) } } });
+    expect(apiKeyTooLong.status).toBe(422);
+
+    const phoneNumberIdTooLong = await request(app)
+      .put('/api/organization')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ notificationSettings: { whatsapp: { phoneNumberId: 'p'.repeat(WHATSAPP_PHONE_NUMBER_ID_MAX_LENGTH + 1) } } });
+    expect(phoneNumberIdTooLong.status).toBe(422);
+  });
+
+  it('يرقّي credential plaintext قديمًا عند حفظ إعدادات المؤسسة دون إعادة كتابة جماعية', async () => {
+    const legacySecret = 'legacy-plaintext-whatsapp-secret';
+    await prisma.organizations.update({
+      where: { id: organization.id },
+      data: {
+        notification_settings: {
+          whatsapp: { enabled: true, provider: 'custom', apiKey: legacySecret },
+          unrelatedChannel: { enabled: true },
+        },
+      },
+    });
+
+    const read = await request(app)
+      .get('/api/organization')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(read.status).toBe(200);
+    expect(read.body.data.notificationSettings.whatsapp.apiKey).toBe('********');
+    expect(JSON.stringify(read.body)).not.toContain(legacySecret);
+
+    const update = await request(app)
+      .put('/api/organization')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ notificationSettings: { whatsapp: { apiKey: '********', sendTrackingUrl: true } } });
+    expect(update.status).toBe(200);
+
+    const stored = await prisma.organizations.findUnique({
+      where: { id: organization.id },
+      select: { notification_settings: true },
+    });
+    const migratedSecret = stored.notification_settings.whatsapp.apiKey;
+    expect(isEncryptedSecretFormat(migratedSecret)).toBe(true);
+    expect(decryptSecret(migratedSecret, resolveEncryptionKey(testEncryptionKey))).toBe(legacySecret);
+    expect(stored.notification_settings.unrelatedChannel).toEqual({ enabled: true });
+  });
+
+  it('لا يستبدل credential plaintext قديمًا إذا كان مفتاح التشفير غير مضبوط', async () => {
+    const legacySecret = 'legacy-secret-without-key';
+    await prisma.organizations.update({
+      where: { id: organization.id },
+      data: { notification_settings: { whatsapp: { enabled: true, provider: 'custom', apiKey: legacySecret } } },
+    });
+
+    delete process.env.SETTINGS_ENCRYPTION_KEY;
+    const update = await request(app)
+      .put('/api/organization')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ notificationSettings: { whatsapp: { apiKey: '********' } } });
+    process.env.SETTINGS_ENCRYPTION_KEY = testEncryptionKey;
+
+    expect(update.status).toBe(500);
+    const stored = await prisma.organizations.findUnique({
+      where: { id: organization.id },
+      select: { notification_settings: true },
+    });
+    expect(stored.notification_settings.whatsapp.apiKey).toBe(legacySecret);
+  });
+
+  it('يرفض أنواع إعدادات WhatsApp غير الصالحة', async () => {
+    const res = await request(app)
+      .put('/api/organization')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({
+        notificationSettings: {
+          whatsapp: {
+            notifyOnClosed: 'yes',
+            provider: 'unsupported',
+          },
+        },
+      });
+
+    expect(res.status).toBe(422);
+
+    const invalidRemoval = await request(app)
+      .put('/api/organization')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ notificationSettings: { whatsapp: { removeApiKey: 'yes' } } });
+    expect(invalidRemoval.status).toBe(422);
+
+    const conflictingRemoval = await request(app)
+      .put('/api/organization')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ notificationSettings: { whatsapp: { removeApiKey: true, apiKey: 'new-secret' } } });
+    expect(conflictingRemoval.status).toBe(422);
+  });
+
+  it('يمنع مستخدم مؤسسة أخرى من انتحال سياق المؤسسة أو تعديل إعداداتها', async () => {
+    const before = await prisma.organizations.findUnique({
+      where: { id: organization.id },
+      select: { notification_settings: true },
+    });
+
+    const spoofed = await request(app)
+      .put('/api/organization')
+      .set('Authorization', `Bearer ${foreignAdminToken}`)
+      .set('X-Organization-Id', String(organization.id))
+      .send({ notificationSettings: { whatsapp: { sendTrackingUrl: true } } });
+    expect(spoofed.status).toBe(403);
+
+    const own = await request(app)
+      .put('/api/organization')
+      .set('Authorization', `Bearer ${foreignAdminToken}`)
+      .send({ notificationSettings: { whatsapp: { sendTrackingUrl: true } } });
+    expect(own.status).toBe(200);
+
+    const organizationA = await prisma.organizations.findUnique({
+      where: { id: organization.id },
+      select: { notification_settings: true },
+    });
+    expect(organizationA.notification_settings).toEqual(before.notification_settings);
   });
 });
 

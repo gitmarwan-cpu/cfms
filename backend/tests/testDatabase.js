@@ -1,8 +1,13 @@
 'use strict';
 
 const { default: prisma } = require('../src/prisma/client');
+const { PrismaClient } = require('@prisma/client');
 const { Prisma } = require('@prisma/client');
-const { parseTestDatabaseUrl } = require('../src/config/testDatabaseUrl');
+const {
+  parseTestDatabaseUrl,
+  assertSameTestDatabaseTarget,
+  assertSeparateTestDatabaseCredentials,
+} = require('../src/config/testDatabaseUrl');
 
 // Explicit allowlist from the reviewed PostgreSQL baseline. Prisma metadata is
 // intentionally excluded and is never truncated by this utility.
@@ -34,9 +39,27 @@ const TEST_TABLES = [
   'complaint_status_history',
   'sla_rules',
   'complaint_escalation_events',
+  'complaint_sla_history',
 ];
 
 const getTestDatabase = () => parseTestDatabaseUrl();
+
+let adminPrisma;
+
+const getAdminPrisma = () => {
+  const adminUrl = process.env.CFMS_TEST_ADMIN_DATABASE_URL;
+  if (!adminUrl) {
+    throw new Error('CFMS_TEST_ADMIN_DATABASE_URL is required for destructive test database cleanup');
+  }
+  const parsed = parseTestDatabaseUrl(adminUrl, 'CFMS_TEST_ADMIN_DATABASE_URL');
+  const applicationDatabase = getTestDatabase();
+  assertSameTestDatabaseTarget(applicationDatabase, parsed);
+  assertSeparateTestDatabaseCredentials(applicationDatabase, parsed);
+  if (!adminPrisma) {
+    adminPrisma = new PrismaClient({ datasources: { db: { url: parsed.url } } });
+  }
+  return adminPrisma;
+};
 
 const assertTestMode = () => {
   if (process.env.NODE_ENV !== 'test') {
@@ -46,14 +69,15 @@ const assertTestMode = () => {
 
 const verifyCurrentDatabase = async () => {
   assertTestMode();
-  const { databaseName } = getTestDatabase();
+  const target = getTestDatabase();
+  const { databaseName } = target;
   if (databaseName !== 'cfms_test') {
     throw new Error('Jest requires the dedicated PostgreSQL database cfms_test');
   }
 
-  const [row] = await prisma.$queryRaw`SELECT current_database() AS database_name`;
+  const [row] = await prisma.$queryRaw`SELECT current_database() AS database_name, inet_server_port() AS server_port`;
 
-  if (!row || row.database_name !== databaseName) {
+  if (!row || row.database_name !== databaseName || Number(row.server_port) !== target.port) {
     throw new Error('Connected PostgreSQL database does not match CFMS_TEST_DATABASE_URL');
   }
 
@@ -96,7 +120,13 @@ const resetTestDatabase = async () => {
   await verifyCurrentDatabase();
 
   const tableList = TEST_TABLES.map((table) => `"${table}"`).join(', ');
-  await prisma.$executeRawUnsafe(`TRUNCATE TABLE ${tableList} RESTART IDENTITY CASCADE`);
+  const admin = getAdminPrisma();
+  const target = getTestDatabase();
+  const [row] = await admin.$queryRaw`SELECT current_database() AS database_name, inet_server_port() AS server_port`;
+  if (!row || row.database_name !== target.databaseName || Number(row.server_port) !== target.port) {
+    throw new Error('Privileged test connection identity does not match the approved application test target');
+  }
+  await admin.$executeRawUnsafe(`TRUNCATE TABLE ${tableList} RESTART IDENTITY CASCADE`);
 };
 
 const prepareTestDatabase = async () => {
@@ -105,7 +135,21 @@ const prepareTestDatabase = async () => {
 };
 
 const closeTestDatabase = async () => {
-  await prisma.$disconnect();
+  let firstError;
+  try {
+    await prisma.$disconnect();
+  } catch (error) {
+    firstError = error;
+  } finally {
+    if (adminPrisma) {
+      try {
+        await adminPrisma.$disconnect();
+      } catch (error) {
+        firstError ||= error;
+      }
+    }
+  }
+  if (firstError) throw firstError;
 };
 
 module.exports = {

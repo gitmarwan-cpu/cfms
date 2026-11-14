@@ -182,6 +182,7 @@ beforeAll(async () => {
     'complaints.assign',
     'complaints.transfer',
     'complaints.close',
+    'complaints.reclassify',
     'complaints.escalate',
     'audit.view',
   ];

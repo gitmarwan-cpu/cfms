@@ -5,7 +5,7 @@ import validate from '../middlewares/validate';
 import upload, { cleanupUploadedFilesOnError, validateUploadedFileSignatures } from '../middlewares/upload';
 import { authenticate, authorizeAnyPermission, authorizePermission, authorizePermissionForBodyValue } from '../middlewares/auth';
 import { resolveAuthenticatedTenant } from '../middlewares/tenant';
-import { createComplaintValidation, listComplaintsValidation, complaintIdParamValidation, updateStatusValidation, assignmentValidation, escalateComplaintValidation } from '../validations/complaintValidation';
+import { createComplaintValidation, listComplaintsValidation, complaintIdParamValidation, reclassificationValidation, updateStatusValidation, assignmentValidation, escalateComplaintValidation } from '../validations/complaintValidation';
 
 /** Target statuses that additionally require `complaints.close` (closing only; rejection is unchanged). */
 const CLOSED_TARGET_STATUSES = ['closed'] as const;
@@ -55,6 +55,7 @@ router.patch(
   complaintController.updateComplaintStatus
 );
 router.patch('/:id/assignment', authorizeAnyPermission('complaints.assign', 'complaints.transfer'), validate(assignmentValidation), complaintController.assignComplaint);
+router.patch('/:id/reclassification', authorizePermission('complaints.reclassify'), validate(reclassificationValidation), complaintController.reclassifyComplaint);
 router.post('/:id/escalate', authorizePermission('complaints.escalate'), validate(escalateComplaintValidation), complaintController.escalateComplaint);
 router.post('/:id/regenerate-pin', authorizePermission('complaints.assign'), validate(complaintIdParamValidation), complaintController.regenerateTrackingPin);
 // Post-creation attachment upload (GAP-02 / PADR-02): caseworkers with assign or view_own may

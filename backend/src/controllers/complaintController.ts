@@ -116,6 +116,18 @@ const assignComplaint = catchAsync(async (req: AppRequest, res: AppResponse) => 
   res.status(200).json({ success: true, message: 'تم تحديث تعيين الشكوى', data: complaint });
 });
 
+const reclassifyComplaint = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const actorScope = complaintService.resolveComplaintActorScope(req.organizationId, req.user);
+  const complaint = await complaintService.reclassifyComplaint(
+    req.organizationId,
+    req.params.id,
+    { category: req.body.category, priority: req.body.priority },
+    req.user!.id,
+    actorScope
+  );
+  res.status(200).json({ success: true, message: 'تم إعادة تصنيف الشكوى', data: complaint });
+});
+
 const escalateComplaint = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const actorScope = complaintService.resolveComplaintActorScope(req.organizationId, req.user);
   await slaService.escalateComplaint(
@@ -153,4 +165,4 @@ const addComplaintAttachments = catchAsync(async (req: AppRequest, res: AppRespo
   res.status(201).json({ success: true, message: 'تم رفع المرفقات بنجاح', data: attachments });
 });
 
-export { listComplaintAssignees, submitPublicComplaint, trackPublicComplaint, createStaffComplaint, listComplaints, getComplaint, downloadComplaintAttachment, listComplaintTransitions, updateComplaintStatus, assignComplaint, escalateComplaint, regenerateTrackingPin, addComplaintAttachments };
+export { listComplaintAssignees, submitPublicComplaint, trackPublicComplaint, createStaffComplaint, listComplaints, getComplaint, downloadComplaintAttachment, listComplaintTransitions, updateComplaintStatus, assignComplaint, reclassifyComplaint, escalateComplaint, regenerateTrackingPin, addComplaintAttachments };

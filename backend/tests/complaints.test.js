@@ -734,15 +734,61 @@ describe("Complaint close authorization (complaints.close)", () => {
     expect(untouchedByStaff.status).toBe("new");
   });
 
-  it("يبقي الرفض (rejected) ضمن complaints.assign دون تغيير", async () => {
+  it("يفرض سبباً غير فارغ للرفض ويحفظه في سجل الحالات ضمن complaints.assign", async () => {
+    const missingReason = await createComplaint();
+    expect((await setStatus(assignOnlyToken, missingReason, "rejected")).status).toBe(422);
+
+    const emptyReason = await createComplaint();
+    expect(
+      (await setStatus(assignOnlyToken, emptyReason, "rejected", { note: "" })).status,
+    ).toBe(422);
+
+    const whitespaceReason = await createComplaint();
+    expect(
+      (await setStatus(assignOnlyToken, whitespaceReason, "rejected", { note: "   " })).status,
+    ).toBe(422);
+
+    const oversizedReason = await createComplaint();
+    expect(
+      (await setStatus(assignOnlyToken, oversizedReason, "rejected", { note: "x".repeat(1001) })).status,
+    ).toBe(422);
+
+    const actorScope = {
+      userId: assignOnlyUserId,
+      tenantId: organization.id,
+      grants: [{ code: "complaints.assign", orgUnitId: null }],
+    };
+    const serviceValidationComplaint = await createComplaint();
+    await expect(
+      complaintService.updateComplaintStatus(
+        organization.id,
+        serviceValidationComplaint,
+        "rejected",
+        "   ",
+        assignOnlyUserId,
+        actorScope,
+      ),
+    ).rejects.toMatchObject({ statusCode: 422 });
+
     const rejectedFromNew = await createComplaint();
     const directRejection = await setStatus(
       assignOnlyToken,
       rejectedFromNew,
       "rejected",
+      { note: "  سبب رفض واضح  " },
     );
     expect(directRejection.status).toBe(200);
     expect(directRejection.body.data.status).toBe("rejected");
+
+    const newHistory = await prisma.complaint_status_history.findFirst({
+      where: {
+        complaint_id: rejectedFromNew,
+        from_status: "new",
+        to_status: "rejected",
+      },
+      orderBy: { id: "desc" },
+    });
+    expect(newHistory?.note).toBe("سبب رفض واضح");
 
     const rejectedFromReview = await createComplaint();
     expect(
@@ -753,9 +799,20 @@ describe("Complaint close authorization (complaints.close)", () => {
       assignOnlyToken,
       rejectedFromReview,
       "rejected",
+      { note: "تعذر معالجة الطلب" },
     );
     expect(reviewRejection.status).toBe(200);
     expect(reviewRejection.body.data.status).toBe("rejected");
+
+    const reviewHistory = await prisma.complaint_status_history.findFirst({
+      where: {
+        complaint_id: rejectedFromReview,
+        from_status: "in_review",
+        to_status: "rejected",
+      },
+      orderBy: { id: "desc" },
+    });
+    expect(reviewHistory?.note).toBe("تعذر معالجة الطلب");
 
     const rejectionAudits = await prisma.audit_logs.count({
       where: {
@@ -764,6 +821,24 @@ describe("Complaint close authorization (complaints.close)", () => {
       },
     });
     expect(rejectionAudits).toBe(2);
+  });
+
+  it("يرفض سبب الرفض المفقود أو الفارغ عند الرفض من حالة in_review", async () => {
+    const missingReason = await createComplaint();
+    expect((await setStatus(assignOnlyToken, missingReason, "in_review")).status).toBe(200);
+    expect((await setStatus(assignOnlyToken, missingReason, "rejected")).status).toBe(422);
+
+    const whitespaceReason = await createComplaint();
+    expect((await setStatus(assignOnlyToken, whitespaceReason, "in_review")).status).toBe(200);
+    expect(
+      (await setStatus(assignOnlyToken, whitespaceReason, "rejected", { note: "   " })).status,
+    ).toBe(422);
+
+    const oversizedReason = await createComplaint();
+    expect((await setStatus(assignOnlyToken, oversizedReason, "in_review")).status).toBe(200);
+    expect(
+      (await setStatus(assignOnlyToken, oversizedReason, "rejected", { note: "x".repeat(1001) })).status,
+    ).toBe(422);
   });
 
   it("يحافظ على 404 عند محاولة إغلاق شكوى مؤسسة أخرى بصلاحيتي assign و close", async () => {

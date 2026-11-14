@@ -15,6 +15,9 @@ export const TERMINAL_STATUSES = ['resolved', 'closed', 'rejected'] as const;
 export const OPEN_STATUSES = ['new', 'in_review'] as const;
 export const DEFAULT_MAX_ESCALATION_LEVEL = 3;
 
+const nextWriteDate = (now: Date, previous: Date): Date =>
+  new Date(Math.max(now.getTime(), previous.getTime() + 1));
+
 export type SlaStatus = 'none' | 'on_track' | 'overdue' | 'met';
 export type EscalationReason = 'overdue' | 'manual';
 
@@ -573,6 +576,7 @@ const persistEscalation = async (
   complaint: {
     id: number;
     sla_rule_id: number | null;
+    write_date: Date;
     assigned_to_user_id: number | null;
     assigned_to_organization_id: number | null;
   },
@@ -589,15 +593,16 @@ const persistEscalation = async (
       id: complaint.id,
       organization_id: organizationId,
       escalation_level: { lt: toLevel },
+      write_date: complaint.write_date,
     },
     data: {
       escalation_level: toLevel,
       last_escalated_at: now,
       sla_status: slaStatus,
-      write_date: now,
+      write_date: nextWriteDate(now, complaint.write_date),
     },
   });
-  if (updated.count === 0) return;
+  if (updated.count === 0) return false;
   await client.complaint_escalation_events.create({
     data: {
       organization_id: organizationId,
@@ -622,6 +627,7 @@ const persistEscalation = async (
     metadata: { fromLevel, toLevel, reason },
   });
   await notifyEscalation(client, organizationId, complaint, toLevel, reason, actorUserId);
+  return true;
 };
 
 export const evaluateOrganizationSla = async (
@@ -642,6 +648,7 @@ export const evaluateOrganizationSla = async (
       select: {
         id: true,
         status: true,
+        write_date: true,
         sla_rule_id: true,
         sla_due_at: true,
         sla_status: true,
@@ -660,7 +667,6 @@ export const evaluateOrganizationSla = async (
 
     for (const complaint of complaints) {
       const slaStatus = computeSlaStatus({ slaDueAt: complaint.sla_due_at, status: complaint.status, now });
-      if (slaStatus === 'overdue') overdue += 1;
       const intervalHours = complaint.sla_rules?.escalation_interval_hours ?? 24;
       const maxLevel = complaint.sla_rules?.max_escalation_level ?? DEFAULT_MAX_ESCALATION_LEVEL;
       const nextLevel = computeEscalationLevel({
@@ -673,7 +679,7 @@ export const evaluateOrganizationSla = async (
       });
 
       if (nextLevel > complaint.escalation_level) {
-        await persistEscalation(
+        const persisted = await persistEscalation(
           tx,
           parsedOrganizationId,
           complaint,
@@ -685,16 +691,24 @@ export const evaluateOrganizationSla = async (
           slaStatus,
           now
         );
+        if (!persisted) continue;
+        if (slaStatus === 'overdue') overdue += 1;
         escalated += 1;
         results.push({ id: complaint.id, slaStatus, escalationLevel: nextLevel });
         continue;
       }
 
       if (complaint.sla_status !== slaStatus) {
-        await tx.complaints.updateMany({
-          where: { id: complaint.id, organization_id: parsedOrganizationId },
-          data: { sla_status: slaStatus, write_date: now },
+        const updated = await tx.complaints.updateMany({
+          where: {
+            id: complaint.id,
+            organization_id: parsedOrganizationId,
+            write_date: complaint.write_date,
+          },
+          data: { sla_status: slaStatus, write_date: nextWriteDate(now, complaint.write_date) },
         });
+        if (updated.count !== 1) continue;
+        if (slaStatus === 'overdue') overdue += 1;
         if (slaStatus === 'overdue') {
           await recordAuditEvent(tx, {
             organizationId: parsedOrganizationId,
@@ -705,7 +719,7 @@ export const evaluateOrganizationSla = async (
             metadata: { slaStatus, escalationLevel: complaint.escalation_level },
           });
         }
-      }
+      } else if (slaStatus === 'overdue') overdue += 1;
       results.push({ id: complaint.id, slaStatus, escalationLevel: complaint.escalation_level });
     }
 
@@ -732,6 +746,7 @@ export const escalateComplaint = async (
       select: {
         id: true,
         status: true,
+        write_date: true,
         sla_rule_id: true,
         sla_due_at: true,
         sla_status: true,
@@ -756,7 +771,7 @@ export const escalateComplaint = async (
     if (nextLevel > maxLevel) throw new ApiError(409, 'بلغت الشكوى الحد الأقصى لمستوى التصعيد');
 
     const slaStatus = computeSlaStatus({ slaDueAt: complaint.sla_due_at, status: complaint.status, now });
-    await persistEscalation(
+    const persisted = await persistEscalation(
       tx,
       parsedOrganizationId,
       complaint,
@@ -768,6 +783,7 @@ export const escalateComplaint = async (
       slaStatus,
       now
     );
+    if (!persisted) throw new ApiError(409, 'تغيرت الشكوى أثناء التصعيد، أعد المحاولة');
 
     return {
       id: complaint.id,

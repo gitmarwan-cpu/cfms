@@ -17,30 +17,20 @@ const assertNonTestDatabase = (databaseName: string | null | undefined): void =>
   }
 };
 
-export const buildPrismaDatabaseUrl = (): string | null => {
+export const buildPrismaDatabaseUrl = (): string => {
   if (process.env.NODE_ENV === 'test') {
     return getRequiredTestDatabaseUrl();
   }
 
-  if (process.env.DATABASE_URL) {
-    assertNonTestDatabase(getDatabaseNameFromUrl(process.env.DATABASE_URL));
-    return process.env.DATABASE_URL;
+  const appDatabaseUrl = process.env.CFMS_APP_DATABASE_URL?.trim();
+  if (!appDatabaseUrl) {
+    throw new Error(
+      'CFMS_APP_DATABASE_URL is required for non-test Prisma runtime; DATABASE_URL is reserved for migrations'
+    );
   }
 
-  const user = process.env.DB_USER;
-  const password = process.env.DB_PASSWORD;
-  const host = process.env.DB_HOST || 'localhost';
-  const port = process.env.DB_PORT || '5432';
-  const database = process.env.DB_NAME;
-
-  if (!user || password === undefined || !database) return null;
-
-  assertNonTestDatabase(database);
-  return `postgresql://${encodeURIComponent(user)}:${encodeURIComponent(password)}@${host}:${port}/${database}`;
+  assertNonTestDatabase(getDatabaseNameFromUrl(appDatabaseUrl));
+  return appDatabaseUrl;
 };
 
-export const ensurePrismaDatabaseUrl = (): string | null => {
-  const databaseUrl = buildPrismaDatabaseUrl();
-  if (databaseUrl) process.env.DATABASE_URL = databaseUrl;
-  return databaseUrl;
-};
+export const ensurePrismaDatabaseUrl = (): string => buildPrismaDatabaseUrl();

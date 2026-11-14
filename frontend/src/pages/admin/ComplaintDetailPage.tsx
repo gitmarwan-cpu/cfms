@@ -3,6 +3,8 @@ import { useParams, Link } from "react-router-dom";
 import {
   getComplaint,
   fetchComplaintTransitions,
+  fetchAdminReferenceItems,
+  reclassifyComplaint,
   updateComplaintStatus,
   updateComplaintAssignment,
   escalateComplaint,
@@ -12,6 +14,7 @@ import {
   fetchComplaintAssignees,
   type ComplaintAssigneeDto,
   type AdminComplaintDetail,
+  type ReferenceItem,
   type ComplaintStatus,
   type ComplaintTransition,
   type OrganizationNodeDto,
@@ -59,6 +62,14 @@ export default function ComplaintDetailPage() {
     organizationId !== null &&
     organizationId !== undefined &&
     hasPermission("complaints.escalate", organizationId);
+  const canReclassify =
+    organizationId !== null &&
+    organizationId !== undefined &&
+    hasPermission("complaints.reclassify", organizationId);
+  const canViewReferenceData =
+    organizationId !== null &&
+    organizationId !== undefined &&
+    hasPermission("reference_data.view", organizationId);
   // Attachment download still requires `complaints.view_all` on the backend (unchanged contract):
   // do not offer the action when it would result in a 403.
   const canDownloadAttachments =
@@ -92,7 +103,9 @@ export default function ComplaintDetailPage() {
   const [assignReason, setAssignReason] = useState("");
   const [assignError, setAssignError] = useState("");
   const [assignSaving, setAssignSaving] = useState(false);
-  const [assignableUsers, setAssignableUsers] = useState<ComplaintAssigneeDto[]>([]);
+  const [assignableUsers, setAssignableUsers] = useState<
+    ComplaintAssigneeDto[]
+  >([]);
   const [assignableUsersLoading, setAssignableUsersLoading] = useState(false);
   const [assignableUsersTotal, setAssignableUsersTotal] = useState(0);
   const [assignableUsersError, setAssignableUsersError] = useState("");
@@ -102,6 +115,16 @@ export default function ComplaintDetailPage() {
   const [escalateNote, setEscalateNote] = useState("");
   const [escalateError, setEscalateError] = useState("");
   const [escalateSaving, setEscalateSaving] = useState(false);
+
+  // Classification state — options are loaded from the tenant's active reference data.
+  const [categoryOptions, setCategoryOptions] = useState<ReferenceItem[]>([]);
+  const [priorityOptions, setPriorityOptions] = useState<ReferenceItem[]>([]);
+  const [proposedCategory, setProposedCategory] = useState("");
+  const [proposedPriority, setProposedPriority] = useState("");
+  const [reclassifyError, setReclassifyError] = useState("");
+  const [reclassifySaving, setReclassifySaving] = useState(false);
+  const [referenceOptionsError, setReferenceOptionsError] = useState("");
+  const [referenceOptionsLoading, setReferenceOptionsLoading] = useState(false);
 
   // Org data for assignment dropdowns
   const [organizationNodes, setOrganizationNodes] = useState<
@@ -139,6 +162,41 @@ export default function ComplaintDetailPage() {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    setProposedCategory(data?.category || "");
+    setProposedPriority(data?.priority || "");
+  }, [data?.id, data?.category, data?.priority]);
+
+  useEffect(() => {
+    const canEditStatus = data && ["new", "in_review", "resolved"].includes(data.status);
+    if (!canReclassify || !canViewReferenceData || !canEditStatus) {
+      setCategoryOptions([]);
+      setPriorityOptions([]);
+      setReferenceOptionsError("");
+      setReferenceOptionsLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setReferenceOptionsError("");
+    setReferenceOptionsLoading(true);
+    Promise.all([fetchAdminReferenceItems("complaint_category"), fetchAdminReferenceItems("priority")])
+      .then(([categories, priorities]) => {
+        if (cancelled) return;
+        setCategoryOptions(categories.filter((item) => item.isActive));
+        setPriorityOptions(priorities.filter((item) => item.isActive));
+        setReferenceOptionsLoading(false);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setReferenceOptionsLoading(false);
+          setReferenceOptionsError((err as ApiClientError).message || "تعذر تحميل القوائم المرجعية.");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [canReclassify, canViewReferenceData, data?.status]);
 
   useEffect(() => {
     if (!id || !data || !canAssign) {
@@ -207,14 +265,25 @@ export default function ComplaintDetailPage() {
         if (!cancelled) {
           setAssignableUsers([]);
           setAssignableUsersTotal(0);
-          setAssignableUsersError((err as ApiClientError).message || "تعذر تحميل الموظفين المؤهلين.");
+          setAssignableUsersError(
+            (err as ApiClientError).message || "تعذر تحميل الموظفين المؤهلين.",
+          );
         }
       })
       .finally(() => {
         if (!cancelled) setAssignableUsersLoading(false);
       });
-    return () => { cancelled = true; };
-  }, [id, data?.assignedToOrganization, canAssign, canTransfer, assignOrganizationNodeId, assignableUsersSearch]);
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    id,
+    data?.assignedToOrganization,
+    canAssign,
+    canTransfer,
+    assignOrganizationNodeId,
+    assignableUsersSearch,
+  ]);
 
   // Closing additionally requires `complaints.close` on the backend. The transitions endpoint keeps
   // returning the real workflow transitions, so the UI hides the actions the active user cannot perform.
@@ -225,6 +294,10 @@ export default function ComplaintDetailPage() {
   const handleStatusUpdate = async (newStatus: ComplaintStatus) => {
     if (newStatus === "resolved" && !statusUpdateNote.trim()) {
       setStatusError("ملاحظة الحل مطلوبة عند حل الشكوى.");
+      return;
+    }
+    if (newStatus === "rejected" && !statusUpdateNote.trim()) {
+      setStatusError("سبب الرفض مطلوب عند رفض الشكوى.");
       return;
     }
     setStatusError("");
@@ -305,6 +378,28 @@ export default function ComplaintDetailPage() {
       setEscalateError(apiErr.message || "حدث خطأ أثناء التصعيد");
     } finally {
       setEscalateSaving(false);
+    }
+  };
+
+  const handleReclassify = async () => {
+    if (!data) return;
+    setReclassifyError("");
+    const payload: { category?: string; priority?: string | null } = {};
+    if (proposedCategory !== (data.category || "")) payload.category = proposedCategory;
+    if (proposedPriority !== (data.priority || "")) payload.priority = proposedPriority || null;
+    if (Object.keys(payload).length === 0) {
+      setReclassifyError("لم تُجرَ أي تغييرات على التصنيف أو الأولوية.");
+      return;
+    }
+    setReclassifySaving(true);
+    try {
+      const updated = await reclassifyComplaint(Number(id), payload);
+      setData(updated);
+    } catch (err) {
+      const apiErr = err as ApiClientError;
+      setReclassifyError(apiErr.message || "حدث خطأ أثناء إعادة تصنيف الشكوى.");
+    } finally {
+      setReclassifySaving(false);
     }
   };
 
@@ -731,6 +826,82 @@ export default function ComplaintDetailPage() {
 
         {/* Sidebar Actions */}
         <div className="admin-detail-sidebar">
+          {canReclassify && ["new", "in_review", "resolved"].includes(data.status) && (
+            <div className="card cd-card">
+              <div className="card__header">
+                <h2 className="cd-card-heading">إعادة التصنيف</h2>
+              </div>
+              <div className="card__body">
+                {reclassifyError && (
+                  <div className="alert alert-danger cd-alert-sm" role="alert" aria-live="polite">
+                    {reclassifyError}
+                  </div>
+                )}
+                {!canViewReferenceData && (
+                  <div className="alert alert-warning cd-alert-sm" role="status">
+                    تحتاج إلى صلاحية عرض القوائم المرجعية لتحميل خيارات إعادة التصنيف.
+                  </div>
+                )}
+                {referenceOptionsError && (
+                  <div className="alert alert-danger cd-alert-sm" role="alert" aria-live="polite">
+                    {referenceOptionsError}
+                  </div>
+                )}
+                {referenceOptionsLoading && (
+                  <div className="cd-assign-hint" role="status">جارٍ تحميل القوائم المرجعية…</div>
+                )}
+                {canViewReferenceData && !referenceOptionsLoading && !referenceOptionsError && categoryOptions.length > 0 && (
+                  <>
+                    <div className="field cd-label-spaced">
+                      <label htmlFor="reclassifyCategory">التصنيف المقترح</label>
+                      <select
+                        id="reclassifyCategory"
+                        value={proposedCategory}
+                        onChange={(event) => setProposedCategory(event.target.value)}
+                        disabled={reclassifySaving || categoryOptions.length === 0}
+                      >
+                        <option value="">— اختر التصنيف —</option>
+                        {categoryOptions.map((item) => (
+                          <option key={item.id} value={item.code}>{item.labelAr}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="field cd-label-spaced">
+                      <label htmlFor="reclassifyPriority">الأولوية المقترحة</label>
+                      <select
+                        id="reclassifyPriority"
+                        value={proposedPriority}
+                        onChange={(event) => setProposedPriority(event.target.value)}
+                        disabled={reclassifySaving || priorityOptions.length === 0}
+                      >
+                        <option value="">— بدون أولوية —</option>
+                        {priorityOptions.map((item) => (
+                          <option key={item.id} value={item.code}>{item.labelAr}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <p className="cd-assign-hint">
+                      ستُعاد حسابات SLA من تاريخ إنشاء الشكوى، مع الاحتفاظ بأدلة الاستجابة والتصعيد.
+                    </p>
+                    <button
+                      className="btn btn-primary cd-full-btn"
+                      onClick={handleReclassify}
+                      disabled={reclassifySaving || !proposedCategory || categoryOptions.length === 0}
+                      type="button"
+                    >
+                      {reclassifySaving ? "جارٍ إعادة التصنيف…" : "حفظ إعادة التصنيف"}
+                    </button>
+                  </>
+                )}
+                {canViewReferenceData && !referenceOptionsLoading && !referenceOptionsError && categoryOptions.length === 0 && (
+                  <div className="alert alert-warning cd-alert-sm" role="status">
+                    لا توجد تصنيفات نشطة متاحة لإعادة التصنيف.
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Assignment */}
           <div className="card cd-card">
             <div className="card__header">
@@ -784,7 +955,9 @@ export default function ComplaintDetailPage() {
                     </select>
                   </div>
                   <div className="field cd-label-spaced">
-                    <label htmlFor="assignableUsersSearch">البحث عن موظف مؤهل</label>
+                    <label htmlFor="assignableUsersSearch">
+                      البحث عن موظف مؤهل
+                    </label>
                     <input
                       id="assignableUsersSearch"
                       type="search"
@@ -798,7 +971,9 @@ export default function ComplaintDetailPage() {
                       id="assignUserId"
                       value={assignUserId}
                       onChange={(e) => setAssignUserId(e.target.value)}
-                      disabled={assignableUsersLoading || assignableUsers.length === 0}
+                      disabled={
+                        assignableUsersLoading || assignableUsers.length === 0
+                      }
                     >
                       <option value="">— دون تعيين موظف —</option>
                       {assignableUsers.map((candidate) => (
@@ -807,16 +982,33 @@ export default function ComplaintDetailPage() {
                         </option>
                       ))}
                     </select>
-                    {assignableUsersLoading && <p className="cd-assign-hint">جارٍ تحميل الموظفين…</p>}
-                    {assignableUsersError && <div className="alert alert-danger cd-alert-sm" role="alert">{assignableUsersError}</div>}
-                    {!assignableUsersLoading && !assignableUsersError && assignableUsersTotal > assignableUsers.length && (
-                      <p className="cd-assign-hint">
-                        تظهر {assignableUsers.length} من {assignableUsersTotal} موظفاً مؤهلاً؛ استخدم البحث لتضييق النتائج.
-                      </p>
+                    {assignableUsersLoading && (
+                      <p className="cd-assign-hint">جارٍ تحميل الموظفين…</p>
                     )}
-                    {!assignableUsersLoading && !assignableUsersError && assignableUsers.length === 0 && (
-                      <p className="cd-assign-hint">لا يوجد موظفون مؤهلون في نطاق التعيين المحدد.</p>
+                    {assignableUsersError && (
+                      <div
+                        className="alert alert-danger cd-alert-sm"
+                        role="alert"
+                      >
+                        {assignableUsersError}
+                      </div>
                     )}
+                    {!assignableUsersLoading &&
+                      !assignableUsersError &&
+                      assignableUsersTotal > assignableUsers.length && (
+                        <p className="cd-assign-hint">
+                          تظهر {assignableUsers.length} من{" "}
+                          {assignableUsersTotal} موظفاً مؤهلاً؛ استخدم البحث
+                          لتضييق النتائج.
+                        </p>
+                      )}
+                    {!assignableUsersLoading &&
+                      !assignableUsersError &&
+                      assignableUsers.length === 0 && (
+                        <p className="cd-assign-hint">
+                          لا يوجد موظفون مؤهلون في نطاق التعيين المحدد.
+                        </p>
+                      )}
                   </div>
                   <div className="field cd-label-spaced">
                     <label htmlFor="assignReason">
@@ -933,7 +1125,9 @@ export default function ComplaintDetailPage() {
                     <label htmlFor="statusUpdateNote">
                       {updatingStatus === "resolved"
                         ? "ملاحظة الحل (مطلوبة)"
-                        : "ملاحظة التغيير (اختيارية)"}
+                        : updatingStatus === "rejected"
+                          ? "سبب الرفض (مطلوب)"
+                          : "ملاحظة التغيير (اختيارية)"}
                     </label>
                     <input
                       id="statusUpdateNote"
@@ -941,11 +1135,16 @@ export default function ComplaintDetailPage() {
                       placeholder={
                         updatingStatus === "resolved"
                           ? "أدخل ملاحظة الحل…"
-                          : "أضف ملاحظة اختيارية…"
+                          : updatingStatus === "rejected"
+                            ? "أدخل سبب الرفض…"
+                            : "أضف ملاحظة اختيارية…"
                       }
                       value={statusUpdateNote}
                       onChange={(e) => setStatusUpdateNote(e.target.value)}
-                      required={updatingStatus === "resolved"}
+                      required={
+                        updatingStatus === "resolved" ||
+                        updatingStatus === "rejected"
+                      }
                     />
                   </div>
                   <div className="cd-inline">
@@ -997,7 +1196,8 @@ export default function ComplaintDetailPage() {
                   {data.escalationLevel}
                 </div>
                 <p className="cd-assign-hint">
-                  يسجّل التصعيد مستوى متابعة ويحاول إشعار الجهة المعنية؛ ولا يغيّر جهة الإسناد تلقائياً.
+                  يسجّل التصعيد مستوى متابعة ويحاول إشعار الجهة المعنية؛ ولا
+                  يغيّر جهة الإسناد تلقائياً.
                 </p>
               </div>
               <div className="cd-spaced">

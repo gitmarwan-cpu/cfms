@@ -52,6 +52,25 @@ const listComplaintsValidation = [
 ];
 
 const complaintIdParamValidation = [param('id').isInt({ min: 1 }).withMessage('معرّف الشكوى غير صالح')];
+const reclassificationValidation = [
+  ...complaintIdParamValidation,
+  body().custom((value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('جسم الطلب غير صالح');
+    const keys = Object.keys(value);
+    if (keys.length === 0) throw new Error('يجب تحديد التصنيف أو الأولوية');
+    if (keys.some((key) => key !== 'category' && key !== 'priority')) throw new Error('حقول إعادة التصنيف غير مسموحة');
+    if (Object.prototype.hasOwnProperty.call(value, 'category') && value.category === null) {
+      throw new Error('لا يمكن إلغاء تصنيف الشكوى');
+    }
+    return true;
+  }),
+  body('category').optional().isString().trim().notEmpty().isLength({ max: 60 }).withMessage('تصنيف الشكوى غير صالح'),
+  body('priority').optional({ nullable: true }).custom((value) => {
+    if (value === undefined || value === null) return true;
+    if (typeof value !== 'string' || value.trim() === '' || value.length > 60) throw new Error('أولوية الشكوى غير صالحة');
+    return true;
+  }),
+];
 const updateStatusValidation = [
   param('id').isInt({ min: 1 }).withMessage('معرّف الشكوى غير صالح'),
   body('status').isIn(STATUS_VALUES).withMessage('حالة غير صالحة'),
@@ -63,6 +82,12 @@ const updateStatusValidation = [
     .bail()
     .isLength({ max: 1000 })
     .withMessage('الملاحظة يجب ألا تتجاوز 1000 حرف'),
+  body('note')
+    .if(body('status').equals('rejected'))
+    .trim()
+    .notEmpty()
+    .withMessage('سبب الرفض مطلوب عند رفض الشكوى')
+    .bail(),
   body('note')
     .if(body('status').not().equals('resolved'))
     .optional({ checkFalsy: true })
@@ -85,4 +110,4 @@ const trackComplaintValidation = [
   body('pin').trim().isLength({ min: 6, max: 6 }).withMessage('رمز المتابعة يجب أن يكون 6 أرقام').isNumeric().withMessage('رمز المتابعة يجب أن يكون أرقاماً فقط'),
 ];
 
-export { createComplaintValidation, listComplaintsValidation, complaintIdParamValidation, updateStatusValidation, assignmentValidation, escalateComplaintValidation, trackComplaintValidation };
+export { createComplaintValidation, listComplaintsValidation, complaintIdParamValidation, reclassificationValidation, updateStatusValidation, assignmentValidation, escalateComplaintValidation, trackComplaintValidation };

@@ -1,5 +1,6 @@
 import app from './app';
 import prisma from './prisma/client';
+import { verifyRuntimeDatabaseRole } from './prisma/runtimeRoleVerification';
 import { startSlaEvaluationWorker, stopSlaEvaluationWorker } from './workers/slaWorker';
 import { getValidatedJwtSecret } from './middlewares/auth';
 
@@ -17,6 +18,7 @@ const start = async (): Promise<void> => {
   try {
     validateProductionConfiguration();
     await prisma.$connect();
+    if (process.env.NODE_ENV !== 'test') await verifyRuntimeDatabaseRole(prisma);
     console.log('✓ تم الاتصال بقاعدة البيانات بنجاح');
     if (process.env.NODE_ENV !== 'test') {
       startSlaEvaluationWorker();

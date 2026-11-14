@@ -4,6 +4,7 @@ import ApiError from './ApiError';
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH_BYTES = 12; // 96-bit IV recommended by NIST for GCM
 const AUTH_TAG_LENGTH_BYTES = 16; // 128-bit authentication tag
+const ENCRYPTED_SECRET_FORMAT = /^[0-9a-f]{24}:[0-9a-f]{32}:(?:[0-9a-f]{2})+$/i;
 
 export class DecryptionError extends Error {
   code: string;
@@ -47,6 +48,13 @@ export const resolveEncryptionKey = (explicitKey?: string): Buffer => {
 
   throw new ApiError(500, 'مفتاح تشفير الإعدادات غير صالح: يجب أن يكون 32 بايت (256-bit) بصيغة hex من 64 خانة');
 };
+
+/**
+ * Identifies the persisted AES-256-GCM representation without attempting decryption.
+ * This is used to preserve already encrypted values when a masked secret is submitted.
+ */
+export const isEncryptedSecretFormat = (value: unknown): value is string =>
+  typeof value === 'string' && ENCRYPTED_SECRET_FORMAT.test(value);
 
 /**
  * Encrypts plaintext string using AES-256-GCM.

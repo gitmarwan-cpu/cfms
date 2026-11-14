@@ -1,5 +1,57 @@
 import { body, param } from 'express-validator';
 const HEX_COLOR = /^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$/;
+const WHATSAPP_PROVIDERS = new Set(['meta', 'twilio', 'custom']);
+export const WHATSAPP_API_KEY_MAX_LENGTH = 4096;
+export const WHATSAPP_PHONE_NUMBER_ID_MAX_LENGTH = 256;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const validateWhatsAppSettings = (value: unknown): true => {
+  if (!isRecord(value) || value.whatsapp === undefined) return true;
+  if (!isRecord(value.whatsapp)) throw new Error('إعدادات WhatsApp يجب أن تكون كائناً');
+
+  const whatsapp = value.whatsapp;
+  for (const field of [
+    'enabled',
+    'sendReference',
+    'sendPin',
+    'sendTrackingUrl',
+    'notifyOnStatusChange',
+    'notifyOnResolved',
+    'notifyOnClosed',
+    'removeApiKey',
+  ]) {
+    if (whatsapp[field] !== undefined && typeof whatsapp[field] !== 'boolean') {
+      throw new Error(`إعداد WhatsApp ${field} يجب أن يكون قيمة منطقية`);
+    }
+  }
+
+  if (whatsapp.provider !== undefined && (
+    typeof whatsapp.provider !== 'string' || !WHATSAPP_PROVIDERS.has(whatsapp.provider)
+  )) {
+    throw new Error('مزود WhatsApp غير صالح');
+  }
+
+  for (const field of ['apiKey', 'phoneNumberId']) {
+    if (whatsapp[field] !== undefined && typeof whatsapp[field] !== 'string') {
+      throw new Error(`إعداد WhatsApp ${field} يجب أن يكون نصاً`);
+    }
+  }
+
+  if (typeof whatsapp.apiKey === 'string' && whatsapp.apiKey.length > WHATSAPP_API_KEY_MAX_LENGTH) {
+    throw new Error(`مفتاح WhatsApp يجب ألا يتجاوز ${WHATSAPP_API_KEY_MAX_LENGTH} حرفاً`);
+  }
+  if (typeof whatsapp.phoneNumberId === 'string' && whatsapp.phoneNumberId.length > WHATSAPP_PHONE_NUMBER_ID_MAX_LENGTH) {
+    throw new Error(`معرّف رقم WhatsApp يجب ألا يتجاوز ${WHATSAPP_PHONE_NUMBER_ID_MAX_LENGTH} حرفاً`);
+  }
+
+  if (whatsapp.removeApiKey !== undefined && typeof whatsapp.removeApiKey !== 'boolean') {
+    throw new Error('خيار إزالة مفتاح WhatsApp يجب أن يكون قيمة منطقية');
+  }
+
+  return true;
+};
 
 const updateOrganizationValidation = [
   body('legalName').optional().trim().isLength({ min: 2, max: 200 }),
@@ -16,7 +68,7 @@ const updateOrganizationValidation = [
   body('secondaryColor').optional().matches(HEX_COLOR).withMessage('صيغة اللون غير صالحة'),
   body('accentColor').optional().matches(HEX_COLOR).withMessage('صيغة اللون غير صالحة'),
   body('anonymousComplaintsPolicy').optional().isIn(['allowed', 'not_allowed', 'optional']),
-  body('notificationSettings').optional().isObject(),
+  body('notificationSettings').optional().isObject().custom(validateWhatsAppSettings),
 ];
 
 const createOrganizationValidation = [

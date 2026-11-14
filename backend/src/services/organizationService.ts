@@ -1,12 +1,14 @@
 import { Prisma, enum_organizations_anonymous_complaints_policy } from '@prisma/client';
 import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
+import { encryptSecret, isEncryptedSecretFormat } from '../utils/encryption';
 import { recordAuditEvent } from './auditService';
 import {
   mergeNotificationSettings,
   parseSlaEscalationPolicy,
   SLA_ESCALATION_POLICY_KEY,
 } from './slaEscalationPolicy';
+import { DEFAULT_WHATSAPP_CONFIG } from './whatsappService';
 
 export type OrganizationId = string | number;
 
@@ -136,6 +138,75 @@ type OrganizationWithGovernorate = Prisma.organizationsGetPayload<{
 }>;
 
 const ORGANIZATION_NOT_FOUND = 'المؤسسة غير موجودة';
+const MASKED_SECRET = '********';
+
+const isRecord = (value: unknown): value is Record<string, any> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+
+const protectStoredWhatsAppApiKey = (value: unknown): unknown => {
+  if (typeof value !== 'string' || value.length === 0 || isEncryptedSecretFormat(value)) return value;
+  return encryptSecret(value);
+};
+
+const prepareWhatsAppSettings = (current: unknown, incoming: unknown): Record<string, any> => {
+  const currentWhatsApp = isRecord(current) ? current : {};
+  const incomingWhatsApp = isRecord(incoming) ? incoming : {};
+  const prepared: Record<string, any> = {
+    ...DEFAULT_WHATSAPP_CONFIG,
+    ...currentWhatsApp,
+    ...incomingWhatsApp,
+  };
+
+  const hasIncomingApiKey = Object.prototype.hasOwnProperty.call(incomingWhatsApp, 'apiKey');
+  const removeApiKey = incomingWhatsApp.removeApiKey === true;
+  const normalizedIncomingApiKey = typeof incomingWhatsApp.apiKey === 'string'
+    ? incomingWhatsApp.apiKey.trim()
+    : '';
+
+  if (removeApiKey) {
+    if (normalizedIncomingApiKey && normalizedIncomingApiKey !== MASKED_SECRET) {
+      throw new ApiError(422, 'لا يمكن إزالة مفتاح WhatsApp واستبداله في الطلب نفسه');
+    }
+    delete prepared.apiKey;
+    delete prepared.removeApiKey;
+    return prepared;
+  }
+
+  delete prepared.removeApiKey;
+  if (hasIncomingApiKey) {
+    if (normalizedIncomingApiKey && normalizedIncomingApiKey !== MASKED_SECRET) {
+      prepared.apiKey = encryptSecret(normalizedIncomingApiKey);
+    } else if (currentWhatsApp.apiKey !== undefined) {
+      prepared.apiKey = protectStoredWhatsAppApiKey(currentWhatsApp.apiKey);
+    } else {
+      delete prepared.apiKey;
+    }
+  } else if (currentWhatsApp.apiKey !== undefined) {
+    prepared.apiKey = protectStoredWhatsAppApiKey(currentWhatsApp.apiKey);
+  }
+
+  return prepared;
+};
+
+const mapNotificationSettings = (value: Prisma.JsonValue): Prisma.JsonValue => {
+  if (!isRecord(value)) return value;
+
+  const safeSettings = { ...value } as Record<string, any>;
+  if (isRecord(safeSettings.whatsapp)) {
+    const safeWhatsApp = {
+      ...DEFAULT_WHATSAPP_CONFIG,
+      ...safeSettings.whatsapp,
+    } as Record<string, any>;
+
+    if (Object.prototype.hasOwnProperty.call(safeWhatsApp, 'apiKey')) {
+      safeWhatsApp.apiKey = MASKED_SECRET;
+    }
+    delete safeWhatsApp.removeApiKey;
+    safeSettings.whatsapp = safeWhatsApp;
+  }
+
+  return safeSettings as Prisma.JsonValue;
+};
 
 const toSafeInteger = (value: OrganizationId): number | null => {
   if (typeof value === 'number') {
@@ -181,19 +252,7 @@ const mapOrganization = (
     secondaryColor: record.secondary_color,
     accentColor: record.accent_color,
     anonymousComplaintsPolicy: record.anonymous_complaints_policy,
-    notificationSettings: ((): Prisma.JsonValue => {
-      let safeSettings = record.notification_settings as Record<string, any>;
-      if (safeSettings?.whatsapp?.apiKey) {
-        safeSettings = {
-          ...safeSettings,
-          whatsapp: {
-            ...safeSettings.whatsapp,
-            apiKey: '********'
-          }
-        };
-      }
-      return safeSettings as Prisma.JsonValue;
-    })(),
+    notificationSettings: mapNotificationSettings(record.notification_settings),
     isActive: record.is_active,
     createDate: record.create_date,
     writeDate: record.write_date,
@@ -345,14 +404,13 @@ export const updateOrganization = async (
             }
           }
         }
-        if (newSettings?.whatsapp?.apiKey === '********') {
-          const existingSettings = (organization.notification_settings as Record<string, any>) || {};
+        if (isRecord(newSettings?.whatsapp)) {
+          const existingSettings = isRecord(organization.notification_settings)
+            ? organization.notification_settings as Record<string, any>
+            : {};
           newSettings = {
             ...newSettings,
-            whatsapp: {
-              ...newSettings.whatsapp,
-              apiKey: existingSettings.whatsapp?.apiKey
-            }
+            whatsapp: prepareWhatsAppSettings(existingSettings.whatsapp, newSettings.whatsapp),
           };
         }
         data[databaseField] = mergeNotificationSettings(organization.notification_settings, newSettings);

@@ -1,11 +1,19 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { fetchOrganization, updateOrganization, type OrganizationSettings } from '../../api/adminApi';
+import {
+  fetchOrganization,
+  updateOrganization,
+  type OrganizationSettings,
+  type WhatsAppNotificationSettings,
+} from '../../api/adminApi';
 import type { ApiClientError } from '../../api/axiosClient';
 import { DataState } from '../../components/admin/AdminUi';
 import { PageHeader } from '../../components/patterns/PageHeader';
 import LocationSelect from '../../components/LocationSelect';
 import { useAuth } from '../../context/AuthContext';
 import { CheckboxRow } from '../../components/ui/Checkbox';
+
+const WHATSAPP_API_KEY_MAX_LENGTH = 4096;
+const WHATSAPP_PHONE_NUMBER_ID_MAX_LENGTH = 256;
 
 export default function OrganizationPage() {
   const { hasPermission, currentOrganizationId } = useAuth();
@@ -49,6 +57,30 @@ export default function OrganizationPage() {
     permissionCodes?: string[];
     matchMode?: 'any' | 'all';
   } | null | undefined;
+
+  const whatsappSettings = data?.notificationSettings?.whatsapp;
+  const defaultWhatsAppSettings: WhatsAppNotificationSettings = {
+    enabled: false,
+    provider: 'meta',
+    sendReference: true,
+    sendPin: true,
+    sendTrackingUrl: false,
+    notifyOnStatusChange: false,
+    notifyOnResolved: false,
+    notifyOnClosed: false,
+  };
+
+  const updateWhatsAppSettings = (patch: Partial<WhatsAppNotificationSettings>) =>
+    changeSettings('whatsapp', {
+      ...defaultWhatsAppSettings,
+      ...whatsappSettings,
+      ...patch,
+    });
+
+  const removeWhatsAppApiKey = () => {
+    if (!window.confirm('هل أنت متأكد من إزالة مفتاح WhatsApp المحفوظ؟')) return;
+    updateWhatsAppSettings({ apiKey: '', removeApiKey: true });
+  };
 
   const updateSlaPolicy = (patch: Record<string, unknown>) => {
     changeSettings('slaEscalation', {
@@ -221,7 +253,7 @@ export default function OrganizationPage() {
             <div style={{ marginBottom: '16px' }}>
               <h3 style={{ fontSize: '1.1rem', color: 'var(--color-text-strong)', marginBottom: '4px' }}>WhatsApp Notifications</h3>
               <p style={{ color: 'var(--color-text-muted)', fontSize: '0.85rem' }}>
-                يجب تفعيل وإعداد مزود WhatsApp قبل استخدام الإرسال الفعلي.
+                تُحفظ هذه الإعدادات على مستوى المؤسسة. لا يتم إرسال رسائل فعلية في هذه المرحلة.
               </p>
             </div>
 
@@ -229,18 +261,18 @@ export default function OrganizationPage() {
               <div className="field admin-field--full">
                 <CheckboxRow
                   label="تفعيل إشعارات WhatsApp (Enable WhatsApp Notifications)"
-                  checked={((data.notificationSettings as any)?.whatsapp?.enabled) || false}
-                  onChange={(e) => changeSettings('whatsapp', { ...((data.notificationSettings as any)?.whatsapp || {}), enabled: e.target.checked })}
+                  checked={Boolean(whatsappSettings?.enabled)}
+                  onChange={(e) => updateWhatsAppSettings({ enabled: e.target.checked })}
                 />
               </div>
 
-              {((data.notificationSettings as any)?.whatsapp?.enabled) && (
+              {whatsappSettings?.enabled && (
                 <>
                   <label className="field">
                     المزود (Provider)
                     <select
-                      value={((data.notificationSettings as any)?.whatsapp?.provider) || 'meta'}
-                      onChange={(e) => changeSettings('whatsapp', { ...((data.notificationSettings as any)?.whatsapp || {}), provider: e.target.value })}
+                      value={whatsappSettings.provider || 'meta'}
+                      onChange={(e) => updateWhatsAppSettings({ provider: e.target.value as WhatsAppNotificationSettings['provider'] })}
                     >
                       <option value="meta">Meta</option>
                       <option value="twilio">Twilio</option>
@@ -253,8 +285,9 @@ export default function OrganizationPage() {
                       رقم الهاتف (Phone Number ID)
                       <input
                         dir="ltr"
-                        value={((data.notificationSettings as any)?.whatsapp?.phoneNumberId) || ''}
-                        onChange={(e) => changeSettings('whatsapp', { ...((data.notificationSettings as any)?.whatsapp || {}), phoneNumberId: e.target.value })}
+                        maxLength={WHATSAPP_PHONE_NUMBER_ID_MAX_LENGTH}
+                        value={whatsappSettings.phoneNumberId || ''}
+                        onChange={(e) => updateWhatsAppSettings({ phoneNumberId: e.target.value })}
                       />
                     </label>
                   )}
@@ -264,24 +297,89 @@ export default function OrganizationPage() {
                     <input
                       type="password"
                       dir="ltr"
-                      value={((data.notificationSettings as any)?.whatsapp?.apiKey) || ''}
-                      onChange={(e) => changeSettings('whatsapp', { ...((data.notificationSettings as any)?.whatsapp || {}), apiKey: e.target.value })}
-                      placeholder={((data.notificationSettings as any)?.whatsapp?.apiKey) === '********' ? '********' : ''}
+                      maxLength={WHATSAPP_API_KEY_MAX_LENGTH}
+                      value={whatsappSettings.apiKey || ''}
+                      onChange={(e) => updateWhatsAppSettings({ apiKey: e.target.value, removeApiKey: false })}
+                      placeholder={whatsappSettings.apiKey === '********' ? '********' : ''}
                     />
                   </label>
+                  {whatsappSettings.apiKey && whatsappSettings.apiKey !== '********' && !whatsappSettings.removeApiKey && (
+                    <p className="cd-assign-hint admin-field--full" role="status">
+                      إدخال مفتاح بديل يلغي طلب الإزالة المعلّق. لن يُحفظ المفتاح البديل إلا بعد إرسال نموذج الإعدادات.
+                    </p>
+                  )}
+                  {(whatsappSettings.apiKey === '********' || whatsappSettings.removeApiKey) && (
+                    <div className="field admin-field--full">
+                      <button
+                        type="button"
+                        className="btn btn-outline"
+                        onClick={() => {
+                          if (whatsappSettings.removeApiKey) {
+                            updateWhatsAppSettings({ apiKey: '********', removeApiKey: false });
+                          } else {
+                            removeWhatsAppApiKey();
+                          }
+                        }}
+                      >
+                        {whatsappSettings.removeApiKey ? 'إلغاء إزالة مفتاح WhatsApp' : 'إزالة مفتاح WhatsApp المحفوظ'}
+                      </button>
+                      {whatsappSettings.removeApiKey && (
+                        <p className="cd-assign-hint" role="status">
+                          تم طلب إزالة مفتاح WhatsApp المحفوظ. لن تتم الإزالة إلا بعد إرسال نموذج الإعدادات.
+                        </p>
+                      )}
+                    </div>
+                  )}
 
-                  <div className="field admin-field--full" style={{ display: 'flex', gap: '32px', flexWrap: 'wrap', marginTop: '8px' }}>
-                    <CheckboxRow
-                      label="إرسال رقم المرجع (Send Complaint Reference)"
-                      checked={((data.notificationSettings as any)?.whatsapp?.sendReference) ?? true}
-                      onChange={(e) => changeSettings('whatsapp', { ...((data.notificationSettings as any)?.whatsapp || {}), sendReference: e.target.checked })}
-                    />
-                    <CheckboxRow
-                      label="إرسال رمز التتبع (Send Tracking PIN)"
-                      checked={((data.notificationSettings as any)?.whatsapp?.sendPin) ?? true}
-                      onChange={(e) => changeSettings('whatsapp', { ...((data.notificationSettings as any)?.whatsapp || {}), sendPin: e.target.checked })}
-                    />
-                  </div>
+                  <fieldset className="admin-field--full" style={{ marginTop: '8px' }}>
+                    <legend>رسائل الاستلام</legend>
+                    <div style={{ display: 'flex', gap: '32px', flexWrap: 'wrap' }}>
+                      <CheckboxRow
+                        label="إرسال رقم المرجع"
+                        checked={whatsappSettings.sendReference ?? true}
+                        onChange={(e) => updateWhatsAppSettings({ sendReference: e.target.checked })}
+                      />
+                      <CheckboxRow
+                        label="إرسال رمز التتبع"
+                        checked={whatsappSettings.sendPin ?? true}
+                        onChange={(e) => updateWhatsAppSettings({ sendPin: e.target.checked })}
+                      />
+                      <CheckboxRow
+                        label="إرسال رابط التتبع"
+                        checked={Boolean(whatsappSettings.sendTrackingUrl)}
+                        onChange={(e) => updateWhatsAppSettings({ sendTrackingUrl: e.target.checked })}
+                      />
+                    </div>
+                  </fieldset>
+
+                  <fieldset className="admin-field--full" style={{ marginTop: '8px' }}>
+                    <legend>إشعارات تغيّر الحالة — إعدادات للمرحلة اللاحقة</legend>
+                    <p id="whatsapp-status-options-help" style={{ color: 'var(--color-text-muted)', fontSize: '0.85rem' }}>
+                      لا يتم توصيل هذه الخيارات بانتقالات الشكاوى أو إرسال الرسائل في Phase 1.
+                      تحفظ الخيارات الفرعية، لكنها تبقى غير فعالة ما لم يتم تفعيل الخيار الرئيسي.
+                    </p>
+                    <div style={{ display: 'flex', gap: '32px', flexWrap: 'wrap' }}>
+                      <CheckboxRow
+                        label="تفعيل إشعارات تغيّر الحالة"
+                        checked={Boolean(whatsappSettings.notifyOnStatusChange)}
+                        onChange={(e) => updateWhatsAppSettings({ notifyOnStatusChange: e.target.checked })}
+                      />
+                      <CheckboxRow
+                        label="عند الحل"
+                        checked={Boolean(whatsappSettings.notifyOnResolved)}
+                        disabled={!whatsappSettings.notifyOnStatusChange}
+                        aria-describedby="whatsapp-status-options-help"
+                        onChange={(e) => updateWhatsAppSettings({ notifyOnResolved: e.target.checked })}
+                      />
+                      <CheckboxRow
+                        label="عند الإغلاق"
+                        checked={Boolean(whatsappSettings.notifyOnClosed)}
+                        disabled={!whatsappSettings.notifyOnStatusChange}
+                        aria-describedby="whatsapp-status-options-help"
+                        onChange={(e) => updateWhatsAppSettings({ notifyOnClosed: e.target.checked })}
+                      />
+                    </div>
+                  </fieldset>
                 </>
               )}
             </div>

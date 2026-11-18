@@ -1,6 +1,7 @@
 import { getRequiredTestDatabaseUrl } from '../config/testDatabaseUrl';
 
 const TEST_DATABASE_NAME_PATTERN = /^cfms_test(?:_[a-z0-9][a-z0-9_-]*)?$/i;
+export const RUNTIME_DATABASE_NAME = 'cfms_db';
 
 const getDatabaseNameFromUrl = (value: string): string | null => {
   try {
@@ -11,9 +12,17 @@ const getDatabaseNameFromUrl = (value: string): string | null => {
   }
 };
 
-const assertNonTestDatabase = (databaseName: string | null | undefined): void => {
-  if (databaseName && TEST_DATABASE_NAME_PATTERN.test(databaseName)) {
-    throw new Error('Non-test Prisma runtime cannot use a cfms_test database');
+const assertRuntimeDatabaseUrl = (value: string): void => {
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(`CFMS_APP_DATABASE_URL must target the PostgreSQL database ${RUNTIME_DATABASE_NAME}`);
+  }
+
+  const databaseName = getDatabaseNameFromUrl(value);
+  if (!['postgres:', 'postgresql:'].includes(parsed.protocol) || !parsed.hostname || databaseName !== RUNTIME_DATABASE_NAME) {
+    throw new Error(`CFMS_APP_DATABASE_URL must target the PostgreSQL database ${RUNTIME_DATABASE_NAME}`);
   }
 };
 
@@ -29,7 +38,7 @@ export const buildPrismaDatabaseUrl = (): string => {
     );
   }
 
-  assertNonTestDatabase(getDatabaseNameFromUrl(appDatabaseUrl));
+  assertRuntimeDatabaseUrl(appDatabaseUrl);
   return appDatabaseUrl;
 };
 

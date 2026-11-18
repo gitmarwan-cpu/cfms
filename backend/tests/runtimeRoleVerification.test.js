@@ -5,7 +5,7 @@ const {
   assertSameTestDatabaseTarget,
   assertSeparateTestDatabaseCredentials,
 } = require('../src/config/testDatabaseUrl.ts');
-const { verifyRuntimeDatabaseRole } = require('../src/prisma/runtimeRoleVerification.ts');
+const { verifyRuntimeDatabaseRoleForTest } = require('../src/prisma/runtimeRoleVerification.ts');
 
 const requiredConfiguration = [
   'CFMS_APP_ROLE_VERIFICATION',
@@ -152,15 +152,24 @@ if (missingConfiguration.length > 0) {
     });
 
     it('accepts a local role with only the required history privileges', async () => {
-      await expect(verifyRuntimeDatabaseRole(safeClient)).resolves.toBeUndefined();
+      await expect(verifyRuntimeDatabaseRoleForTest(safeClient, {
+        expectedDatabase: applicationTarget.databaseName,
+        expectedRole: safeRoleName,
+      })).resolves.toBeUndefined();
     });
 
     it('accepts a nested path with no effective INHERIT, SET, or ADMIN capability', async () => {
-      await expect(verifyRuntimeDatabaseRole(safeClient)).resolves.toBeUndefined();
+      await expect(verifyRuntimeDatabaseRoleForTest(safeClient, {
+        expectedDatabase: applicationTarget.databaseName,
+        expectedRole: safeRoleName,
+      })).resolves.toBeUndefined();
     });
 
     it('rejects a genuinely nested SET ROLE path to a role with history UPDATE', async () => {
-      await expect(verifyRuntimeDatabaseRole(unsafeClient)).rejects.toThrow(/SET ROLE|UPDATE/);
+      await expect(verifyRuntimeDatabaseRoleForTest(unsafeClient, {
+        expectedDatabase: applicationTarget.databaseName,
+        expectedRole: unsafeRoleName,
+      })).rejects.toThrow(/SET ROLE|UPDATE/);
     });
   });
 }

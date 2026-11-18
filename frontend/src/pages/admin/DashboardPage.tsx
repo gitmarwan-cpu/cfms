@@ -16,8 +16,8 @@ import {
   Users,
   XCircle,
 } from 'lucide-react';
-import { fetchReportData, fetchComplaints } from '../../api/adminApi';
-import type { AdminComplaint, ReportData } from '../../api/adminApi';
+import { fetchReportData, fetchComplaints, fetchOrganizationNodes } from '../../api/adminApi';
+import type { AdminComplaint, OrganizationNodeDto, ReportData } from '../../api/adminApi';
 import type { ApiClientError } from '../../api/axiosClient';
 import { PageHeader } from '../../components/patterns/PageHeader';
 import { StatusBadge, type StatusTone } from '../../components/ui/StatusBadge';
@@ -30,6 +30,14 @@ import { formatDate } from '../../utils/dateTime';
 
 const num = (v: unknown): number =>
   typeof v === 'number' && Number.isFinite(v) ? v : 0;
+
+const formatDuration = (minutes: number | null | undefined): string => {
+  if (minutes === null || minutes === undefined || !Number.isFinite(minutes)) return '—';
+  if (minutes < 60) return `${Math.round(minutes)} د`;
+  const hours = minutes / 60;
+  if (hours < 24) return `${Math.round(hours * 10) / 10} س`;
+  return `${Math.round((hours / 24) * 10) / 10} يوم`;
+};
 
 const FINAL_STATUS = new Set(['resolved', 'closed', 'rejected']);
 
@@ -368,6 +376,33 @@ function CategoryBars({
   );
 }
 
+function BreakdownBars({
+  data,
+  emptyTitle,
+}: {
+  data: Array<{ label: string; total: number }>;
+  emptyTitle: string;
+}) {
+  if (data.length === 0) return <EmptyState title={emptyTitle} icon={Layers} />;
+  const max = Math.max(1, ...data.map((item) => num(item.total)));
+  return (
+    <ul className="dv2-catbars">
+      {data.map((item) => (
+        <li key={item.label} className="dv2-catbar-row">
+          <span className="dv2-catbar-label" title={item.label}>{item.label}</span>
+          <span className="dv2-catbar-track">
+            <span
+              className="dv2-catbar-fill"
+              style={{ width: `${Math.round((num(item.total) / max) * 100)}%` }}
+            />
+          </span>
+          <span className="dv2-catbar-count">{num(item.total)}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 // ── Recent Complaints table ───────────────────────────────────────────
 
 function RecentComplaints({ complaints, loading }: { complaints: AdminComplaint[]; loading: boolean }) {
@@ -450,9 +485,13 @@ function toIso(d: Date): string {
 // ── Main Dashboard ────────────────────────────────────────────────────
 
 export default function DashboardPage() {
-  const { currentOrganization } = useAuth();
+  const { currentOrganization, currentOrganizationId, user, hasPermission } = useAuth();
+  const organizationId = currentOrganizationId ?? user?.defaultOrganizationId ?? null;
+  const canViewOrgStructure = organizationId !== null && hasPermission('org_structure.view', organizationId);
   const [report, setReport] = useState<ReportData | null>(null);
   const [recent, setRecent] = useState<AdminComplaint[]>([]);
+  const [organizationNodes, setOrganizationNodes] = useState<OrganizationNodeDto[]>([]);
+  const [organizationNodeId, setOrganizationNodeId] = useState<number | undefined>(undefined);
   const [loadingReport, setLoadingReport] = useState(true);
   const [loadingRecent, setLoadingRecent] = useState(true);
   const [error, setError] = useState('');
@@ -461,6 +500,17 @@ export default function DashboardPage() {
   const [activePreset, setActivePreset] = useState<number | null>(30);
   const [from, setFrom] = useState<string>(() => toIso(new Date(Date.now() - 30 * 86400_000)));
   const [to, setTo] = useState<string>(() => toIso(new Date()));
+
+  useEffect(() => {
+    if (!canViewOrgStructure) {
+      setOrganizationNodes([]);
+      setOrganizationNodeId(undefined);
+      return;
+    }
+    fetchOrganizationNodes()
+      .then(setOrganizationNodes)
+      .catch(() => setOrganizationNodes([]));
+  }, [canViewOrgStructure, organizationId]);
 
   const applyPreset = (days: number) => {
     setActivePreset(days);
@@ -471,11 +521,11 @@ export default function DashboardPage() {
   const loadReport = useCallback(() => {
     setLoadingReport(true);
     setError('');
-    fetchReportData(from, to)
+    fetchReportData(from, to, organizationNodeId)
       .then((r) => setReport(r))
       .catch((e: ApiClientError) => setError(e.message || 'تعذر تحميل البيانات.'))
       .finally(() => setLoadingReport(false));
-  }, [from, to]);
+  }, [from, to, organizationNodeId]);
 
   const loadRecent = useCallback(() => {
     setLoadingRecent(true);
@@ -490,12 +540,17 @@ export default function DashboardPage() {
 
   // Derived
   const byStatus  = report?.byStatus   ?? [];
+  const byType = report?.byType ?? [];
+  const byPriority = report?.byPriority ?? [];
   const byCategory = report?.byCategory ?? [];
   const byMonth   = report?.byMonth    ?? [];
   const summary   = report?.summary;
   const total     = num(summary?.total ?? byStatus.reduce((a, s) => a + num(s.total), 0));
-  const openCount = byStatus.filter((s) => !FINAL_STATUS.has(String(s.status).toLowerCase())).reduce((a, s) => a + num(s.total), 0);
+  const openCount = summary?.open ?? byStatus.filter((s) => !FINAL_STATUS.has(String(s.status).toLowerCase())).reduce((a, s) => a + num(s.total), 0);
   const doneCount = total - openCount;
+  const overdueCount = num(summary?.overdue);
+  const escalatedCount = num(summary?.escalated);
+  const slaRate = summary?.slaComplianceRate;
 
   // Build KPI list from real per-status data
   const statusKpis = byStatus.map((s) => ({
@@ -558,6 +613,21 @@ export default function DashboardPage() {
               className="dv2-date-input"
             />
           </label>
+          {canViewOrgStructure && organizationNodes.length > 0 && (
+            <label className="dv2-date-field dv2-node-field">
+              <span>الوحدة التنظيمية</span>
+              <select
+                value={organizationNodeId ?? ''}
+                onChange={(event) => setOrganizationNodeId(event.target.value ? Number(event.target.value) : undefined)}
+                className="dv2-date-input"
+              >
+                <option value="">كل المؤسسة</option>
+                {organizationNodes.map((node) => (
+                  <option key={node.id} value={node.id}>{node.name}</option>
+                ))}
+              </select>
+            </label>
+          )}
           <Button variant="outline" size="icon" onClick={loadReport} aria-label="تحديث" className="dv2-refresh-btn">
             <RefreshCw size={14} />
           </Button>
@@ -610,6 +680,45 @@ export default function DashboardPage() {
             loading={loadingReport}
           />
         )}
+        <KpiCard
+          label="متأخرة حالياً"
+          value={overdueCount}
+          icon={<AlertTriangle size={18} />}
+          to="/admin/complaints?slaStatus=overdue"
+          tone="danger"
+          loading={loadingReport}
+        />
+        <KpiCard
+          label="مصعّدة"
+          value={escalatedCount}
+          icon={<ArrowLeft size={18} />}
+          tone="warning"
+          loading={loadingReport}
+        />
+        <KpiCard
+          label="الالتزام بـ SLA"
+          value={slaRate === null || slaRate === undefined ? '—' : `${slaRate}٪`}
+          icon={<CheckCircle2 size={18} />}
+          tone={slaRate !== null && slaRate !== undefined && slaRate < 80 ? 'danger' : 'success'}
+          sub={summary ? `${num(summary.slaEvaluated)} حالات مقاسة` : undefined}
+          loading={loadingReport}
+        />
+        <KpiCard
+          label="متوسط أول استجابة"
+          value={formatDuration(summary?.averageFirstResponseMinutes)}
+          icon={<Clock3 size={18} />}
+          tone="neutral"
+          sub={summary ? `${num(summary.firstResponseMeasured)} حالة مقاسة` : undefined}
+          loading={loadingReport}
+        />
+        <KpiCard
+          label="متوسط زمن الحل"
+          value={formatDuration(summary?.averageResolutionMinutes)}
+          icon={<CheckCircle2 size={18} />}
+          tone="neutral"
+          sub={summary ? `${num(summary.resolutionMeasured)} حالة مقاسة` : undefined}
+          loading={loadingReport}
+        />
         {summary?.assignedToUser != null && (
           <KpiCard
             label="مُعيَّن لموظف"
@@ -707,6 +816,27 @@ export default function DashboardPage() {
               </Link>
             ))}
           </div>
+        </Panel>
+
+        <Panel title="حسب نوع الطلب" icon={<FileText size={15} />}>
+          {loadingReport
+            ? <Skeleton className="dv2-skeleton--chart" />
+            : <BreakdownBars
+                data={byType.map((item) => ({
+                  label: item.type === 'complaint' ? 'شكوى' : 'مقترح',
+                  total: num(item.total),
+                }))}
+                emptyTitle="لا توجد بيانات حسب النوع."
+              />}
+        </Panel>
+
+        <Panel title="حسب الأولوية" icon={<AlertTriangle size={15} />}>
+          {loadingReport
+            ? <Skeleton className="dv2-skeleton--chart" />
+            : <BreakdownBars
+                data={byPriority.map((item) => ({ label: item.labelAr, total: num(item.total) }))}
+                emptyTitle="لا توجد بيانات حسب الأولوية."
+              />}
         </Panel>
       </div>
 

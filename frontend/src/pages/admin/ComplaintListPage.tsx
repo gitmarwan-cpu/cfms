@@ -48,8 +48,13 @@ export default function ComplaintListPage() {
     return Number.isFinite(p) && p > 0 ? p : 1;
   });
   const [statusFilter, setStatusFilter] = useState(() => searchParams.get('status') ?? '');
-  const [isSensitiveFilter, setIsSensitiveFilter] = useState('');
-  const [searchQuery, setSearchQuery] = useState('');
+  const [typeFilter, setTypeFilter] = useState(() => searchParams.get('type') ?? '');
+  const [priorityFilter, setPriorityFilter] = useState(() => searchParams.get('priority') ?? '');
+  const [slaFilter, setSlaFilter] = useState(() => searchParams.get('slaStatus') ?? '');
+  const [assignmentFilter, setAssignmentFilter] = useState(() => searchParams.get('assignment') ?? 'all');
+  const [isSensitiveFilter, setIsSensitiveFilter] = useState(() => searchParams.get('sensitive') ?? '');
+  const [searchInput, setSearchInput] = useState(() => searchParams.get('q') ?? '');
+  const [searchQuery, setSearchQuery] = useState(() => searchParams.get('q') ?? '');
 
   const loadComplaints = useCallback(() => {
     setLoading(true);
@@ -59,6 +64,11 @@ export default function ComplaintListPage() {
       page,
       limit: 15,
       ...(statusFilter ? { status: statusFilter as ComplaintStatus } : {}),
+      ...(typeFilter ? { type: typeFilter as 'complaint' | 'proposal' } : {}),
+      ...(priorityFilter ? { priority: priorityFilter } : {}),
+      ...(slaFilter ? { slaStatus: slaFilter as SlaStatus } : {}),
+      ...(assignmentFilter !== 'all' ? { assignment: assignmentFilter as 'assigned' | 'unassigned' | 'mine' } : {}),
+      ...(searchQuery ? { search: searchQuery } : {}),
       ...(isSensitiveFilter !== '' ? { isSensitive: isSensitiveFilter === 'true' } : {}),
     })
       .then((res) => {
@@ -72,11 +82,27 @@ export default function ComplaintListPage() {
       .finally(() => {
         setLoading(false);
       });
-  }, [page, statusFilter, isSensitiveFilter]);
+  }, [page, statusFilter, typeFilter, priorityFilter, slaFilter, assignmentFilter, searchQuery, isSensitiveFilter]);
 
   useEffect(() => {
     loadComplaints();
   }, [loadComplaints]);
+
+  useEffect(() => {
+    const trimmedSearch = searchInput.trim();
+    if (trimmedSearch === searchQuery) return;
+    const timer = window.setTimeout(() => {
+      setSearchQuery(trimmedSearch);
+      setPage(1);
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev);
+        if (trimmedSearch) next.set('q', trimmedSearch); else next.delete('q');
+        next.delete('page');
+        return next;
+      }, { replace: true });
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [searchInput, searchQuery, setSearchParams]);
 
   const handleFilterChange =
     (setter: React.Dispatch<React.SetStateAction<string>>, paramName: string) =>
@@ -91,14 +117,6 @@ export default function ComplaintListPage() {
         return next;
       }, { replace: true });
     };
-
-  const filteredComplaints = complaints.filter(item => {
-    if (!searchQuery) return true;
-    const q = searchQuery.toLowerCase();
-    const refMatch = item.referenceCode?.toLowerCase().includes(q);
-    const nameMatch = !item.isAnonymous && item.consentGiven && item.complainant?.fullName?.toLowerCase().includes(q);
-    return refMatch || nameMatch;
-  });
 
   return (
     <div>
@@ -118,10 +136,10 @@ export default function ComplaintListPage() {
         <div className="card__body cl-filter-row">
           <SearchInput
             className="cl-filter-search"
-            label="البحث"
-            placeholder="ابحث برقم المرجع، رمز المتابعة، أو الاسم..."
-            value={searchQuery}
-            onChange={(v) => { setSearchQuery(v); setPage(1); }}
+            label="بحث خادمي"
+            placeholder="رقم المرجع، الاسم، أو نص الطلب..."
+            value={searchInput}
+            onChange={setSearchInput}
           />
           <div className="field cl-filter-field">
             <label htmlFor="statusFilter">الحالة</label>
@@ -134,6 +152,42 @@ export default function ComplaintListPage() {
               {Object.entries(STATUS_LABELS).map(([value, label]) => (
                 <option key={value} value={value}>{label}</option>
               ))}
+            </select>
+          </div>
+          <div className="field cl-filter-field">
+            <label htmlFor="typeFilter">النوع</label>
+            <select id="typeFilter" value={typeFilter} onChange={handleFilterChange(setTypeFilter, 'type')}>
+              <option value="">الكل</option>
+              <option value="complaint">شكوى</option>
+              <option value="proposal">مقترح</option>
+            </select>
+          </div>
+          <div className="field cl-filter-field">
+            <label htmlFor="priorityFilter">الأولوية</label>
+            <select id="priorityFilter" value={priorityFilter} onChange={handleFilterChange(setPriorityFilter, 'priority')}>
+              <option value="">الكل</option>
+              <option value="urgent">عاجلة</option>
+              <option value="high">عالية</option>
+              <option value="medium">متوسطة</option>
+              <option value="low">منخفضة</option>
+            </select>
+          </div>
+          <div className="field cl-filter-field">
+            <label htmlFor="slaFilter">حالة SLA</label>
+            <select id="slaFilter" value={slaFilter} onChange={handleFilterChange(setSlaFilter, 'slaStatus')}>
+              <option value="">الكل</option>
+              {Object.entries(SLA_STATUS_LABELS).map(([value, meta]) => (
+                <option key={value} value={value}>{meta.label}</option>
+              ))}
+            </select>
+          </div>
+          <div className="field cl-filter-field">
+            <label htmlFor="assignmentFilter">التعيين</label>
+            <select id="assignmentFilter" value={assignmentFilter} onChange={handleFilterChange(setAssignmentFilter, 'assignment')}>
+              <option value="all">الكل</option>
+              <option value="mine">المسندة إليّ</option>
+              <option value="assigned">المسندة لأي مسؤول</option>
+              <option value="unassigned">غير مسندة</option>
             </select>
           </div>
           <div className="field cl-filter-field">
@@ -163,8 +217,11 @@ export default function ComplaintListPage() {
                 <th className="cl-table__center">رمز المتابعة</th>
                 <th>مقدم الطلب</th>
                 <th>النوع</th>
+                <th>الأولوية</th>
+                <th>المسؤول</th>
                 <th>التصنيف</th>
                 <th>الحالة</th>
+                <th>حالة المهلة (SLA)</th>
                 <th>تاريخ الإنشاء</th>
                 <th>الإجراءات</th>
               </tr>
@@ -172,25 +229,25 @@ export default function ComplaintListPage() {
             <tbody>
               {loading && complaints.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="cl-empty">
+                  <td colSpan={11} className="cl-empty">
                     جاري التحميل...
                   </td>
                 </tr>
-              ) : filteredComplaints.length === 0 ? (
+              ) : complaints.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={8}
+                    colSpan={11}
                     className="cl-empty"
                   >
                     لا توجد طلبات تطابق معايير البحث
                   </td>
                 </tr>
               ) : (
-                filteredComplaints.map((item) => {
+                complaints.map((item) => {
                   return (
                     <tr
                       key={item.id}
-                      className={item.isSensitive ? 'admin-table__row--sensitive' : ''}
+                      className={`${item.isSensitive ? 'admin-table__row--sensitive ' : ''}${item.slaStatus === 'overdue' ? 'cl-row--overdue' : ''}`}
                     >
                       <td className="cl-table__nowrap">
                         <Link
@@ -225,7 +282,17 @@ export default function ComplaintListPage() {
                         )}
                       </td>
                       <td className="cl-table__nowrap">
-                        {item.type === "complaint" ? "شكوى" : "مقترح"}
+                        <span className={`cl-type cl-type--${item.type}`}>
+                          {item.type === "complaint" ? "شكوى" : "مقترح"}
+                        </span>
+                      </td>
+                      <td className="cl-table__nowrap">
+                        {item.priorityItem?.labelAr || <span className="admin-muted">غير محددة</span>}
+                      </td>
+                      <td>
+                        {item.assignedTo?.fullName || item.assignedToOrganization?.name || (
+                          <span className="admin-muted">غير مسندة</span>
+                        )}
                       </td>
                       <td>
                         <span className="cl-cell-clip">
@@ -238,6 +305,14 @@ export default function ComplaintListPage() {
                         >
                           {STATUS_LABELS[item.status] || item.status}
                         </span>
+                      </td>
+                      <td className="cl-table__nowrap">
+                        <span className={`cl-sla-badge cl-sla-badge--${SLA_STATUS_LABELS[item.slaStatus]?.tone ?? 'none'}`}>
+                          {SLA_STATUS_LABELS[item.slaStatus]?.label ?? 'غير محدد'}
+                        </span>
+                        {item.escalationLevel > 0 && (
+                          <span className="cl-escalation-badge" title="تم التصعيد">تصعيد {item.escalationLevel}</span>
+                        )}
                       </td>
                       <td
                         className="cl-table__nowrap"

@@ -11,6 +11,7 @@ import {
   ScrollText,
   Bell,
   Mail,
+  Activity,
 } from 'lucide-react';
 import type { AuthUser } from '../../api/authApi';
 
@@ -20,6 +21,8 @@ export interface NavItem {
   icon: LucideIcon;
   /** NavLink end-matching (Dashboard must not match every /admin/* route). */
   end?: boolean;
+  /** Tenant-scoped visibility check. Route authorization remains authoritative. */
+  tenantPermission?: string;
   /** Platform-scoped visibility check; tenant items remain unchanged. */
   platformPermission?: string;
 }
@@ -31,9 +34,8 @@ export interface NavGroup {
 
 /**
  * Grouped admin navigation — single source for Sidebar, MobileNav and
- * CommandMenu. Visibility intentionally matches current behaviour: pages
- * enforce their own authorization via PermissionGate; nav gating must not
- * invent new authorization rules.
+ * CommandMenu. Only items with an explicit tenantPermission are hidden by
+ * tenant permission; route authorization remains authoritative.
  */
 export const NAV_GROUPS: NavGroup[] = [
   {
@@ -57,7 +59,8 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     label: 'الرقابة',
     items: [
-      { to: '/admin/audit-logs', label: 'سجل التدقيق', icon: ScrollText },
+      { to: '/admin/audit', label: 'سجل التدقيق', icon: ScrollText, tenantPermission: 'audit.view' },
+      { to: '/admin/notification-outbox', label: 'صحة صندوق الإشعارات', icon: Activity, tenantPermission: 'notifications.outbox.view' },
       { to: '/admin/notifications', label: 'الإشعارات', icon: Bell },
     ],
   },
@@ -68,6 +71,7 @@ export const NAV_GROUPS: NavGroup[] = [
       { to: '/admin/platform/tenants', label: 'دليل المستأجرين', icon: Building2, platformPermission: 'platform.tenant.lifecycle' },
       { to: '/admin/platform/tenants/new', label: 'تهيئة مستأجر', icon: Building2, platformPermission: 'platform.tenant.create' },
       { to: '/admin/platform/memberships-roles', label: 'العضويات والأدوار', icon: ShieldCheck, platformPermission: 'platform.memberships.manage' },
+      { to: '/admin/platform/audit', label: 'سجل تدقيق المنصة', icon: ScrollText, platformPermission: 'platform.audit.view' },
     ],
   },
   {
@@ -83,7 +87,11 @@ export const NAV_GROUPS: NavGroup[] = [
   },
 ];
 
-export const getVisibleNavGroups = (user: AuthUser | null): NavGroup[] =>
+export const getVisibleNavGroups = (
+  user: AuthUser | null,
+  currentOrganizationId: number | null,
+  tenantPermissionsReady: boolean
+): NavGroup[] =>
   // Tenant navigation is meaningful only when /auth/me confirms at least one
   // active tenant membership. Platform permissions alone do not imply tenant access.
   (user?.organizations?.length ? NAV_GROUPS : NAV_GROUPS.map((group) => ({
@@ -93,7 +101,18 @@ export const getVisibleNavGroups = (user: AuthUser | null): NavGroup[] =>
     .map((group) => ({
       ...group,
       items: group.items.filter((item) =>
-        !item.platformPermission || user?.platformPermissions.includes(item.platformPermission)
+        (!item.platformPermission || user?.platformPermissions.includes(item.platformPermission))
+        && (
+          !item.tenantPermission
+          || (
+            tenantPermissionsReady
+            && currentOrganizationId !== null
+            && user?.permissions?.some(
+              (permission) => permission.code === item.tenantPermission
+                && permission.organizationId === currentOrganizationId
+            )
+          )
+        )
       ),
     }))
     .filter((group) => group.items.length > 0);

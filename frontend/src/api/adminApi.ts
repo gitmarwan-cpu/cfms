@@ -63,6 +63,7 @@ export interface Complainant {
 
 export type ComplaintStatus = 'new' | 'in_review' | 'resolved' | 'closed' | 'rejected';
 export type SlaStatus = 'none' | 'on_track' | 'overdue' | 'met';
+export type CommunicationChannel = 'phone' | 'email' | 'whatsapp' | 'in_person' | 'other';
 
 export interface Attachment {
   id: number;
@@ -82,6 +83,64 @@ export interface StatusHistoryEntry {
   note: string | null;
   changedByUserId: number | null;
   createdAt: string;
+}
+
+export type ComplaintTimelineEntry =
+  | {
+      id: string;
+      type: 'status_change';
+      visibility: 'internal';
+      fromStatus: string | null;
+      toStatus: string;
+      content: string | null;
+      author: UserRef | null;
+      createdAt: string;
+    }
+  | {
+      id: number;
+      type: 'internal_note';
+      visibility: 'internal';
+      content: string;
+      author: UserRef | null;
+      createdAt: string;
+    }
+  | {
+      id: number;
+      type: 'complainant_message' | 'information_request' | 'information_response';
+      visibility: 'external';
+      content: string;
+      author: UserRef | null;
+      deliveryStatus?: string;
+      responseDeadline?: string | null;
+      status?: 'pending' | 'overdue' | 'responded';
+      requestId?: number | null;
+      createdAt: string;
+    }
+  | {
+      id: string;
+      type: 'communication_outcome' | 'satisfaction_feedback';
+      visibility: 'internal';
+      content: string | null;
+      channel?: CommunicationChannel | null;
+      outcome?: string;
+      rating?: number;
+      author: UserRef | null;
+      createdAt: string;
+    }
+  | {
+      id: number;
+      type: 'assignment_change' | 'reclassification';
+      visibility: 'internal';
+      content: string;
+      author: UserRef | null;
+      createdAt: string;
+    };
+
+export interface ComplaintFeedback {
+  id: number;
+  rating: number;
+  comment: string | null;
+  submittedAt: string;
 }
 
 export interface EscalationEvent {
@@ -152,6 +211,8 @@ export interface AdminComplaint {
 export interface AdminComplaintDetail extends AdminComplaint {
   statusHistory: StatusHistoryEntry[];
   escalationEvents: EscalationEvent[];
+  timeline: ComplaintTimelineEntry[];
+  feedback: ComplaintFeedback | null;
 }
 
 export interface ComplaintTransition {
@@ -168,10 +229,14 @@ export interface ComplaintListFilters {
   page?: number;
   limit?: number;
   status?: ComplaintStatus;
+  type?: 'complaint' | 'proposal';
   governorateId?: number;
   districtId?: number;
   category?: string;
   priority?: string;
+  slaStatus?: SlaStatus;
+  assignment?: 'all' | 'assigned' | 'unassigned' | 'mine';
+  search?: string;
   isSensitive?: boolean;
 }
 
@@ -190,10 +255,14 @@ export const fetchComplaints = async (
   if (filters.page) params.append('page', String(filters.page));
   if (filters.limit) params.append('limit', String(filters.limit));
   if (filters.status) params.append('status', filters.status);
+  if (filters.type) params.append('type', filters.type);
   if (filters.governorateId) params.append('governorateId', String(filters.governorateId));
   if (filters.districtId) params.append('districtId', String(filters.districtId));
   if (filters.category) params.append('category', filters.category);
   if (filters.priority) params.append('priority', filters.priority);
+  if (filters.slaStatus) params.append('slaStatus', filters.slaStatus);
+  if (filters.assignment && filters.assignment !== 'all') params.append('assignment', filters.assignment);
+  if (filters.search?.trim()) params.append('search', filters.search.trim());
   if (filters.isSensitive !== undefined) params.append('isSensitive', String(filters.isSensitive));
 
   const query = params.toString();
@@ -210,6 +279,61 @@ export const getComplaint = async (id: number): Promise<AdminComplaintDetail> =>
     `/complaints/${id}`
   );
   return res.data.data;
+};
+
+export const createInternalNote = async (
+  id: number,
+  note: string,
+  idempotencyKey?: string,
+): Promise<void> => {
+  await axiosClient.post(`/complaints/${id}/notes`, { note, idempotencyKey });
+};
+
+export const createComplainantMessage = async (
+  id: number,
+  message: string,
+  idempotencyKey?: string,
+): Promise<void> => {
+  await axiosClient.post(`/complaints/${id}/messages`, { message, idempotencyKey });
+};
+
+export const createInformationRequest = async (
+  id: number,
+  request: string,
+  responseDeadline?: string,
+  idempotencyKey?: string,
+): Promise<void> => {
+  await axiosClient.post(`/complaints/${id}/information-requests`, {
+    request,
+    responseDeadline: responseDeadline || null,
+    idempotencyKey,
+  });
+};
+
+export const reopenComplaint = async (id: number, reason: string): Promise<AdminComplaintDetail> => {
+  const res = await axiosClient.post<{ success: boolean; data: AdminComplaintDetail }>(
+    `/complaints/${id}/reopen`,
+    { reason },
+  );
+  return res.data.data;
+};
+
+export type CommunicationOutcome =
+  | 'contact_successful'
+  | 'no_answer'
+  | 'details_unavailable'
+  | 'follow_up_required'
+  | 'further_contact_requested'
+  | 'other';
+
+export const createCommunicationOutcome = async (
+  id: number,
+  channel: CommunicationChannel,
+  outcome: CommunicationOutcome,
+  note?: string,
+  idempotencyKey?: string,
+): Promise<void> => {
+  await axiosClient.post(`/complaints/${id}/communication-outcomes`, { channel, outcome, note, idempotencyKey });
 };
 
 export const fetchComplaintTransitions = async (id: number): Promise<ComplaintTransition[]> => {
@@ -381,23 +505,90 @@ export const markNotificationRead = async (id: number): Promise<void> => {
   await axiosClient.patch(`/notifications/${id}/read`);
 };
 
+export type NotificationOutboxStatus = 'pending' | 'processing' | 'delivered' | 'failed';
+
+export interface NotificationOutboxEvent {
+  id: number;
+  organizationId: number;
+  complaintId: number;
+  recipientUserId: number;
+  notificationType: string;
+  status: NotificationOutboxStatus;
+  attemptCount: number;
+  lastError: string | null;
+  createdAt: string;
+  lastAttemptAt: string | null;
+  nextAttemptAt: string;
+  lockedUntil: string | null;
+  deliveredAt: string | null;
+}
+
+export interface NotificationOutboxSummary {
+  pending: number;
+  processing: number;
+  delivered: number;
+  failed: number;
+}
+
+interface NotificationOutboxResponse {
+  success: boolean;
+  data: NotificationOutboxEvent[];
+  summary: NotificationOutboxSummary;
+  pagination: PaginationInfo;
+}
+
+export const fetchNotificationOutbox = async (
+  params: { page?: number; limit?: number; status?: NotificationOutboxStatus } = {}
+): Promise<{ events: NotificationOutboxEvent[]; summary: NotificationOutboxSummary; pagination: PaginationInfo }> => {
+  const searchParams = new URLSearchParams();
+  if (params.page) searchParams.append('page', String(params.page));
+  if (params.limit) searchParams.append('limit', String(params.limit));
+  if (params.status) searchParams.append('status', params.status);
+  const query = searchParams.toString();
+  const url = query ? `/notifications/outbox?${query}` : '/notifications/outbox';
+  const res = await axiosClient.get<NotificationOutboxResponse>(url);
+  return { events: res.data.data, summary: res.data.summary, pagination: res.data.pagination };
+};
+
 // ── Report Types ─────────────────────────────────────────────────────
 
 export interface ReportData {
   period: {
-    from: string;
-    to: string;
+    from: string | null;
+    to: string | null;
+    organizationNodeId: number | null;
   };
   summary: {
     total: number;
+    open: number;
+    overdue: number;
+    escalated: number;
     assigned: number;
     assignedToUser?: number;
     assignedToOrganization?: number;
     unassigned: number;
     sensitive: number;
+    averageFirstResponseMinutes: number | null;
+    averageResolutionMinutes: number | null;
+    firstResponseMeasured: number;
+    resolutionMeasured: number;
+    slaEvaluated: number;
+    slaMet: number;
+    slaComplianceRate: number | null;
   };
   byStatus: Array<{
     status: string;
+    total: number;
+  }>;
+  byType: Array<{
+    type: 'complaint' | 'proposal';
+    total: number;
+  }>;
+  byPriority: Array<{
+    itemId: number | null;
+    code: string | null;
+    labelAr: string;
+    labelEn: string | null;
     total: number;
   }>;
   byCategory: Array<{
@@ -411,17 +602,25 @@ export interface ReportData {
     period: string;
     total: number;
   }>;
+  byOrganizationUnit: Array<{
+    organizationId: number | null;
+    name: string;
+    code: string | null;
+    total: number;
+  }>;
 }
 
 // ── Report API ───────────────────────────────────────────────────────
 
 export const fetchReportData = async (
   from?: string,
-  to?: string
+  to?: string,
+  organizationNodeId?: number
 ): Promise<ReportData> => {
   const params = new URLSearchParams();
   if (from) params.append('from', from);
   if (to) params.append('to', to);
+  if (organizationNodeId) params.append('organizationNodeId', String(organizationNodeId));
 
   const query = params.toString();
   const url = query ? `/reports/complaints?${query}` : '/reports/complaints';

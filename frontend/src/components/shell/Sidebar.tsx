@@ -11,8 +11,8 @@ interface SidebarProps {
 
 /** Desktop sidebar: grouped navigation, active state, collapsible rail. */
 export default function Sidebar({ collapsed, onToggleCollapse }: SidebarProps) {
-  const { user } = useAuth();
-  const visibleGroups = getVisibleNavGroups(user);
+  const { user, currentOrganizationId, loading } = useAuth();
+  const visibleGroups = getVisibleNavGroups(user, currentOrganizationId, !loading);
 
   return (
     <aside className={cn('sidebar', collapsed && 'sidebar--collapsed')} aria-label="التنقل الرئيسي">

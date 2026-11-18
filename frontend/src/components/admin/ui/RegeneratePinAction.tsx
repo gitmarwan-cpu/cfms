@@ -4,6 +4,7 @@ import { Dialog } from '../../ui/Dialog';
 import { regenerateTrackingPin } from '../../../api/adminApi';
 import { useToast } from './Toast';
 import { RefreshCw } from 'lucide-react';
+import type { ApiClientError } from '../../../api/axiosClient';
 
 interface RegeneratePinActionProps {
   complaintId: number;
@@ -22,8 +23,12 @@ export function RegeneratePinAction({ complaintId, onSuccess }: RegeneratePinAct
       showToast('success', res.message || 'تم إعادة التوليد بنجاح');
       setOpen(false);
       onSuccess();
-    } catch (err: any) {
-      showToast('error', err.message || 'حدث خطأ أثناء إعادة توليد الرمز');
+    } catch (err) {
+      const apiErr = err as ApiClientError;
+      const message = apiErr.status === 503
+        ? 'إعادة توليد رمز المتابعة غير متاحة حاليًا؛ لم يتغير الرمز الحالي.'
+        : apiErr.message || 'حدث خطأ أثناء إعادة توليد الرمز';
+      showToast('error', message);
     } finally {
       setLoading(false);
     }
@@ -35,8 +40,8 @@ export function RegeneratePinAction({ complaintId, onSuccess }: RegeneratePinAct
         type="button" 
         onClick={() => setOpen(true)}
         className="ds-btn ds-btn--outline ds-btn--icon-sm"
-        title="إعادة توليد وإرسال رمز المتابعة"
-        aria-label="إعادة توليد الرمز"
+        title="إعادة توليد رمز المتابعة"
+        aria-label="إعادة توليد رمز المتابعة"
       >
         <RefreshCw size={14} aria-hidden="true" />
       </button>
@@ -44,18 +49,18 @@ export function RegeneratePinAction({ complaintId, onSuccess }: RegeneratePinAct
       <Dialog
         open={open}
         onOpenChange={setOpen}
-        title="إعادة توليد وإرسال رمز المتابعة"
+        title="إعادة توليد رمز المتابعة"
       >
         <div className="p-4">
           <p className="mb-4 text-sm text-foreground">
-            سيتم إبطال رمز المتابعة الحالي وإنشاء رمز جديد وإرساله إلى وسيلة الاتصال المسجلة لمقدم الشكوى.
+            إعادة توليد الرمز غير متاحة حاليًا لأن قناة تسليم آمنة غير مفعلة. سيبقى رمز المتابعة الحالي صالحًا ولن يتغير.
           </p>
           <div className="flex justify-end gap-2 mt-6">
             <Button variant="secondary" onClick={() => setOpen(false)} disabled={loading}>
               إلغاء
             </Button>
             <Button variant="primary" onClick={handleConfirm} disabled={loading} loading={loading}>
-              إعادة التوليد والإرسال
+              إعادة المحاولة
             </Button>
           </div>
         </div>

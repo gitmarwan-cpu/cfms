@@ -19,6 +19,7 @@ const MODULE_LABELS: Record<string, string> = {
   users: 'المستخدمون',
   complaints: 'الشكاوى والاقتراحات',
   audit: 'سجل التدقيق',
+  notifications: 'الإشعارات',
 };
 const moduleLabel = (module?: string | null) => MODULE_LABELS[module ?? ''] || module || 'عام';
 

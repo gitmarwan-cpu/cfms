@@ -20,6 +20,7 @@ import ReferenceDataPage from './pages/admin/ReferenceDataPage';
 import SlaPage from './pages/admin/SlaPage';
 import AuditLogPage from './pages/admin/AuditLogPage';
 import NotificationsPage from './pages/admin/NotificationsPage';
+import NotificationOutboxPage from './pages/admin/NotificationOutboxPage';
 import PlatformUsersPage from './pages/admin/PlatformUsersPage';
 import PlatformUserDetailPage from './pages/admin/PlatformUserDetailPage';
 import PlatformTenantsPage from './pages/admin/PlatformTenantsPage';
@@ -29,7 +30,7 @@ import PlatformMembershipsRolesPage from './pages/admin/PlatformMembershipsRoles
 import PlatformRolesPage from './pages/admin/PlatformRolesPage';
 import PlatformAuditLogPage from './pages/admin/PlatformAuditLogPage';
 import PlatformEmailSettingsPage from './pages/admin/PlatformEmailSettingsPage';
-import PermissionGate, { AdminRoleGate, PlatformPermissionGate } from './components/admin/PermissionGate';
+import PermissionGate, { PlatformPermissionGate } from './components/admin/PermissionGate';
 
 function PlatformPlaceholder({ title }: { title: string }) {
   return (
@@ -155,13 +156,14 @@ export default function App() {
           <Route path="complaints" element={<PermissionGate anyPermission={['complaints.view_all', 'complaints.view_own']}><ComplaintListPage /></PermissionGate>} />
           <Route path="complaints/:id" element={<PermissionGate anyPermission={['complaints.view_all', 'complaints.view_own']}><ComplaintDetailPage /></PermissionGate>} />
           <Route path="notifications" element={<NotificationsPage />} />
+          <Route path="notification-outbox" element={<PermissionGate permission="notifications.outbox.view"><NotificationOutboxPage /></PermissionGate>} />
           <Route path="organization" element={<PermissionGate permission="organization.view"><OrganizationPage /></PermissionGate>} />
           <Route path="roles" element={<PermissionGate permission="roles.view"><RolesPage /></PermissionGate>} />
           <Route path="users" element={<PermissionGate permission="users.view"><UsersPage /></PermissionGate>} />
           <Route path="org-structure" element={<PermissionGate permission="org_structure.view"><OrgStructurePage /></PermissionGate>} />
           <Route path="reference-data" element={<PermissionGate permission="reference_data.view"><ReferenceDataPage /></PermissionGate>} />
           <Route path="sla" element={<PermissionGate permission="organization.view"><SlaPage /></PermissionGate>} />
-          <Route path="audit" element={<AdminRoleGate><AuditLogPage /></AdminRoleGate>} />
+          <Route path="audit" element={<PermissionGate permission="audit.view"><AuditLogPage /></PermissionGate>} />
           <Route
             path="platform"
             element={
@@ -171,6 +173,7 @@ export default function App() {
                   'platform.tenant.create',
                   'platform.tenant.lifecycle',
                   'platform.memberships.manage',
+                  'platform.audit.view',
                 ]}
               >
                 <PlatformPlaceholder title="إدارة المنصة" />

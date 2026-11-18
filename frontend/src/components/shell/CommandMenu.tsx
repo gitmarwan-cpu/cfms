@@ -16,8 +16,8 @@ interface CommandMenuProps {
 export default function CommandMenu({ open, onOpenChange }: CommandMenuProps) {
   const navigate = useNavigate();
 
-  const { user } = useAuth();
-  const visibleGroups = getVisibleNavGroups(user);
+  const { user, currentOrganizationId, loading } = useAuth();
+  const visibleGroups = getVisibleNavGroups(user, currentOrganizationId, !loading);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {

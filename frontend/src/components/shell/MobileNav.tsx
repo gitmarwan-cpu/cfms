@@ -14,8 +14,8 @@ interface MobileNavProps {
 /** Mobile navigation drawer (RTL: slides from the inline-start edge). */
 export default function MobileNav({ open, onClose }: MobileNavProps) {
   const location = useLocation();
-  const { user } = useAuth();
-  const visibleGroups = getVisibleNavGroups(user);
+  const { user, currentOrganizationId, loading } = useAuth();
+  const visibleGroups = getVisibleNavGroups(user, currentOrganizationId, !loading);
 
   // Close the drawer whenever the route changes.
   useEffect(() => {

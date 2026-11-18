@@ -12,7 +12,15 @@ import {
   uploadComplaintAttachments,
   fetchOrganizationNodes,
   fetchComplaintAssignees,
+  createInternalNote,
+  createComplainantMessage,
+  createInformationRequest,
+  createCommunicationOutcome,
+  reopenComplaint,
+  type CommunicationOutcome,
+  type CommunicationChannel,
   type ComplaintAssigneeDto,
+  type ComplaintReclassificationPayload,
   type AdminComplaintDetail,
   type ReferenceItem,
   type ComplaintStatus,
@@ -41,6 +49,21 @@ const SLA_STATUS_LABELS: Record<SlaStatus, { label: string; tone: string }> = {
   none: { label: "غير محدد", tone: "none" },
 };
 
+const COMMUNICATION_CHANNEL_LABELS: Record<CommunicationChannel, string> = {
+  phone: "هاتف",
+  email: "بريد إلكتروني",
+  whatsapp: "واتساب (تسجيل فقط)",
+  in_person: "مقابلة مباشرة",
+  other: "أخرى",
+};
+
+const createCommunicationIdempotencyKey = (): string => {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `communication-outcome-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+};
+
 export default function ComplaintDetailPage() {
   const { id } = useParams<{ id: string }>();
   const { user, hasPermission, currentOrganizationId } = useAuth();
@@ -50,6 +73,7 @@ export default function ComplaintDetailPage() {
     organizationId !== null &&
     organizationId !== undefined &&
     hasPermission("complaints.assign", organizationId);
+  const canCommunicate = canAssign;
   const canTransfer =
     organizationId !== null &&
     organizationId !== undefined &&
@@ -83,6 +107,7 @@ export default function ComplaintDetailPage() {
     (hasPermission("complaints.assign", organizationId) ||
       hasPermission("complaints.view_own", organizationId));
   const [data, setData] = useState<AdminComplaintDetail | null>(null);
+  const canReopen = canAssign && !!data && (data.status === "resolved" || data.status === "closed");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -123,6 +148,7 @@ export default function ComplaintDetailPage() {
   const [proposedPriority, setProposedPriority] = useState("");
   const [reclassifyError, setReclassifyError] = useState("");
   const [reclassifySaving, setReclassifySaving] = useState(false);
+  const [reclassifyConfirmation, setReclassifyConfirmation] = useState<ComplaintReclassificationPayload | null>(null);
   const [referenceOptionsError, setReferenceOptionsError] = useState("");
   const [referenceOptionsLoading, setReferenceOptionsLoading] = useState(false);
 
@@ -139,6 +165,21 @@ export default function ComplaintDetailPage() {
   const [uploadError, setUploadError] = useState("");
   const [uploadSuccess, setUploadSuccess] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [internalNote, setInternalNote] = useState("");
+  const [complainantMessage, setComplainantMessage] = useState("");
+  const [informationRequest, setInformationRequest] = useState("");
+  const [informationDeadline, setInformationDeadline] = useState("");
+  const [communicationError, setCommunicationError] = useState("");
+  const [communicationSuccess, setCommunicationSuccess] = useState("");
+  const [communicationSaving, setCommunicationSaving] = useState(false);
+  const [reopenReason, setReopenReason] = useState("");
+  const [reopenError, setReopenError] = useState("");
+  const [reopenSaving, setReopenSaving] = useState(false);
+  const [communicationChannel, setCommunicationChannel] = useState<CommunicationChannel>("phone");
+  const [communicationOutcome, setCommunicationOutcome] = useState<CommunicationOutcome>("contact_successful");
+  const [communicationOutcomeNote, setCommunicationOutcomeNote] = useState("");
+  const [communicationOutcomeIdempotencyKey, setCommunicationOutcomeIdempotencyKey] = useState<string | null>(null);
 
   const loadData = useCallback(() => {
     if (!id) return;
@@ -166,6 +207,7 @@ export default function ComplaintDetailPage() {
   useEffect(() => {
     setProposedCategory(data?.category || "");
     setProposedPriority(data?.priority || "");
+    setReclassifyConfirmation(null);
   }, [data?.id, data?.category, data?.priority]);
 
   useEffect(() => {
@@ -287,9 +329,13 @@ export default function ComplaintDetailPage() {
 
   // Closing additionally requires `complaints.close` on the backend. The transitions endpoint keeps
   // returning the real workflow transitions, so the UI hides the actions the active user cannot perform.
-  const visibleTransitions = canClose
+  const visibleTransitions = (canClose
     ? transitions
-    : transitions.filter((transition) => transition.toStatus !== "closed");
+    : transitions.filter((transition) => transition.toStatus !== "closed")
+  ).filter(
+    (transition) =>
+      !(data && (data.status === "resolved" || data.status === "closed") && transition.toStatus === "in_review"),
+  );
 
   const handleStatusUpdate = async (newStatus: ComplaintStatus) => {
     if (newStatus === "resolved" && !statusUpdateNote.trim()) {
@@ -303,12 +349,12 @@ export default function ComplaintDetailPage() {
     setStatusError("");
     setStatusSaving(true);
     try {
-      const updated = await updateComplaintStatus(
+      await updateComplaintStatus(
         Number(id),
         newStatus,
         statusUpdateNote || undefined,
       );
-      setData(updated);
+      loadData();
       setStatusUpdateNote("");
       setUpdatingStatus(null);
     } catch (err) {
@@ -348,13 +394,13 @@ export default function ComplaintDetailPage() {
     }
     setAssignSaving(true);
     try {
-      const updated = await updateComplaintAssignment(
+      await updateComplaintAssignment(
         Number(id),
         parsedUserId,
         parsedOrganizationNodeId,
         assignReason.trim() || undefined,
       );
-      setData(updated);
+      loadData();
       setAssignUserId("");
       setAssignOrganizationNodeId("");
       setAssignReason("");
@@ -381,25 +427,121 @@ export default function ComplaintDetailPage() {
     }
   };
 
-  const handleReclassify = async () => {
+  const handleReclassify = () => {
     if (!data) return;
     setReclassifyError("");
-    const payload: { category?: string; priority?: string | null } = {};
+    const payload: ComplaintReclassificationPayload = {};
     if (proposedCategory !== (data.category || "")) payload.category = proposedCategory;
     if (proposedPriority !== (data.priority || "")) payload.priority = proposedPriority || null;
     if (Object.keys(payload).length === 0) {
       setReclassifyError("لم تُجرَ أي تغييرات على التصنيف أو الأولوية.");
       return;
     }
+    setReclassifyConfirmation(payload);
+  };
+
+  const confirmReclassify = async () => {
+    if (!data || !reclassifyConfirmation) return;
+    setReclassifyError("");
     setReclassifySaving(true);
     try {
-      const updated = await reclassifyComplaint(Number(id), payload);
-      setData(updated);
+      await reclassifyComplaint(Number(id), reclassifyConfirmation);
+      setReclassifyConfirmation(null);
+      loadData();
     } catch (err) {
       const apiErr = err as ApiClientError;
       setReclassifyError(apiErr.message || "حدث خطأ أثناء إعادة تصنيف الشكوى.");
     } finally {
       setReclassifySaving(false);
+    }
+  };
+
+  const handleInternalNote = async () => {
+    if (!internalNote.trim()) return;
+    setCommunicationError("");
+    setCommunicationSuccess("");
+    setCommunicationSaving(true);
+    try {
+      await createInternalNote(Number(id), internalNote.trim());
+      setInternalNote("");
+      setCommunicationSuccess("تم حفظ الملاحظة الداخلية في سجل التحقيق.");
+      loadData();
+    } catch (err) {
+      setCommunicationError((err as ApiClientError).message || "تعذر حفظ الملاحظة الداخلية.");
+    } finally {
+      setCommunicationSaving(false);
+    }
+  };
+
+  const handleComplainantMessage = async () => {
+    if (!complainantMessage.trim()) return;
+    setCommunicationError("");
+    setCommunicationSuccess("");
+    setCommunicationSaving(true);
+    try {
+      await createComplainantMessage(Number(id), complainantMessage.trim());
+      setComplainantMessage("");
+      setCommunicationSuccess("تم تسجيل الرسالة في قناة التتبع المحمية.");
+      loadData();
+    } catch (err) {
+      setCommunicationError((err as ApiClientError).message || "تعذر تسجيل الرسالة للمشتكي.");
+    } finally {
+      setCommunicationSaving(false);
+    }
+  };
+
+  const handleInformationRequest = async () => {
+    if (!informationRequest.trim()) return;
+    setCommunicationError("");
+    setCommunicationSuccess("");
+    setCommunicationSaving(true);
+    try {
+      await createInformationRequest(Number(id), informationRequest.trim(), informationDeadline || undefined);
+      setInformationRequest("");
+      setInformationDeadline("");
+      setCommunicationSuccess("تم تسجيل طلب المعلومات وإتاحته للمشتكي عبر التتبع المحمي.");
+      loadData();
+    } catch (err) {
+      setCommunicationError((err as ApiClientError).message || "تعذر تسجيل طلب المعلومات.");
+    } finally {
+      setCommunicationSaving(false);
+    }
+  };
+
+  const handleReopen = async () => {
+    if (!reopenReason.trim()) {
+      setReopenError("سبب إعادة الفتح مطلوب.");
+      return;
+    }
+    setReopenError("");
+    setReopenSaving(true);
+    try {
+      await reopenComplaint(Number(id), reopenReason.trim());
+      setReopenReason("");
+      loadData();
+    } catch (err) {
+      setReopenError((err as ApiClientError).message || "تعذر إعادة فتح الشكوى.");
+    } finally {
+      setReopenSaving(false);
+    }
+  };
+
+  const handleCommunicationOutcome = async () => {
+    setCommunicationError("");
+    setCommunicationSuccess("");
+    setCommunicationSaving(true);
+    const idempotencyKey = communicationOutcomeIdempotencyKey ?? createCommunicationIdempotencyKey();
+    if (!communicationOutcomeIdempotencyKey) setCommunicationOutcomeIdempotencyKey(idempotencyKey);
+    try {
+      await createCommunicationOutcome(Number(id), communicationChannel, communicationOutcome, communicationOutcomeNote.trim() || undefined, idempotencyKey);
+      setCommunicationOutcomeNote("");
+      setCommunicationOutcomeIdempotencyKey(null);
+      setCommunicationSuccess("تم تسجيل نتيجة محاولة التواصل كسجل داخلي.");
+      loadData();
+    } catch (err) {
+      setCommunicationError((err as ApiClientError).message || "تعذر تسجيل نتيجة التواصل.");
+    } finally {
+      setCommunicationSaving(false);
     }
   };
 
@@ -500,6 +642,17 @@ export default function ComplaintDetailPage() {
   }
 
   const slaInfo = SLA_STATUS_LABELS[data.slaStatus] || SLA_STATUS_LABELS.none;
+  const confirmedCategory = reclassifyConfirmation?.category ?? data.category;
+  const confirmedPriority = reclassifyConfirmation && Object.prototype.hasOwnProperty.call(reclassifyConfirmation, "priority")
+    ? reclassifyConfirmation.priority
+    : data.priority;
+  const currentCategoryLabel = categoryOptions.find((item) => item.code === data.category)?.labelAr || data.category || "غير محدد";
+  const currentPriorityLabel = priorityOptions.find((item) => item.code === data.priority)?.labelAr || data.priority || "بدون أولوية";
+  const categoryLabel = categoryOptions.find((item) => item.code === confirmedCategory)?.labelAr || confirmedCategory || "غير محدد";
+  const priorityLabel = priorityOptions.find((item) => item.code === confirmedPriority)?.labelAr || confirmedPriority || "بدون أولوية";
+  const needsFollowUp = data.timeline.some(
+    (entry) => entry.type === "communication_outcome" && entry.outcome === "follow_up_required",
+  );
 
   return (
     <div>
@@ -529,6 +682,11 @@ export default function ComplaintDetailPage() {
                 <div className="alert alert-danger cd-sensitive">
                   <AlertTriangle size={16} aria-hidden="true" />
                   هذا الطلب مصنف كطلب <strong>حساس</strong>
+                </div>
+              )}
+              {needsFollowUp && (
+                <div className="alert alert-warning cd-sensitive" role="status">
+                  توجد متابعة مطلوبة لنتيجة تواصل سابقة.
                 </div>
               )}
 
@@ -784,31 +942,64 @@ export default function ComplaintDetailPage() {
                 </div>
               )}
 
-              {/* Status History */}
-              {data.statusHistory.length > 0 && (
+              {/* Unified complaint timeline */}
+              {data.timeline.length > 0 && (
                 <div className="cd-section">
-                  <h3 className="cd-section-title">سجل الحالات</h3>
+                  <h3 className="cd-section-title">الخط الزمني للتواصل والإجراءات</h3>
                   <div className="cd-timeline">
-                    {data.statusHistory.map((entry) => (
-                      <div key={entry.id} className="cd-timeline-item">
+                    {data.timeline.map((entry) => (
+                      <div key={`${entry.type}-${entry.id}`} className="cd-timeline-item">
                         <div className="cd-timeline-head">
                           <span>
-                            {entry.fromStatus
-                              ? `${STATUS_LABELS[entry.fromStatus as ComplaintStatus] || entry.fromStatus} ← ${STATUS_LABELS[entry.toStatus as ComplaintStatus] || entry.toStatus}`
-                              : STATUS_LABELS[
-                                  entry.toStatus as ComplaintStatus
-                                ] || entry.toStatus}
+                            {entry.type === "status_change"
+                              ? `تغيير الحالة: ${entry.fromStatus ? `${STATUS_LABELS[entry.fromStatus as ComplaintStatus] || entry.fromStatus} ← ` : ""}${STATUS_LABELS[entry.toStatus as ComplaintStatus] || entry.toStatus}`
+                              : entry.type === "internal_note"
+                                ? "ملاحظة داخلية"
+                                : entry.type === "complainant_message"
+                                  ? "رسالة إلى المشتكي"
+                                  : entry.type === "information_request"
+                                    ? `طلب معلومات من المشتكي (${entry.status === "overdue" ? "متأخر" : entry.status === "responded" ? "تمت الإجابة" : "بانتظار الإجابة"})`
+                                    : entry.type === "information_response"
+                                      ? "معلومات مستلمة من المشتكي"
+                                      : entry.type === "communication_outcome"
+                                        ? `نتيجة محاولة التواصل${entry.channel ? ` عبر ${COMMUNICATION_CHANNEL_LABELS[entry.channel]}` : ""}: ${entry.outcome === "follow_up_required" ? "تحتاج متابعة" : entry.outcome === "contact_successful" ? "تم التواصل" : entry.outcome === "no_answer" ? "لم تتم الإجابة" : entry.outcome === "details_unavailable" ? "بيانات الاتصال غير متاحة" : entry.outcome === "further_contact_requested" ? "طلب المشتكي تواصلاً إضافياً" : "أخرى"}`
+                                        : entry.type === "satisfaction_feedback"
+                                          ? `تقييم المشتكي: ${entry.rating} من 5`
+                                          : entry.type === "assignment_change"
+                                            ? "تغيير الإسناد"
+                                            : entry.type === "reclassification"
+                                              ? "إعادة تصنيف الشكوى"
+                                          : "حدث تواصل"}
                           </span>
+                          <span className="cd-timeline-badge">{entry.visibility === "internal" ? "داخلي" : "خارجي"}</span>
                           <span className="cd-timeline-time">
                             {formatDateTime(entry.createdAt)}
                           </span>
                         </div>
-                        {entry.note && (
-                          <div className="cd-timeline-note">{entry.note}</div>
+                        {entry.content && (
+                          <div className="cd-timeline-note">{entry.content}</div>
                         )}
+                        {entry.type === "information_request" && entry.responseDeadline && (
+                          <div className="cd-timeline-note">آخر موعد للاستجابة: {formatDateTime(entry.responseDeadline)}</div>
+                        )}
+                        {"author" in entry && entry.author && <div className="cd-timeline-note">المنشئ: {entry.author.fullName}</div>}
                       </div>
                     ))}
                   </div>
+                </div>
+              )}
+              {data.timeline.length === 0 && (
+                <div className="cd-section"><div className="cd-timeline-note">لا توجد أحداث تواصل أو إجراءات مسجلة.</div></div>
+              )}
+
+              {data.feedback && (
+                <div className={`cd-section ${data.feedback.rating <= 2 ? "cd-feedback-negative" : ""}`}>
+                  <h3 className="cd-section-title">تقييم المشتكي</h3>
+                  <div className="cd-timeline-note">
+                    <strong>{data.feedback.rating} من 5</strong>
+                    {data.feedback.rating <= 2 && <span className="cd-feedback-warning"> يحتاج إلى متابعة</span>}
+                  </div>
+                  {data.feedback.comment && <div className="cd-timeline-note">{data.feedback.comment}</div>}
                 </div>
               )}
 
@@ -826,6 +1017,98 @@ export default function ComplaintDetailPage() {
 
         {/* Sidebar Actions */}
         <div className="admin-detail-sidebar">
+          {canReopen && (
+            <div className="card cd-card">
+              <div className="card__header"><h2 className="cd-card-heading">إعادة فتح الشكوى</h2></div>
+              <div className="card__body">
+                {reopenError && <div className="alert alert-danger cd-alert-sm" role="alert">{reopenError}</div>}
+                <div className="field cd-label-spaced">
+                  <label htmlFor="reopenReason">سبب إعادة الفتح</label>
+                  <textarea id="reopenReason" value={reopenReason} onChange={(event) => setReopenReason(event.target.value)} maxLength={1000} rows={3} placeholder="اذكر سبب الحاجة إلى متابعة الشكوى" />
+                </div>
+                <button className="btn btn-primary cd-full-btn" type="button" onClick={handleReopen} disabled={reopenSaving || !reopenReason.trim()}>{reopenSaving ? "جارٍ إعادة الفتح…" : "إعادة فتح إلى قيد المراجعة"}</button>
+              </div>
+            </div>
+          )}
+
+          {canCommunicate && (
+            <div className="card cd-card">
+              <div className="card__header">
+                <h2 className="cd-card-heading">التواصل مع المشتكي</h2>
+              </div>
+              <div className="card__body">
+                {communicationError && <div className="alert alert-danger cd-alert-sm" role="alert" aria-live="assertive">{communicationError}</div>}
+                {communicationSuccess && <div className="alert alert-success cd-alert-sm" role="status" aria-live="polite">{communicationSuccess}</div>}
+
+                <section className="cd-communication-block cd-communication-block--internal" aria-labelledby="internal-work-heading">
+                  <h3 id="internal-work-heading" className="cd-communication-title">ملاحظات التحقيق الداخلية</h3>
+                  <p className="cd-communication-hint">تظهر للموظفين المخولين فقط ولا تظهر للمشتكي.</p>
+                  <div className="field cd-label-spaced">
+                    <label htmlFor="internalNote">الملاحظة</label>
+                    <textarea id="internalNote" value={internalNote} onChange={(event) => setInternalNote(event.target.value)} maxLength={5000} rows={3} placeholder="سجّل الوقائع أو خطوات المتابعة الداخلية" />
+                  </div>
+                  <button className="btn btn-primary cd-full-btn" type="button" onClick={handleInternalNote} disabled={communicationSaving || !internalNote.trim()}>{communicationSaving ? "جارٍ الحفظ…" : "حفظ الملاحظة الداخلية"}</button>
+                </section>
+
+                <section className="cd-communication-block cd-communication-block--external" aria-labelledby="external-message-heading">
+                  <h3 id="external-message-heading" className="cd-communication-title">رسالة للمشتكي</h3>
+                  <p className="cd-communication-hint">تُسجّل كرسالة متاحة عبر التتبع المحمي، ولا تمثل إثباتاً لتسليم مزود خارجي.</p>
+                  <div className="field cd-label-spaced">
+                    <label htmlFor="complainantMessage">محتوى الرسالة</label>
+                    <textarea id="complainantMessage" value={complainantMessage} onChange={(event) => setComplainantMessage(event.target.value)} maxLength={5000} rows={3} placeholder="اكتب الرسالة التي سيعرضها المشتكي بعد التحقق" />
+                  </div>
+                  <button className="btn btn-primary cd-full-btn" type="button" onClick={handleComplainantMessage} disabled={communicationSaving || !complainantMessage.trim()}>{communicationSaving ? "جارٍ التسجيل…" : "تسجيل الرسالة الخارجية"}</button>
+                </section>
+
+                <section className="cd-communication-block cd-communication-block--external" aria-labelledby="information-request-heading">
+                  <h3 id="information-request-heading" className="cd-communication-title">طلب معلومات إضافية</h3>
+                  <p className="cd-communication-hint">يُعرض للمشتكي، وتُربط الاستجابة بالطلب نفسه دون كشف الملاحظات الداخلية.</p>
+                  <div className="field cd-label-spaced">
+                    <label htmlFor="informationRequest">نص الطلب</label>
+                    <textarea id="informationRequest" value={informationRequest} onChange={(event) => setInformationRequest(event.target.value)} maxLength={5000} rows={3} placeholder="حدد المعلومات أو المستندات المطلوبة" />
+                  </div>
+                  <div className="field cd-label-spaced">
+                    <label htmlFor="informationDeadline">موعد الاستجابة الاختياري</label>
+                    <input id="informationDeadline" type="datetime-local" value={informationDeadline} onChange={(event) => setInformationDeadline(event.target.value)} />
+                  </div>
+                  <button className="btn btn-primary cd-full-btn" type="button" onClick={handleInformationRequest} disabled={communicationSaving || !informationRequest.trim()}>{communicationSaving ? "جارٍ التسجيل…" : "تسجيل طلب المعلومات"}</button>
+                </section>
+
+                <section className="cd-communication-block cd-communication-block--internal" aria-labelledby="communication-outcome-heading">
+                  <h3 id="communication-outcome-heading" className="cd-communication-title">نتيجة محاولة التواصل</h3>
+                  <p className="cd-communication-hint">سجل داخلي يميز بين محاولة الاتصال والنتيجة؛ لا يُعد إثباتاً لتسليم رسالة.</p>
+                  <div className="field cd-label-spaced">
+                    <label htmlFor="communicationChannel">قناة التواصل</label>
+                    <select id="communicationChannel" value={communicationChannel} onChange={(event) => { setCommunicationChannel(event.target.value as CommunicationChannel); setCommunicationOutcomeIdempotencyKey(null); }} disabled={communicationSaving}>
+                      <option value="phone">هاتف</option>
+                      <option value="email">بريد إلكتروني</option>
+                      <option value="whatsapp">واتساب (تسجيل محاولة فقط)</option>
+                      <option value="in_person">مقابلة مباشرة</option>
+                      <option value="other">أخرى</option>
+                    </select>
+                  </div>
+                  <div className="field cd-label-spaced">
+                    <label htmlFor="communicationOutcome">النتيجة</label>
+                    <select id="communicationOutcome" value={communicationOutcome} onChange={(event) => { setCommunicationOutcome(event.target.value as CommunicationOutcome); setCommunicationOutcomeIdempotencyKey(null); }} disabled={communicationSaving}>
+                      <option value="contact_successful">تم التواصل</option>
+                      <option value="no_answer">لم تتم الإجابة</option>
+                      <option value="details_unavailable">بيانات الاتصال غير متاحة</option>
+                      <option value="follow_up_required">تحتاج متابعة</option>
+                      <option value="further_contact_requested">طلب تواصلاً إضافياً</option>
+                      <option value="other">أخرى</option>
+                    </select>
+                  </div>
+                  <div className="field cd-label-spaced">
+                    <label htmlFor="communicationOutcomeNote">ملاحظة داخلية اختيارية</label>
+                    <textarea id="communicationOutcomeNote" value={communicationOutcomeNote} onChange={(event) => { setCommunicationOutcomeNote(event.target.value); setCommunicationOutcomeIdempotencyKey(null); }} maxLength={1000} rows={2} placeholder="أضف سياقاً داخلياً عن محاولة التواصل" disabled={communicationSaving} />
+                  </div>
+                  <button className="btn btn-secondary cd-full-btn" type="button" onClick={handleCommunicationOutcome} disabled={communicationSaving}>{communicationSaving ? "جارٍ التسجيل…" : "تسجيل نتيجة التواصل"}</button>
+                  <p className="cd-communication-hint">تُحفظ القناة والنتيجة كسجل محاولة مستقل؛ اختيار واتساب لا يرسل رسالة ولا يثبت التسليم.</p>
+                </section>
+              </div>
+            </div>
+          )}
+
           {canReclassify && ["new", "in_review", "resolved"].includes(data.status) && (
             <div className="card cd-card">
               <div className="card__header">
@@ -857,7 +1140,10 @@ export default function ComplaintDetailPage() {
                       <select
                         id="reclassifyCategory"
                         value={proposedCategory}
-                        onChange={(event) => setProposedCategory(event.target.value)}
+                        onChange={(event) => {
+                          setProposedCategory(event.target.value);
+                          setReclassifyConfirmation(null);
+                        }}
                         disabled={reclassifySaving || categoryOptions.length === 0}
                       >
                         <option value="">— اختر التصنيف —</option>
@@ -871,7 +1157,10 @@ export default function ComplaintDetailPage() {
                       <select
                         id="reclassifyPriority"
                         value={proposedPriority}
-                        onChange={(event) => setProposedPriority(event.target.value)}
+                        onChange={(event) => {
+                          setProposedPriority(event.target.value);
+                          setReclassifyConfirmation(null);
+                        }}
                         disabled={reclassifySaving || priorityOptions.length === 0}
                       >
                         <option value="">— بدون أولوية —</option>
@@ -881,7 +1170,8 @@ export default function ComplaintDetailPage() {
                       </select>
                     </div>
                     <p className="cd-assign-hint">
-                      ستُعاد حسابات SLA من تاريخ إنشاء الشكوى، مع الاحتفاظ بأدلة الاستجابة والتصعيد.
+                      ستُعاد حسابات SLA صراحةً من دورة الشكوى الأصلية، مع حفظ القيم
+                      السابقة والجديدة وأدلة الاستجابة والتصعيد في سجل تدقيق مستقل.
                     </p>
                     <button
                       className="btn btn-primary cd-full-btn"
@@ -889,8 +1179,33 @@ export default function ComplaintDetailPage() {
                       disabled={reclassifySaving || !proposedCategory || categoryOptions.length === 0}
                       type="button"
                     >
-                      {reclassifySaving ? "جارٍ إعادة التصنيف…" : "حفظ إعادة التصنيف"}
+                      "مراجعة التغيير"
                     </button>
+                    {reclassifyConfirmation && (
+                      <div className="alert alert-warning cd-alert-sm" role="dialog" aria-labelledby="reclassify-confirmation-title">
+                        <strong id="reclassify-confirmation-title">تأكيد إعادة التصنيف</strong>
+                        <p>التصنيف: {currentCategoryLabel} ← {categoryLabel}</p>
+                        <p>الأولوية: {currentPriorityLabel} ← {priorityLabel}</p>
+                        <div className="cd-inline">
+                          <button
+                            className="btn btn-primary"
+                            type="button"
+                            onClick={confirmReclassify}
+                            disabled={reclassifySaving}
+                          >
+                            {reclassifySaving ? "جارٍ الحفظ…" : "تأكيد وحفظ"}
+                          </button>
+                          <button
+                            className="btn btn-outline"
+                            type="button"
+                            onClick={() => setReclassifyConfirmation(null)}
+                            disabled={reclassifySaving}
+                          >
+                            إلغاء
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </>
                 )}
                 {canViewReferenceData && !referenceOptionsLoading && !referenceOptionsError && categoryOptions.length === 0 && (

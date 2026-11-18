@@ -1,5 +1,5 @@
-import { Check } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { Check } from "lucide-react";
+import { Link } from "react-router-dom";
 
 interface SuccessPageProps {
   referenceCode: string;
@@ -15,9 +15,14 @@ interface SuccessPageProps {
  * clear success indicator, mono reference/PIN rows (LTR digits), one-time PIN
  * warning, and centered actions. Fully responsive via the .ticket* media rules.
  */
-export default function SuccessPage({ referenceCode, trackingPin, onReset, trackHref }: SuccessPageProps) {
+export default function SuccessPage({
+  referenceCode,
+  trackingPin,
+  onReset,
+  trackHref,
+}: SuccessPageProps) {
   return (
-    <div className="card" style={{ maxWidth: '600px', margin: '0 auto' }}>
+    <div className="card" style={{ maxWidth: "600px", margin: "0 auto" }}>
       <div className="card__body">
         <div className="ticket" role="status" aria-live="polite">
           {/* Success seal */}
@@ -35,14 +40,18 @@ export default function SuccessPage({ referenceCode, trackingPin, onReset, track
           {/* Reference number */}
           <div className="ticket__row">
             <span className="ticket__label">الرقم المرجعي</span>
-            <span className="ticket__value" dir="ltr">{referenceCode}</span>
+            <span className="ticket__value" dir="ltr">
+              {referenceCode}
+            </span>
           </div>
 
           {/* Tracking PIN */}
           {trackingPin && (
             <div className="ticket__row ticket__row--pin">
               <span className="ticket__label">رمز المتابعة (PIN)</span>
-              <span className="ticket__value ticket__value--pin" dir="ltr">{trackingPin}</span>
+              <span className="ticket__value ticket__value--pin" dir="ltr">
+                {trackingPin}
+              </span>
             </div>
           )}
 
@@ -51,6 +60,15 @@ export default function SuccessPage({ referenceCode, trackingPin, onReset, track
               ⚠ يظهر رمز المتابعة الآن لمرة واحدة فقط ولا يمكن استرجاعه لاحقاً.
             </p>
           )}
+
+          <div className="ticket__next-steps">
+            <h3>ماذا يحدث بعد ذلك؟</h3>
+            <ol>
+              <li>تستلم المؤسسة الطلب وتراجعه ضمن مساره المناسب.</li>
+              <li>يُحدَّث سجل الطلب عند تغيير حالته أو إضافة إجراء عليه.</li>
+              <li>استخدم الرقم المرجعي ورمز المتابعة لمعرفة آخر تحديث.</li>
+            </ol>
+          </div>
 
           <div className="ticket__actions">
             <button className="btn btn-primary" onClick={onReset} type="button">

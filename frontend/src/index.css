@@ -309,6 +309,103 @@ input[type='radio'] {
   color: #fff;
 }
 
+.draft-guidance {
+  border: 1px solid var(--color-border);
+  border-inline-start: 4px solid var(--color-accent);
+  border-radius: var(--radius-sm);
+  padding: 16px;
+  background: var(--color-bg-subtle);
+}
+
+.draft-guidance__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.draft-guidance__eyebrow {
+  color: var(--color-accent);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.draft-guidance h3 {
+  margin: 2px 0 0;
+  color: var(--color-text);
+  font-size: 16px;
+}
+
+.draft-guidance__progress {
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: var(--color-primary-light);
+  color: var(--color-text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  direction: ltr;
+}
+
+.draft-guidance__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.draft-guidance__chips span {
+  padding: 4px 9px;
+  border: 1px solid var(--color-border);
+  border-radius: 999px;
+  background: var(--color-surface);
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.draft-guidance__checks {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 16px;
+  padding: 0;
+  margin: 14px 0 10px;
+  list-style: none;
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.draft-guidance__checks li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.draft-guidance__checks li span {
+  color: var(--color-text-muted);
+  font-weight: 700;
+}
+
+.draft-guidance__checks li.is-complete {
+  color: var(--color-success);
+}
+
+.draft-guidance__checks li.is-complete span {
+  color: var(--color-success);
+}
+
+.draft-guidance__hint,
+.draft-guidance__privacy {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.draft-guidance__privacy {
+  margin-top: 4px;
+  color: var(--color-text);
+}
+
 .checkbox-row {
   display: flex;
   align-items: flex-start;
@@ -660,6 +757,30 @@ input[type='radio'] {
   color: var(--color-danger);
 }
 
+.ticket__next-steps {
+  max-width: 420px;
+  margin: 20px auto;
+  padding: 14px 16px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg-subtle);
+  text-align: start;
+}
+
+.ticket__next-steps h3 {
+  margin: 0 0 8px;
+  color: var(--color-text);
+  font-size: 15px;
+}
+
+.ticket__next-steps ol {
+  margin: 0;
+  padding-inline-start: 20px;
+  color: var(--color-text-muted);
+  font-size: 13px;
+  line-height: 1.8;
+}
+
 .ticket__actions {
   display: flex;
   justify-content: center;
@@ -671,6 +792,10 @@ input[type='radio'] {
 }
 
 @media (max-width: 480px) {
+  .draft-guidance__checks {
+    grid-template-columns: 1fr;
+  }
+
   .ticket__row {
     flex-direction: column;
     align-items: flex-start;

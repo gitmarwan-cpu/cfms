@@ -201,6 +201,21 @@ export default function ComplaintForm({ onSuccess }: ComplaintFormProps) {
     }
   };
 
+  const descriptionLength = values.description.trim().length;
+  const selectedCategory = referenceData.complaint_category.find((item) => item.code === values.category);
+  const draftChecks = [
+    { label: 'نوع الطلب محدد', complete: Boolean(values.type) },
+    { label: 'الموقع مكتمل', complete: Boolean(values.governorateId && values.districtId) },
+    { label: 'التصنيف محدد', complete: Boolean(values.category) },
+    { label: 'الوصف يحتوي على 10 أحرف على الأقل', complete: descriptionLength >= 10 },
+    {
+      label: 'بيانات التعريف مكتملة أو مجهولة الاسم',
+      complete: values.isAnonymous || Boolean(values.fullName.trim() && values.phone.trim()),
+    },
+    { label: 'الموافقة على معالجة البيانات', complete: values.consentGiven },
+  ];
+  const completedDraftChecks = draftChecks.filter((check) => check.complete).length;
+
   if (orgError) {
     return (
       <div className="alert alert-danger" role="alert">
@@ -408,6 +423,45 @@ export default function ComplaintForm({ onSuccess }: ComplaintFormProps) {
         />
         {errors.description && <span className="field-error">{errors.description}</span>}
       </div>
+
+      <aside className="draft-guidance field--span-2">
+        <div className="draft-guidance__header">
+          <div>
+            <span className="draft-guidance__eyebrow">مراجعة فورية</span>
+            <h3>ملخص طلبك قبل الإرسال</h3>
+          </div>
+          <span className="draft-guidance__progress" role="status" aria-live="polite" aria-atomic="true">
+            {completedDraftChecks}/{draftChecks.length}
+          </span>
+        </div>
+
+        <div className="draft-guidance__chips" aria-label="ملخص البيانات المختارة">
+          <span>{values.type === 'complaint' ? 'شكوى' : 'مقترح'}</span>
+          <span>{selectedCategory?.labelAr || 'التصنيف غير محدد'}</span>
+          {values.isSensitive && <span>مسار حساس</span>}
+          {values.isAnonymous && <span>مجهول الاسم</span>}
+        </div>
+
+        <ul className="draft-guidance__checks">
+          {draftChecks.map((check) => (
+            <li key={check.label} className={check.complete ? 'is-complete' : undefined}>
+              <span aria-hidden="true">{check.complete ? '✓' : '○'}</span>
+              {check.label}
+            </li>
+          ))}
+        </ul>
+
+        <p className="draft-guidance__hint">
+          {descriptionLength < 10
+            ? 'للمعالجة الأسرع، اذكر ما حدث ومتى وأين، وأضف النتيجة التي تتوقعها إن أمكن.'
+            : `تم إدخال ${descriptionLength} حرفاً في الوصف. راجع التفاصيل والأسماء الحساسة قبل الإرسال.`}
+        </p>
+        <p className="draft-guidance__privacy">
+          هذه المراجعة محلية داخل النموذج ولا ترسل نصك إلى خدمة ذكاء اصطناعي.
+          <br />
+          لخصوصيتك، تجنب إدخال أرقام الهوية أو البيانات الشخصية غير الضرورية، بما في ذلك بيانات أشخاص آخرين، في الوصف أو المرفقات.
+        </p>
+      </aside>
 
       <div className="field field--span-2">
         <label htmlFor="desiredResolution">الحل المقترح من وجهة نظرك (اختياري)</label>

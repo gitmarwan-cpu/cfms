@@ -5,6 +5,7 @@ const { createOrganization, createUserWithRole, prisma } = require('./setup');
 const request = require('supertest');
 const { default: app } = require('../src/app');
 const complaintService = require('../src/services/complaintService.ts');
+const notificationService = require('../src/services/notificationService.ts');
 
 const unique = () => `${Date.now()}-${Math.floor(Math.random() * 100000)}`;
 
@@ -58,6 +59,15 @@ describe('Notifications API lifecycle', () => {
   });
 
   it('ينشئ إشعاراً للمستخدم المعيّن عند الإسناد (notification creation + recipient resolution)', async () => {
+    const creationEvents = await prisma.notification_outbox.findMany({
+      where: {
+        organization_id: organization.id,
+        complaint_id: complaintId,
+        notification_type: 'complaint.created',
+      },
+    });
+    expect(creationEvents.length).toBeGreaterThanOrEqual(1);
+
     await complaintService.assignComplaint(
       organization.id,
       complaintId,
@@ -69,6 +79,17 @@ describe('Notifications API lifecycle', () => {
         grants: [{ code: 'complaints.assign', orgUnitId: null }],
       }
     );
+    const queued = await prisma.notification_outbox.findMany({
+      where: {
+        organization_id: organization.id,
+        complaint_id: complaintId,
+        notification_type: 'complaint.assigned',
+        recipient_user_id: assigneeUserId,
+      },
+    });
+    expect(queued).toHaveLength(1);
+    expect(queued[0]).toMatchObject({ status: 'pending', attempt_count: 0 });
+    await notificationService.processNotificationOutboxBatch(50);
 
     const notification = await prisma.notifications.findFirst({
       where: {
@@ -81,6 +102,57 @@ describe('Notifications API lifecycle', () => {
     expect(notification).not.toBeNull();
     expect(notification.read_at).toBeNull();
     expect(notification.title).not.toBeNull();
+
+    await complaintService.assignComplaint(
+      organization.id,
+      complaintId,
+      { assigneeUserId: assigneeUserId },
+      adminUserId,
+      {
+        userId: adminUserId,
+        tenantId: organization.id,
+        grants: [{ code: 'complaints.assign', orgUnitId: null }],
+      }
+    );
+    expect(await prisma.notification_outbox.count({
+      where: {
+        organization_id: organization.id,
+        complaint_id: complaintId,
+        notification_type: 'complaint.assigned',
+        recipient_user_id: assigneeUserId,
+      },
+    })).toBe(1);
+
+    await complaintService.updateComplaintStatus(
+      organization.id,
+      complaintId,
+      'in_review',
+      'بدء المتابعة',
+      adminUserId,
+      {
+        userId: adminUserId,
+        tenantId: organization.id,
+        grants: [{ code: 'complaints.assign', orgUnitId: null }],
+      }
+    );
+    const statusEvents = await prisma.notification_outbox.findMany({
+      where: {
+        organization_id: organization.id,
+        complaint_id: complaintId,
+        notification_type: 'complaint.status_changed',
+        recipient_user_id: assigneeUserId,
+      },
+    });
+    expect(statusEvents).toHaveLength(1);
+    await notificationService.processNotificationOutboxBatch(50);
+    expect(await prisma.notifications.count({
+      where: {
+        organization_id: organization.id,
+        entity_id: complaintId,
+        notification_type: 'complaint.status_changed',
+        user_id: assigneeUserId,
+      },
+    })).toBe(1);
   });
 
   it('يجلب المستخدم إشعاراته فقط مع عدد غير المقروء', async () => {
@@ -95,6 +167,24 @@ describe('Notifications API lifecycle', () => {
     expect(own.readAt).toBeNull();
     expect(res.body.unreadCount).toBeGreaterThanOrEqual(1);
     expect(res.body.pagination).toBeDefined();
+  });
+
+  it('يقصر صحة صندوق الإشعارات على notifications.outbox.view ولا يكشف الحمولة الداخلية', async () => {
+    const adminRes = await request(app)
+      .get('/api/notifications/outbox')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(adminRes.status).toBe(200);
+    expect(adminRes.body.summary).toBeDefined();
+    expect(Array.isArray(adminRes.body.data)).toBe(true);
+    if (adminRes.body.data[0]) {
+      expect(adminRes.body.data[0]).not.toHaveProperty('message');
+      expect(adminRes.body.data[0]).not.toHaveProperty('metadata');
+    }
+
+    const staffRes = await request(app)
+      .get('/api/notifications/outbox')
+      .set('Authorization', `Bearer ${assigneeToken}`);
+    expect(staffRes.status).toBe(403);
   });
 
   it('لا يعيد إشعارات مستخدم آخر (user scoping)', async () => {

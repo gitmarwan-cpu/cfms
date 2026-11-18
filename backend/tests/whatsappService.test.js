@@ -28,6 +28,7 @@ const {
   META_HTTP_TIMEOUT_MS,
   normalizeWhatsAppPhoneNumber,
   sendComplaintReceipt,
+  sendTrackingPinUpdate,
 } = require('../src/services/whatsappService');
 
 describe('Meta WhatsApp complaint receipt delivery (isolated)', () => {
@@ -159,5 +160,13 @@ describe('Meta WhatsApp complaint receipt delivery (isolated)', () => {
   it('uses a bounded request timeout and does not retry', () => {
     expect(META_HTTP_TIMEOUT_MS).toBeGreaterThan(0);
     expect(META_HTTP_TIMEOUT_MS).toBeLessThanOrEqual(30_000);
+  });
+
+  it('rejects tracking PIN delivery before reading provider settings and never logs the PIN', async () => {
+    await expect(sendTrackingPinUpdate(7, '+967700123456', 'REF-123', '654321'))
+      .rejects.toMatchObject({ statusCode: 503 });
+
+    expect(mockPrisma.organizations.findUnique).not.toHaveBeenCalled();
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 });

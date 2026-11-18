@@ -1,8 +1,6 @@
 "use strict";
 
-require("./setup");
-
-const { default: prisma } = require("../src/prisma/client");
+const { prisma } = require('./setup');
 const complaintService = require("../src/services/complaintService.ts");
 const slaService = require("../src/services/slaService.ts");
 const organizationService = require("../src/services/organizationService.ts");
@@ -1602,10 +1600,25 @@ describe("GAP-06: unassigned escalation fallback notifications (Option B)", () =
 
     expect(notifications).toHaveLength(1);
     expect(notifications[0].user_id).toBe(adminA.id);
-    expect(notifications[0].metadata).toMatchObject({ escalationLevel: 1 });
+    expect(notifications[0].metadata).toMatchObject({
+      escalationLevel: 1,
+      recipientRole: "escalation_policy_recipient",
+    });
+    const unresolved = await prisma.audit_logs.findFirst({
+      where: {
+        organization_id: orgA.id,
+        entity_id: complaint.id,
+        action: "complaint.escalation_recipient_unresolved",
+      },
+      orderBy: { id: "desc" },
+    });
+    expect(unresolved.metadata).toMatchObject({
+      unresolvedReason: "no_assigned_user:escalation_actor_missing",
+      recipientIssues: { escalationActor: "escalation_actor_missing" },
+    });
   });
 
-  it("notifies assigned user only (not tenant admin) when an assigned complaint escalates", async () => {
+  it("notifies the assigned employee and the authenticated escalation actor", async () => {
     const { complaint } = await createTestComplaint(orgA.id);
     await complaintService.assignComplaint(
       orgA.id,
@@ -1618,8 +1631,16 @@ describe("GAP-06: unassigned escalation fallback notifications (Option B)", () =
       }),
     );
 
-    const dueAt = new Date(complaint.slaDueAt);
-    await slaService.evaluateOrganizationSla(orgA.id, { now: dueAt });
+    await slaService.escalateComplaint(
+      orgA.id,
+      complaint.id,
+      { note: "manual accountability test" },
+      adminA.id,
+      scopeFor(adminA.id, orgA.id, {
+        code: "complaints.escalate",
+        orgUnitId: null,
+      }),
+    );
     await processOutbox();
 
     const notifications = await prisma.notifications.findMany({
@@ -1630,8 +1651,142 @@ describe("GAP-06: unassigned escalation fallback notifications (Option B)", () =
       },
     });
 
+    expect(notifications.map((row) => row.user_id).sort((a, b) => a - b)).toEqual(
+      [adminA.id, staffA.id].sort((a, b) => a - b),
+    );
+    expect(notifications.find((row) => row.user_id === adminA.id).metadata).toMatchObject({
+      recipientRole: "escalation_actor",
+    });
+    const escalationEvent = await prisma.complaint_escalation_events.findFirst({
+      where: { complaint_id: complaint.id, to_level: 1 },
+      orderBy: { id: "desc" },
+    });
+    expect(escalationEvent.triggered_by_user_id).toBe(adminA.id);
+    const escalationAudit = await prisma.audit_logs.findFirst({
+      where: {
+        organization_id: orgA.id,
+        entity_id: complaint.id,
+        action: "complaint.escalated",
+      },
+      orderBy: { id: "desc" },
+    });
+    expect(escalationAudit.actor_user_id).toBe(adminA.id);
+  });
+
+  it("sends one notification when the assigned employee is also the authenticated escalation actor", async () => {
+    const { complaint } = await createTestComplaint(orgA.id);
+    await complaintService.assignComplaint(
+      orgA.id,
+      complaint.id,
+      { assigneeUserId: adminA.id },
+      adminA.id,
+      scopeFor(adminA.id, orgA.id, {
+        code: "complaints.assign",
+        orgUnitId: null,
+      }),
+    );
+
+    await slaService.escalateComplaint(
+      orgA.id,
+      complaint.id,
+      { note: "same actor test" },
+      adminA.id,
+      scopeFor(adminA.id, orgA.id, {
+        code: "complaints.escalate",
+        orgUnitId: null,
+      }),
+    );
+    await processOutbox();
+
+    const notifications = await prisma.notifications.findMany({
+      where: {
+        organization_id: orgA.id,
+        entity_id: complaint.id,
+        notification_type: "complaint.escalated",
+      },
+    });
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0]).toMatchObject({
+      user_id: adminA.id,
+      metadata: { recipientRole: "assigned_and_escalation_actor" },
+    });
+  });
+
+  it("keeps the assigned employee notification when the escalation actor is inactive", async () => {
+    const { complaint } = await createTestComplaint(orgA.id);
+    await complaintService.assignComplaint(
+      orgA.id,
+      complaint.id,
+      { assigneeUserId: staffA.id },
+      adminA.id,
+      scopeFor(adminA.id, orgA.id, {
+        code: "complaints.assign",
+        orgUnitId: null,
+      }),
+    );
+
+    await slaService.evaluateOrganizationSla(orgA.id, {
+      now: new Date(complaint.slaDueAt),
+      actorUserId: inactiveAdminA.id,
+    });
+    await processOutbox();
+
+    const notifications = await prisma.notifications.findMany({
+      where: {
+        organization_id: orgA.id,
+        entity_id: complaint.id,
+        notification_type: "complaint.escalated",
+      },
+    });
     expect(notifications).toHaveLength(1);
     expect(notifications[0].user_id).toBe(staffA.id);
+    const unresolved = await prisma.audit_logs.findFirst({
+      where: {
+        organization_id: orgA.id,
+        entity_id: complaint.id,
+        action: "complaint.escalation_recipient_unresolved",
+      },
+      orderBy: { id: "desc" },
+    });
+    expect(unresolved.metadata).toMatchObject({ unresolvedReason: "escalation_actor_ineligible" });
+  });
+
+  it("does not use an escalation actor from another tenant", async () => {
+    const { complaint } = await createTestComplaint(orgA.id);
+    await complaintService.assignComplaint(
+      orgA.id,
+      complaint.id,
+      { assigneeUserId: staffA.id },
+      adminA.id,
+      scopeFor(adminA.id, orgA.id, {
+        code: "complaints.assign",
+        orgUnitId: null,
+      }),
+    );
+
+    await slaService.evaluateOrganizationSla(orgA.id, {
+      now: new Date(complaint.slaDueAt),
+      actorUserId: adminB.id,
+    });
+    await processOutbox();
+
+    const notifications = await prisma.notifications.findMany({
+      where: {
+        organization_id: orgA.id,
+        entity_id: complaint.id,
+        notification_type: "complaint.escalated",
+      },
+    });
+    expect(notifications.map((row) => row.user_id)).toEqual([staffA.id]);
+    const unresolved = await prisma.audit_logs.findFirst({
+      where: {
+        organization_id: orgA.id,
+        entity_id: complaint.id,
+        action: "complaint.escalation_recipient_unresolved",
+      },
+      orderBy: { id: "desc" },
+    });
+    expect(unresolved.metadata).toMatchObject({ unresolvedReason: "escalation_actor_ineligible" });
   });
 
   it("falls back when the assigned user is inactive or no longer eligible", async () => {
@@ -1737,7 +1892,7 @@ describe("GAP-06: unassigned escalation fallback notifications (Option B)", () =
       orderBy: { id: "desc" },
     });
     expect(missingAudit.metadata).toMatchObject({
-      unresolvedReason: "no_assigned_user:policy_missing",
+      unresolvedReason: "no_assigned_user:escalation_actor_missing:policy_missing",
     });
 
     await prisma.organizations.update({
@@ -1766,7 +1921,7 @@ describe("GAP-06: unassigned escalation fallback notifications (Option B)", () =
       orderBy: { id: "desc" },
     });
     expect(audit.metadata).toMatchObject({
-      unresolvedReason: "no_assigned_user:policy_invalid",
+      unresolvedReason: "no_assigned_user:escalation_actor_missing:policy_invalid",
     });
     expect(
       await prisma.notifications.count({ where: { entity_id: complaint.id } }),

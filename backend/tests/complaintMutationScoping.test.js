@@ -1,9 +1,8 @@
 'use strict';
 
-require('./setup');
-
-const { default: prisma } = require('../src/prisma/client');
+const { prisma } = require('./setup');
 const complaintService = require('../src/services/complaintService.ts');
+const notificationService = require('../src/services/notificationService.ts');
 const slaService = require('../src/services/slaService.ts');
 
 describe('GAP-07 / PADR-OPEN-05: Scope-Aware Authorization & Operational Boundaries', () => {
@@ -784,6 +783,7 @@ describe('GAP-07 / PADR-OPEN-05: Scope-Aware Authorization & Operational Boundar
       });
 
       // Verify in-app notification to Central Triage tenant admins
+      await notificationService.processNotificationOutboxBatch(50);
       const notifs = await prisma.notifications.findMany({
         where: {
           organization_id: organization.id,

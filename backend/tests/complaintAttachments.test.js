@@ -5,9 +5,15 @@ const fs = require('fs');
 const path = require('path');
 const request = require('supertest');
 const { default: app } = require('../src/app');
-const { default: prisma } = require('../src/prisma/client');
 const complaintService = require('../src/services/complaintService.ts');
-const { createOrganization, createUserWithRole, getSeedGovernorateId } = require('./setup');
+const { createComplaintAttachmentFixture } = require('./postgresFixtureFactories');
+const {
+  createOrganization,
+  createUserWithRole,
+  getSeedGovernorateId,
+  prisma,
+  registerCreatedFixture,
+} = require('./setup');
 
 describe('Complaint attachment retrieval', () => {
   let organization;
@@ -90,7 +96,9 @@ describe('Complaint attachment retrieval', () => {
     filePath = path.join(uploadRoot, storedFileName);
     ownedUploadFiles.add(filePath);
     fs.writeFileSync(filePath, fileContent);
-    attachment = await prisma.complaint_attachments.create({
+    attachment = await createComplaintAttachmentFixture({
+      prisma,
+      registerCreatedFixture,
       data: {
         complaint_id: complaint.id,
         original_name: 'evidence.pdf',
@@ -106,7 +114,9 @@ describe('Complaint attachment retrieval', () => {
       where: { id: assignedComplaint.id },
       data: { assigned_to_user_id: unauthorized.id },
     });
-    assignedAttachment = await prisma.complaint_attachments.create({
+    assignedAttachment = await createComplaintAttachmentFixture({
+      prisma,
+      registerCreatedFixture,
       data: {
         complaint_id: assignedComplaint.id,
         original_name: 'assigned.pdf',
@@ -117,7 +127,9 @@ describe('Complaint attachment retrieval', () => {
         write_date: new Date(),
       },
     });
-    missingFileAttachment = await prisma.complaint_attachments.create({
+    missingFileAttachment = await createComplaintAttachmentFixture({
+      prisma,
+      registerCreatedFixture,
       data: {
         complaint_id: complaint.id,
         original_name: 'missing.pdf',
@@ -128,7 +140,9 @@ describe('Complaint attachment retrieval', () => {
         write_date: new Date(),
       },
     });
-    traversalAttachment = await prisma.complaint_attachments.create({
+    traversalAttachment = await createComplaintAttachmentFixture({
+      prisma,
+      registerCreatedFixture,
       data: {
         complaint_id: complaint.id,
         original_name: 'traversal.pdf',

@@ -3,9 +3,8 @@
 require('./setup');
 const request = require('supertest');
 const { default: app } = require('../src/app');
-const { default: prisma } = require('../src/prisma/client');
 const complaintService = require('../src/services/complaintService.ts');
-const { createUserWithRole, createOrganization } = require('./setup');
+const { createUserWithRole, createOrganization, prisma } = require('./setup');
 
 describe('Complaints API (Public Portal)', () => {
   let governorateId;

@@ -3,8 +3,7 @@
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const request = require('supertest');
-const { default: prisma } = require('../src/prisma/client');
-const { createUserWithRole, getDefaultOrg } = require('./setup');
+const { createUserWithRole, getDefaultOrg, prisma } = require('./setup');
 const { authenticate, authorizePlatformPermission } = require('../src/middlewares/auth');
 const { resolveAuthenticatedTenant } = require('../src/middlewares/tenant');
 const { resolvePublicTenant } = require('../src/middlewares/tenant');

@@ -1,9 +1,8 @@
 'use strict';
 
-const { createOrganization, createUserWithRole } = require('./setup');
+const { createOrganization, createUserWithRole, prisma } = require('./setup');
 const request = require('supertest');
 const { default: app } = require('../src/app');
-const { default: prisma } = require('../src/prisma/client');
 
 describe('Auth API', () => {
   beforeAll(async () => {

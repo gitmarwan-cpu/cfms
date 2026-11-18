@@ -6,12 +6,12 @@ const fs = require('fs');
 const path = require('path');
 const request = require('supertest');
 const { default: app } = require('../src/app');
-const { default: prisma } = require('../src/prisma/client');
 const complaintService = require('../src/services/complaintService.ts');
 const {
   createOrganization,
   createUserWithRole,
   getSeedGovernorateId,
+  prisma,
 } = require('./setup');
 
 /**

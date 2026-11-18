@@ -2,8 +2,9 @@
 
 require('./setup');
 
-const { default: prisma } = require('../src/prisma/client');
+const { prisma } = require('./setup');
 const complaintService = require('../src/services/complaintService.ts');
+const notificationService = require('../src/services/notificationService.ts');
 const reportService = require('../src/services/reportService.ts');
 const userAdminService = require('../src/services/userAdminService.ts');
 const referenceDataService = require('../src/services/referenceDataService');
@@ -575,6 +576,7 @@ describe('Prisma complaint service', () => {
     expect(bothAssigned.assignedToOrganizationId).toBe(secondOrgNode.id);
     expect(auditDelta(before, await auditCounts())).toEqual({ assigned: 1, reassigned: 0, unassigned: 0 });
 
+    await notificationService.processNotificationOutboxBatch(50);
     await expect(
       prisma.notifications.findMany({
         where: {
@@ -767,44 +769,36 @@ describe('Prisma complaint service', () => {
       .rejects.toMatchObject({ statusCode: 404 });
   });
 
-  it('regenerates a tenant-scoped PIN, stores only its hash, and records an audit event', async () => {
+  it('rejects PIN regeneration before changing the existing PIN when delivery is unavailable', async () => {
     const actor = await makeUser('pin-regenerator');
-    const otherOrganization = await makeOrganization('pin-regenerator-other');
-    await prisma.organizations.update({
-      where: { id: organization.id },
-      data: { notification_settings: { whatsapp: { enabled: true, provider: 'custom', sendPin: true } } },
-    });
 
     const created = await complaintService.createComplaint(
       organization.id,
       makePayload(locations, { isAnonymous: false, fullName: 'PIN User', phone: '777555444' })
     );
-    const foreign = await complaintService.createComplaint(
-      otherOrganization.id,
-      makePayload(locations, { isAnonymous: false, fullName: 'Foreign PIN User', phone: '777555445' })
-    );
     const before = await prisma.complaints.findUnique({
       where: { id: created.complaint.id },
-      select: { tracking_pin_hash: true },
+      select: { tracking_pin_hash: true, write_uid: true },
     });
 
-    const result = await complaintService.regenerateTrackingPin(
+    await expect(complaintService.regenerateTrackingPin(
       organization.id,
       created.complaint.id,
       actor.id,
       scopeFor(actor.id, organization.id, { code: 'complaints.assign', orgUnitId: null })
-    );
+    )).rejects.toMatchObject({
+      statusCode: 503,
+      message: expect.stringContaining('لم يتغير'),
+    });
+
     const updated = await prisma.complaints.findUnique({
       where: { id: created.complaint.id },
       select: { tracking_pin_hash: true, write_uid: true },
     });
 
-    expect(result).toEqual({ channel: 'custom' });
-    expect(result).not.toHaveProperty('trackingPin');
-    expect(updated.tracking_pin_hash).not.toBe(before.tracking_pin_hash);
+    expect(updated.tracking_pin_hash).toBe(before.tracking_pin_hash);
     expect(updated.tracking_pin_hash).toMatch(/^\$2[aby]\$10\$/);
-    expect(updated.write_uid).toBe(actor.id);
-    expect(JSON.stringify(updated)).not.toContain(created.trackingPin);
+    expect(updated.write_uid).toBe(before.write_uid);
 
     const audits = await prisma.audit_logs.findMany({
       where: {
@@ -813,22 +807,7 @@ describe('Prisma complaint service', () => {
         action: 'complaint.tracking_pin_regenerated',
       },
     });
-    expect(audits).toEqual([
-      expect.objectContaining({
-        actor_user_id: actor.id,
-        metadata: { trackingPinReplaced: true },
-      }),
-    ]);
+    expect(audits).toEqual([]);
     expect(JSON.stringify(audits)).not.toContain(created.trackingPin);
-
-    await expect(
-      complaintService.regenerateTrackingPin(
-        organization.id,
-        foreign.complaint.id,
-        actor.id,
-        scopeFor(actor.id, organization.id, { code: 'complaints.assign', orgUnitId: null })
-      )
-    )
-      .rejects.toMatchObject({ statusCode: 404 });
   });
 });

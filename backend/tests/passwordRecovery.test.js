@@ -2,14 +2,13 @@
 
 const bcrypt = require('bcryptjs');
 const request = require('supertest');
+const { createUserWithRole, getDefaultOrg, prisma } = require('./setup');
 const { default: app } = require('../src/app');
-const { default: prisma } = require('../src/prisma/client');
 const {
   issuePasswordResetToken,
   resetPasswordWithToken,
 } = require('../src/services/passwordRecoveryService');
 const emailService = require('../src/services/emailService');
-const { createUserWithRole, getDefaultOrg } = require('./setup');
 
 const uniqueEmail = (label) => `${label}.${Date.now()}.${Math.random().toString(36).slice(2)}@cfms.local`;
 

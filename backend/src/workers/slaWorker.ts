@@ -4,16 +4,64 @@ import { processNotificationOutboxBatch } from '../services/notificationService'
 let workerIntervalTimer: NodeJS.Timeout | null = null;
 let isCycleRunning = false;
 
-export const runSlaWorkerCycle = async () => {
+export interface SlaEvaluationResult {
+  organizationsEvaluated: number;
+  evaluated: number;
+  overdue: number;
+  escalated: number;
+}
+
+export interface OutboxBatchResult {
+  processed: number;
+}
+
+export interface SlaWorkerCycleResult {
+  organizationsEvaluated?: number;
+  evaluated?: number;
+  overdue?: number;
+  escalated?: number;
+  sla: SlaEvaluationResult | null;
+  outbox: OutboxBatchResult | null;
+  errors: {
+    sla?: string;
+    outbox?: string;
+  };
+}
+
+export const runSlaWorkerCycle = async (): Promise<SlaWorkerCycleResult | null> => {
   if (isCycleRunning) return null;
   isCycleRunning = true;
+
+  let slaResult: SlaEvaluationResult | null = null;
+  let outboxResult: OutboxBatchResult | null = null;
+  const errors: { sla?: string; outbox?: string } = {};
+
   try {
-    const result = await evaluateAllOrganizationsSla();
-    await processNotificationOutboxBatch();
-    return result;
-  } catch (error) {
-    console.error('[SLA Worker] Periodic evaluation error:', (error as Error).message);
-    return null;
+    // Step 1: SLA Evaluation (isolated execution)
+    try {
+      slaResult = await evaluateAllOrganizationsSla();
+    } catch (error) {
+      const message = (error as Error)?.message || String(error);
+      errors.sla = message;
+      console.error('[SLA Evaluation] Periodic evaluation error:', message);
+    }
+
+    // Step 2: Notification Outbox Processing (isolated execution - runs even if SLA fails)
+    try {
+      const processed = await processNotificationOutboxBatch();
+      outboxResult = { processed };
+    } catch (error) {
+      const message = (error as Error)?.message || String(error);
+      errors.outbox = message;
+      console.error('[Notification Outbox] Periodic batch processing error:', message);
+    }
+
+    return {
+      ...(slaResult || {}),
+      sla: slaResult,
+      outbox: outboxResult,
+      errors,
+    };
   } finally {
     isCycleRunning = false;
   }

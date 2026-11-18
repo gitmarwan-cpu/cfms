@@ -37,6 +37,10 @@ const complaintReportValidation = [
       return true;
     })
     .withMessage("نطاق التواريخ غير صالح"),
+  query("organizationNodeId")
+    .optional()
+    .isInt({ min: 1 })
+    .withMessage("الوحدة التنظيمية المحددة غير صالحة"),
 ];
 
 export { complaintReportValidation };

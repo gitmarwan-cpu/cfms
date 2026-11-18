@@ -1,6 +1,6 @@
 import type { AppRequest, AppResponse } from '../types/http';
 import catchAsync from '../utils/catchAsync';
-import { listNotifications, markNotificationRead } from '../services/notificationService';
+import { listNotificationOutbox, listNotifications, markNotificationRead } from '../services/notificationService';
 
 const list = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const result = await listNotifications(req.user!.id, req.organizationId!, req.query);
@@ -12,4 +12,9 @@ const markRead = catchAsync(async (req: AppRequest, res: AppResponse) => {
   res.status(200).json({ success: true });
 });
 
-export { list, markRead };
+const listOutbox = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const result = await listNotificationOutbox(req.organizationId!, req.query);
+  res.status(200).json({ success: true, ...result });
+});
+
+export { list, markRead, listOutbox };

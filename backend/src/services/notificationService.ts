@@ -22,6 +22,12 @@ export interface NotificationFilters {
   unreadOnly?: string | boolean;
 }
 
+export interface NotificationOutboxFilters {
+  page?: string | number;
+  limit?: string | number;
+  status?: string;
+}
+
 const toPositiveInteger = (value: string | number | undefined): number | null => {
   if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : null;
   if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) return null;
@@ -60,10 +66,10 @@ export interface NotificationOutboxEvent extends NotificationEvent {
   idempotencyKey: string;
 }
 
-const OUTBOX_MAX_ATTEMPTS = 5;
+export const OUTBOX_MAX_ATTEMPTS = 5;
 const OUTBOX_LEASE_MS = 2 * 60 * 1000;
 
-const retryDelayMs = (attemptCount: number): number =>
+export const retryDelayMs = (attemptCount: number): number =>
   Math.min(60 * 60 * 1000, 1000 * (2 ** Math.max(0, attemptCount - 1)));
 
 const errorMessage = (error: unknown): string => {
@@ -177,6 +183,88 @@ export const processNotificationOutboxBatch = async (limit = 25): Promise<number
     processed += 1;
   }
   return processed;
+};
+
+const OUTBOX_STATUSES = ['pending', 'processing', 'delivered', 'failed'] as const;
+
+const sanitizeOutboxError = (value: string | null): string | null => {
+  if (!value) return null;
+  return value
+    .replace(/(?:postgres(?:ql)?|https?):\/\/[^\s]+/gi, '[redacted-url]')
+    .replace(/\b(password|token|secret|authorization|api[_-]?key)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]')
+    .slice(0, 500);
+};
+
+export const listNotificationOutbox = async (
+  organizationId: number,
+  filters: NotificationOutboxFilters = {}
+) => {
+  const page = Math.max(1, Number.parseInt(String(filters.page || ''), 10) || 1);
+  const limit = Math.min(100, Math.max(1, Number.parseInt(String(filters.limit || ''), 10) || 50));
+  const status = typeof filters.status === 'string' && OUTBOX_STATUSES.includes(filters.status as typeof OUTBOX_STATUSES[number])
+    ? filters.status
+    : undefined;
+  const where: Prisma.notification_outboxWhereInput = {
+    organization_id: organizationId,
+    ...(status ? { status } : {}),
+  };
+
+  const [rows, total, grouped] = await Promise.all([
+    prisma.notification_outbox.findMany({
+      where,
+      orderBy: { id: 'desc' },
+      skip: (page - 1) * limit,
+      take: limit,
+      select: {
+        id: true,
+        organization_id: true,
+        complaint_id: true,
+        recipient_user_id: true,
+        notification_type: true,
+        status: true,
+        attempt_count: true,
+        next_attempt_at: true,
+        locked_until: true,
+        last_error: true,
+        created_at: true,
+        updated_at: true,
+        delivered_at: true,
+      },
+    }),
+    prisma.notification_outbox.count({ where }),
+    prisma.notification_outbox.groupBy({
+      by: ['status'],
+      where: { organization_id: organizationId },
+      _count: { _all: true },
+    }),
+  ]);
+
+  const summary = Object.fromEntries(OUTBOX_STATUSES.map((key) => [key, 0])) as Record<typeof OUTBOX_STATUSES[number], number>;
+  for (const row of grouped) {
+    if (OUTBOX_STATUSES.includes(row.status as typeof OUTBOX_STATUSES[number])) {
+      summary[row.status as typeof OUTBOX_STATUSES[number]] = row._count._all;
+    }
+  }
+
+  return {
+    data: rows.map((row) => ({
+      id: row.id,
+      organizationId: row.organization_id,
+      complaintId: row.complaint_id,
+      recipientUserId: row.recipient_user_id,
+      notificationType: row.notification_type,
+      status: row.status,
+      attemptCount: row.attempt_count,
+      lastError: sanitizeOutboxError(row.last_error),
+      createdAt: row.created_at,
+      lastAttemptAt: row.attempt_count > 0 ? row.updated_at : null,
+      nextAttemptAt: row.next_attempt_at,
+      lockedUntil: row.locked_until,
+      deliveredAt: row.delivered_at,
+    })),
+    summary,
+    pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
+  };
 };
 
 export const listNotifications = async (userId: number, organizationId: number, filters: NotificationFilters = {}) => {

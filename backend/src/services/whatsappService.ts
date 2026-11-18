@@ -29,6 +29,18 @@ export const DEFAULT_WHATSAPP_CONFIG: Omit<WhatsAppConfig, 'apiKey' | 'phoneNumb
   notifyOnClosed: false,
 };
 
+export const TRACKING_PIN_DELIVERY_UNAVAILABLE_MESSAGE =
+  'إعادة توليد رمز المتابعة غير متاحة حاليًا؛ لم يتغير رمز المتابعة الحالي.';
+
+/**
+ * PIN regeneration must remain fail-closed until a real delivery provider is
+ * implemented and verified. This guard intentionally does not inspect or log
+ * the PIN, and it must run before any complaint mutation.
+ */
+export const assertTrackingPinDeliveryAvailable = (): never => {
+  throw new ApiError(503, TRACKING_PIN_DELIVERY_UNAVAILABLE_MESSAGE);
+};
+
 const META_GRAPH_BASE_URL = 'https://graph.facebook.com';
 export const META_HTTP_TIMEOUT_MS = 10_000;
 
@@ -202,29 +214,11 @@ export const sendTrackingPinUpdate = async (
   referenceCode: string,
   trackingPin: string
 ): Promise<WhatsAppConfig['provider']> => {
-  if (!phone) throw new ApiError(400, 'لا توجد وسيلة اتصال متاحة لإرسال رمز المتابعة.');
-  
-  const org = await prisma.organizations.findUnique({
-    where: { id: organizationId },
-    select: { notification_settings: true },
-  });
-  
-  if (!org || !org.notification_settings) throw new ApiError(400, 'مزود الخدمة (WhatsApp) غير مهيأ أو غير مفعل.');
-  
-  const settings = org.notification_settings as Record<string, any>;
-  const whatsappConfig = settings.whatsapp as WhatsAppConfig | undefined;
-  
-  if (!whatsappConfig || !whatsappConfig.enabled) {
-    throw new ApiError(400, 'مزود الخدمة (WhatsApp) غير مفعل لإرسال الرمز.');
-  }
-
-  try {
-    console.log('[WhatsApp:Update] Tracking PIN delivery is not implemented in this phase.');
-    return whatsappConfig.provider;
-  } catch (error) {
-    console.error(`[WhatsApp] Tracking PIN delivery skipped: ${sanitizeMetaError(error)}`);
-    throw new ApiError(500, 'فشل إرسال الرمز عبر مزود الخدمة.');
-  }
+  void organizationId;
+  void phone;
+  void referenceCode;
+  void trackingPin;
+  return assertTrackingPinDeliveryAvailable();
 };
 
 export { normalizeWhatsAppPhoneNumber };

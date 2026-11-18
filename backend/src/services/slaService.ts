@@ -485,7 +485,7 @@ export const updateSlaRule = async (
   });
 };
 
-const notifyEscalation = async (
+export const notifyEscalation = async (
   client: DatabaseClient,
   organizationId: number,
   complaint: {
@@ -497,8 +497,12 @@ const notifyEscalation = async (
   reason: EscalationReason,
   actorUserId: number | null
 ) => {
-  let unresolvedReason: string | null = null;
-  let recipientUserIds: number[] = [];
+  let assignedRecipientId: number | null = null;
+  let assignedUnresolvedReason: string | null = null;
+  let actorRecipientId: number | null = null;
+  let actorUnresolvedReason: string | null = null;
+  let policyRecipientIds: number[] = [];
+  let policyUnresolvedReason: string | null = null;
 
   if (complaint.assigned_to_user_id !== null) {
     const assignedUser = await client.users.findFirst({
@@ -508,16 +512,69 @@ const notifyEscalation = async (
         user_organizations: {
           some: { organization_id: organizationId, is_active: true },
         },
+        user_roles: {
+          some: {
+            organization_id: organizationId,
+            OR: [
+              { organization_node_id: complaint.assigned_to_organization_id ?? null },
+              { organization_node_id: null },
+            ],
+            roles: {
+              is_active: true,
+              OR: [{ organization_id: organizationId }, { organization_id: null }],
+              role_permissions: {
+                some: {
+                  permissions: { code: { in: ['complaints.view_own', 'complaints.view_all'] } },
+                },
+              },
+            },
+          },
+        },
       },
       select: { id: true },
     });
-    if (assignedUser) recipientUserIds = [assignedUser.id];
-    else unresolvedReason = 'assigned_user_ineligible';
+    if (assignedUser) assignedRecipientId = assignedUser.id;
+    else assignedUnresolvedReason = 'assigned_user_ineligible';
   } else {
-    unresolvedReason = 'no_assigned_user';
+    assignedUnresolvedReason = 'no_assigned_user';
   }
 
-  if (recipientUserIds.length === 0) {
+  if (actorUserId !== null) {
+    const actorUser = await client.users.findFirst({
+      where: {
+        id: actorUserId,
+        is_active: true,
+        user_organizations: {
+          some: { organization_id: organizationId, is_active: true },
+        },
+        user_roles: {
+          some: {
+            organization_id: organizationId,
+            OR: [
+              { organization_node_id: complaint.assigned_to_organization_id ?? null },
+              { organization_node_id: null },
+            ],
+            roles: {
+              is_active: true,
+              OR: [{ organization_id: organizationId }, { organization_id: null }],
+              role_permissions: {
+                some: { permissions: { code: 'complaints.escalate' } },
+              },
+            },
+          },
+        },
+      },
+      select: { id: true },
+    });
+    if (actorUser) actorRecipientId = actorUser.id;
+    else actorUnresolvedReason = 'escalation_actor_ineligible';
+  } else {
+    actorUnresolvedReason = 'escalation_actor_missing';
+  }
+
+  // Existing behavior uses the configured policy recipient set as a fallback
+  // when no eligible assigned employee exists. It is not the escalation actor.
+  if (assignedRecipientId === null) {
     const organization = await client.organizations.findUnique({
       where: { id: organizationId },
       select: { notification_settings: true },
@@ -528,33 +585,58 @@ const notifyEscalation = async (
       : undefined;
     const policyResult = parseSlaEscalationPolicy(policyValue);
 
-    if (policyResult.kind === 'missing') unresolvedReason = `${unresolvedReason || 'no_assigned_user'}:policy_missing`;
-    else if (policyResult.kind === 'invalid') unresolvedReason = `${unresolvedReason || 'no_assigned_user'}:policy_invalid`;
-    else if (!policyResult.policy.enabled) unresolvedReason = `${unresolvedReason || 'no_assigned_user'}:policy_disabled`;
+    if (policyResult.kind === 'missing') policyUnresolvedReason = 'policy_missing';
+    else if (policyResult.kind === 'invalid') policyUnresolvedReason = 'policy_invalid';
+    else if (!policyResult.policy.enabled) policyUnresolvedReason = 'policy_disabled';
     else {
-      recipientUserIds = await findTenantWideUsersWithPermissions(
+      policyRecipientIds = await findTenantWideUsersWithPermissions(
         client,
         organizationId,
         policyResult.policy.permissionCodes,
         policyResult.policy.matchMode
       );
-      if (recipientUserIds.length === 0) unresolvedReason = `${unresolvedReason || 'no_assigned_user'}:no_eligible_recipients`;
+      if (policyRecipientIds.length === 0) policyUnresolvedReason = 'no_eligible_policy_recipients';
     }
   }
 
-  if (recipientUserIds.length === 0) {
+  const recipientUserIds = [...new Set([
+    ...(assignedRecipientId === null ? [] : [assignedRecipientId]),
+    ...(actorRecipientId === null ? [] : [actorRecipientId]),
+    ...policyRecipientIds,
+  ])];
+  const unresolvedReason = assignedUnresolvedReason || actorUnresolvedReason || policyUnresolvedReason
+    ? [assignedUnresolvedReason, actorUnresolvedReason, policyUnresolvedReason].filter(Boolean).join(':')
+    : null;
+
+  if (unresolvedReason) {
     await recordAuditEvent(client, {
       organizationId,
       actorUserId,
       action: 'complaint.escalation_recipient_unresolved',
       entityType: 'complaint',
       entityId: complaint.id,
-      metadata: { escalationLevel: toLevel, reason, unresolvedReason },
+      metadata: {
+        escalationLevel: toLevel,
+        reason,
+        unresolvedReason,
+        recipientIssues: {
+          assignedEmployee: assignedUnresolvedReason,
+          escalationActor: actorUnresolvedReason,
+          policyRecipients: policyUnresolvedReason,
+        },
+        recipientUserIds,
+      },
     });
+  }
+
+  if (recipientUserIds.length === 0) {
     return;
   }
 
   for (const userId of [...new Set(recipientUserIds)]) {
+    const isAssignedRecipient = assignedRecipientId === userId;
+    const isActorRecipient = actorRecipientId === userId;
+    const isPolicyRecipient = policyRecipientIds.includes(userId);
     await enqueueNotificationOutbox(client, {
       organizationId,
       userId,
@@ -565,7 +647,19 @@ const notifyEscalation = async (
       message: `تم تصعيد الشكوى إلى المستوى ${toLevel}`,
       entityType: 'complaint',
       entityId: complaint.id,
-      metadata: { escalationLevel: toLevel, reason },
+      metadata: {
+        escalationLevel: toLevel,
+        reason,
+        recipientRole: isAssignedRecipient && isActorRecipient
+          ? 'assigned_and_escalation_actor'
+          : isActorRecipient && isPolicyRecipient
+            ? 'escalation_actor_and_policy_recipient'
+            : isActorRecipient
+              ? 'escalation_actor'
+              : isAssignedRecipient
+            ? 'assigned_employee'
+            : 'escalation_policy_recipient',
+      },
     });
   }
 };

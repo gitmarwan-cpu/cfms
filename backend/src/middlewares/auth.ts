@@ -163,6 +163,43 @@ export const authorizePermission = (
 };
 
 /**
+ * Reports may be tenant-wide or scoped to one organizational node. A node-scoped
+ * grant is never allowed to silently become a tenant-wide report when no node filter
+ * is supplied.
+ */
+export const authorizeTenantWideOrNodePermission = (
+  permissionCode: string,
+  resolveOrgUnitId: (req: any) => unknown
+) => (req: any, res: any, next: (error?: unknown) => void): void => {
+  if (!req.user) {
+    next(new ApiError(401, 'مطلوب تسجيل الدخول للوصول لهذا المورد'));
+    return;
+  }
+  if (!req.organizationId) {
+    next(new ApiError(500, 'خطأ داخلي: لم يتم تحديد سياق المؤسسة قبل التحقق من الصلاحية'));
+    return;
+  }
+
+  const rawNodeId = resolveOrgUnitId(req);
+  const nodeId = rawNodeId === undefined || rawNodeId === null || rawNodeId === ''
+    ? null
+    : Number(rawNodeId);
+  const hasPermission = req.user.permissions?.some((permission: any) =>
+    permission.code === permissionCode &&
+    permission.organizationId === req.organizationId &&
+    (nodeId === null
+      ? permission.orgUnitId === null
+      : permission.orgUnitId === null || permission.orgUnitId === nodeId)
+  );
+
+  if (!hasPermission) {
+    next(new ApiError(403, 'لا تملك صلاحية الوصول لهذا المورد ضمن هذه المؤسسة'));
+    return;
+  }
+  next();
+};
+
+/**
  * Authorizes when the active tenant grants at least one of `permissionCodes`, using the
  * exact same tenant-scoped matching as `authorizePermission` with no node resolver.
  *

@@ -5,7 +5,7 @@ import validate from '../middlewares/validate';
 import { getOwnOrganization } from '../services/organizationService';
 import { getItemsByListKey } from '../services/referenceDataService';
 import * as complaintController from '../controllers/complaintController';
-import { createComplaintValidation, trackComplaintValidation } from '../validations/complaintValidation';
+import { createComplaintValidation, trackComplaintValidation, informationResponseValidation, feedbackValidation } from '../validations/complaintValidation';
 import { listKeyParamValidation } from '../validations/referenceDataValidation';
 import { submitComplaintRateLimiter, trackComplaintRateLimiter } from '../middlewares/rateLimiter';
 import catchAsync from '../utils/catchAsync';
@@ -24,5 +24,7 @@ router.get('/:orgSlug/reference-data/:key/items', validate(listKeyParamValidatio
 }));
 router.post('/:orgSlug/complaints', submitComplaintRateLimiter, upload.array('attachments', 3), validateUploadedFileSignatures, validate(createComplaintValidation), complaintController.submitPublicComplaint);
 router.post('/:orgSlug/complaints/track', trackComplaintRateLimiter, validate(trackComplaintValidation), complaintController.trackPublicComplaint);
+router.post('/:orgSlug/complaints/track/respond', trackComplaintRateLimiter, validate(informationResponseValidation), complaintController.respondToInformationRequest);
+router.post('/:orgSlug/complaints/track/feedback', trackComplaintRateLimiter, validate(feedbackValidation), complaintController.submitPublicFeedback);
 
 export default router;

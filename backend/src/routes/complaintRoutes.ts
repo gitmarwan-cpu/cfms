@@ -5,7 +5,7 @@ import validate from '../middlewares/validate';
 import upload, { cleanupUploadedFilesOnError, validateUploadedFileSignatures } from '../middlewares/upload';
 import { authenticate, authorizeAnyPermission, authorizePermission, authorizePermissionForBodyValue } from '../middlewares/auth';
 import { resolveAuthenticatedTenant } from '../middlewares/tenant';
-import { createComplaintValidation, listComplaintsValidation, complaintIdParamValidation, reclassificationValidation, updateStatusValidation, assignmentValidation, escalateComplaintValidation } from '../validations/complaintValidation';
+import { createComplaintValidation, listComplaintsValidation, complaintIdParamValidation, reclassificationValidation, updateStatusValidation, assignmentValidation, escalateComplaintValidation, internalNoteValidation, complainantMessageValidation, informationRequestValidation, reopenComplaintValidation, communicationOutcomeValidation } from '../validations/complaintValidation';
 
 /** Target statuses that additionally require `complaints.close` (closing only; rejection is unchanged). */
 const CLOSED_TARGET_STATUSES = ['closed'] as const;
@@ -45,6 +45,12 @@ router.get(
 );
 router.get('/:id/transitions', authorizePermission('complaints.assign'), validate(complaintIdParamValidation), complaintController.listComplaintTransitions);
 router.get('/:id', authorizeAnyPermission(...COMPLAINT_READ_PERMISSIONS), validate(complaintIdParamValidation), complaintController.getComplaint);
+router.get('/:id/timeline', authorizeAnyPermission(...COMPLAINT_READ_PERMISSIONS), validate(complaintIdParamValidation), complaintController.listComplaintTimeline);
+router.post('/:id/notes', authorizePermission('complaints.assign'), validate(internalNoteValidation), complaintController.createInternalNote);
+router.post('/:id/messages', authorizePermission('complaints.assign'), validate(complainantMessageValidation), complaintController.createComplainantMessage);
+router.post('/:id/information-requests', authorizePermission('complaints.assign'), validate(informationRequestValidation), complaintController.createInformationRequest);
+router.post('/:id/communication-outcomes', authorizePermission('complaints.assign'), validate(communicationOutcomeValidation), complaintController.createCommunicationOutcome);
+router.post('/:id/reopen', authorizePermission('complaints.assign'), validate(reopenComplaintValidation), complaintController.reopenComplaint);
 // Closing requires `complaints.close` in addition to the base `complaints.assign` permission;
 // rejection transitions remain governed by `complaints.assign` alone.
 router.patch(

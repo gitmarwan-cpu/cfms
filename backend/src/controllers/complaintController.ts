@@ -5,6 +5,8 @@ import type { Response } from 'express';
 import catchAsync from '../utils/catchAsync';
 import ApiError from '../utils/ApiError';
 import * as complaintService from '../services/complaintService';
+import * as complaintCommunicationService from '../services/complaintCommunicationService';
+import * as complaintFeedbackService from '../services/complaintFeedbackService';
 import * as slaService from '../services/slaService';
 import * as userAdminService from '../services/userAdminService';
 
@@ -27,7 +29,44 @@ const submitPublicComplaint = catchAsync(async (req: AppRequest, res: AppRespons
 
 const trackPublicComplaint = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const result = await complaintService.trackComplaint(req.organizationId, req.body.referenceCode, req.body.pin);
-  res.status(200).json({ success: true, data: result });
+  const communications = await complaintCommunicationService.listPublicCommunication(
+    req.organizationId,
+    req.body.referenceCode,
+    req.body.pin,
+  );
+  const feedback = await complaintFeedbackService.getPublicFeedback(
+    req.organizationId,
+    req.body.referenceCode,
+    req.body.pin,
+  );
+  res.status(200).json({ success: true, data: {
+    ...result,
+    communications,
+    feedback,
+    feedbackAvailable: ['resolved', 'closed'].includes(result.status),
+  } });
+});
+
+const respondToInformationRequest = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const result = await complaintCommunicationService.respondToInformationRequest(
+    req.organizationId,
+    req.body.referenceCode,
+    req.body.pin,
+    req.body.requestId,
+    req.body.response,
+  );
+  res.status(201).json({ success: true, data: result });
+});
+
+const submitPublicFeedback = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const feedback = await complaintFeedbackService.submitPublicFeedback(
+    req.organizationId,
+    req.body.referenceCode,
+    req.body.pin,
+    req.body.rating,
+    req.body.comment,
+  );
+  res.status(201).json({ success: true, data: feedback });
 });
 
 const createStaffComplaint = catchAsync(async (req: AppRequest, res: AppResponse) => {
@@ -41,12 +80,83 @@ const listComplaints = catchAsync(async (req: AppRequest, res: AppResponse) => {
 });
 
 const getComplaint = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const visibility = resolveComplaintVisibility(req);
   const complaint = await complaintService.getComplaintById(
     req.organizationId,
     req.params.id,
-    resolveComplaintVisibility(req)
+    visibility
   );
-  res.status(200).json({ success: true, data: complaint });
+  const timeline = await complaintCommunicationService.listComplaintTimeline(req.organizationId, req.params.id, visibility);
+  const feedback = await complaintFeedbackService.getFeedbackForComplaint(req.organizationId!, Number(req.params.id));
+  res.status(200).json({ success: true, data: { ...complaint, timeline, feedback } });
+});
+
+const listComplaintTimeline = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const timeline = await complaintCommunicationService.listComplaintTimeline(
+    req.organizationId,
+    req.params.id,
+    resolveComplaintVisibility(req),
+  );
+  res.status(200).json({ success: true, data: timeline });
+});
+
+const createInternalNote = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const result = await complaintCommunicationService.createInternalNote(
+    req.organizationId,
+    req.params.id,
+    req.body.note,
+    complaintService.resolveComplaintActorScope(req.organizationId, req.user),
+    req.body.idempotencyKey ?? req.headers['idempotency-key'],
+  );
+  res.status(result.duplicate ? 200 : 201).json({ success: true, data: result });
+});
+
+const createComplainantMessage = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const result = await complaintCommunicationService.createComplainantMessage(
+    req.organizationId,
+    req.params.id,
+    req.body.message,
+    complaintService.resolveComplaintActorScope(req.organizationId, req.user),
+    req.body.idempotencyKey ?? req.headers['idempotency-key'],
+  );
+  res.status(result.duplicate ? 200 : 201).json({ success: true, data: result });
+});
+
+const createInformationRequest = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const result = await complaintCommunicationService.createInformationRequest(
+    req.organizationId,
+    req.params.id,
+    req.body.request,
+    req.body.responseDeadline,
+    complaintService.resolveComplaintActorScope(req.organizationId, req.user),
+    req.body.idempotencyKey ?? req.headers['idempotency-key'],
+  );
+  res.status(result.duplicate ? 200 : 201).json({ success: true, data: result });
+});
+
+const createCommunicationOutcome = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const result = await complaintCommunicationService.createCommunicationOutcome(
+    req.organizationId,
+    req.params.id,
+    req.body.channel,
+    req.body.outcome,
+    req.body.note,
+    complaintService.resolveComplaintActorScope(req.organizationId, req.user),
+    req.body.idempotencyKey ?? req.headers['idempotency-key'],
+  );
+  res.status(result.duplicate ? 200 : 201).json({ success: true, data: result });
+});
+
+const reopenComplaint = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const complaint = await complaintService.updateComplaintStatus(
+    req.organizationId,
+    req.params.id,
+    'in_review',
+    req.body.reason,
+    req.user!.id,
+    complaintService.resolveComplaintActorScope(req.organizationId, req.user),
+  );
+  res.status(200).json({ success: true, message: 'تمت إعادة فتح الشكوى', data: complaint });
 });
 
 const downloadComplaintAttachment = catchAsync(async (req: AppRequest, res: Response, next: AppNext) => {
@@ -143,13 +253,13 @@ const escalateComplaint = catchAsync(async (req: AppRequest, res: AppResponse) =
 
 const regenerateTrackingPin = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const actorScope = complaintService.resolveComplaintActorScope(req.organizationId, req.user);
-  const result = await complaintService.regenerateTrackingPin(
+  await complaintService.regenerateTrackingPin(
     req.organizationId,
     req.params.id,
     req.user!.id,
     actorScope
   );
-  res.status(200).json({ success: true, message: `تم إنشاء رمز متابعة جديد وإرساله عبر ${result.channel}`, data: result });
+  res.status(200).json({ success: true, message: 'تم تحديث رمز المتابعة' });
 });
 
 const addComplaintAttachments = catchAsync(async (req: AppRequest, res: AppResponse) => {
@@ -165,4 +275,27 @@ const addComplaintAttachments = catchAsync(async (req: AppRequest, res: AppRespo
   res.status(201).json({ success: true, message: 'تم رفع المرفقات بنجاح', data: attachments });
 });
 
-export { listComplaintAssignees, submitPublicComplaint, trackPublicComplaint, createStaffComplaint, listComplaints, getComplaint, downloadComplaintAttachment, listComplaintTransitions, updateComplaintStatus, assignComplaint, reclassifyComplaint, escalateComplaint, regenerateTrackingPin, addComplaintAttachments };
+export {
+  listComplaintAssignees,
+  submitPublicComplaint,
+  trackPublicComplaint,
+  respondToInformationRequest,
+  submitPublicFeedback,
+  createStaffComplaint,
+  listComplaints,
+  getComplaint,
+  listComplaintTimeline,
+  createInternalNote,
+  createComplainantMessage,
+  createInformationRequest,
+  createCommunicationOutcome,
+  reopenComplaint,
+  downloadComplaintAttachment,
+  listComplaintTransitions,
+  updateComplaintStatus,
+  assignComplaint,
+  reclassifyComplaint,
+  escalateComplaint,
+  regenerateTrackingPin,
+  addComplaintAttachments,
+};

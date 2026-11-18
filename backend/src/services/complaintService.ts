@@ -4,9 +4,9 @@ import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
 import * as locationService from './locationService';
 import { recordAuditEvent } from './auditService';
-import { createNotification } from './notificationService';
+import { enqueueNotificationOutbox } from './notificationService';
 import { calculateDueDates, computeSlaStatus, matchSlaRule, resolveComplaintSlaFields, slaStatusForStatusChange } from './slaService';
-import { sendComplaintReceipt, sendTrackingPinUpdate } from './whatsappService';
+import { assertTrackingPinDeliveryAvailable, sendComplaintReceipt } from './whatsappService';
 import generateReferenceCode from '../utils/generateReferenceCode';
 import { generatePin, hashPin, verifyPin } from '../utils/pin';
 import { resolveActiveItem, resolveActiveItemWithClient } from './referenceDataService';
@@ -53,10 +53,14 @@ export interface ComplaintFilters {
   page?: string | number;
   limit?: string | number;
   status?: string;
+  type?: string;
   governorateId?: string | number;
   districtId?: string | number;
   category?: string;
   priority?: string;
+  slaStatus?: string;
+  assignment?: string;
+  search?: string;
   isSensitive?: string | boolean;
 }
 
@@ -414,6 +418,16 @@ const INVALID_LOCATION_ERROR = 'المحافظة أو المديرية غير ص
 const WORKFLOW_CODE = 'complaint_default';
 const INVALID_TRANSITION_ERROR = 'انتقال حالة الطلب غير مسموح ضمن سير العمل الحالي';
 const RECLASSIFIABLE_STATUSES = ['new', 'in_review', 'resolved'] as const;
+const REOPENABLE_STATUSES = ['resolved', 'closed'] as const;
+
+export const isComplaintReopening = (previousStatus: string, nextStatus: string): boolean =>
+  nextStatus === 'in_review' && (REOPENABLE_STATUSES as readonly string[]).includes(previousStatus);
+
+export const assertReopeningReason = (previousStatus: string, nextStatus: string, reason: string | null): void => {
+  if (isComplaintReopening(previousStatus, nextStatus) && (!reason || reason.trim() === '')) {
+    throw new ApiError(422, 'سبب إعادة الفتح مطلوب ولا يمكن أن يكون فارغاً');
+  }
+};
 
 type ReclassificationPayload = {
   category?: unknown;
@@ -857,7 +871,7 @@ export const createComplaint = async (
       },
     });
     
-    await recordAuditEvent(tx, {
+    const creationAuditId = await recordAuditEvent(tx, {
       organizationId: parsedOrganizationId,
       actorUserId: parsedCreatedByUserId,
       action: 'complaint.created',
@@ -869,7 +883,23 @@ export const createComplaint = async (
     const staffMembers = await tx.user_roles.findMany({
       where: {
         organization_id: parsedOrganizationId,
-        users: { is_active: true },
+        users: {
+          is_active: true,
+          user_organizations: {
+            some: { organization_id: parsedOrganizationId, is_active: true },
+          },
+        },
+        roles: {
+          is_active: true,
+          OR: [{ organization_id: parsedOrganizationId }, { organization_id: null }],
+          role_permissions: {
+            some: {
+              // A newly created complaint is unassigned, so only tenant-wide inbox viewers
+              // are eligible; view_own alone cannot see it until assignment.
+              permissions: { code: 'complaints.view_all' },
+            },
+          },
+        },
       },
       select: { user_id: true },
     });
@@ -877,15 +907,17 @@ export const createComplaint = async (
     
     await Promise.all(
       recipientIds.map((userId) =>
-        createNotification(tx, {
+        enqueueNotificationOutbox(tx, {
           organizationId: parsedOrganizationId,
           userId,
+          complaintId: complaint.id,
+          idempotencyKey: `complaint-created:${parsedOrganizationId}:${complaint.id}:${creationAuditId}:${userId}`,
           notificationType: 'complaint.created',
           title: payload.type === 'proposal' ? 'مقترح جديد' : 'شكوى جديدة',
           message: `تم استلام ${payload.type === 'proposal' ? 'مقترح جديد' : 'شكوى جديدة'} برقم مرجعي ${referenceCode}`,
           entityType: 'complaint',
           entityId: complaint.id,
-          metadata: { referenceCode, type: payload.type },
+          metadata: { referenceCode, type: payload.type, creationAuditId, recipientRole: 'complaint_inbox' },
         })
       )
     );
@@ -922,8 +954,10 @@ export const listComplaints = async (
   const page = Number.parseInt(String(filters.page || ''), 10) || 1;
   const limit = Number.parseInt(String(filters.limit || ''), 10) || 20;
   const where: Prisma.complaintsWhereInput = { organization_id: parsedOrganizationId };
+  const compoundFilters: Prisma.complaintsWhereInput[] = [];
 
   if (filters.status) where.status = filters.status as Prisma.complaintsWhereInput['status'];
+  if (filters.type) where.type = filters.type as Prisma.complaintsWhereInput['type'];
   if (filters.governorateId !== undefined) {
     const governorateId = toPositiveInteger(filters.governorateId);
     if (governorateId === null) throw new ApiError(422, INVALID_LOCATION_ERROR);
@@ -942,6 +976,38 @@ export const listComplaints = async (
     );
     where.category_item_id = categoryItem.id;
   }
+  if (filters.priority) {
+    const priorityItem = await resolveActiveItem(
+      'priority',
+      filters.priority,
+      parsedOrganizationId
+    );
+    where.priority_item_id = priorityItem.id;
+  }
+  if (filters.slaStatus) where.sla_status = filters.slaStatus;
+  if (filters.assignment === 'unassigned') {
+    where.assigned_to_user_id = null;
+    where.assigned_to_organization_id = null;
+  } else if (filters.assignment === 'assigned') {
+    compoundFilters.push({ OR: [
+      { assigned_to_user_id: { not: null } },
+      { assigned_to_organization_id: { not: null } },
+    ] });
+  } else if (filters.assignment === 'mine') {
+    // A missing trusted actor must never broaden this filter to the whole tenant.
+    where.assigned_to_user_id = visibility?.viewerUserId ?? -1;
+  }
+  if (filters.search) {
+    const search = filters.search.trim();
+    if (search) {
+      compoundFilters.push({ OR: [
+        { reference_code: { contains: search, mode: 'insensitive' } },
+        { description: { contains: search, mode: 'insensitive' } },
+        { complainants: { full_name: { contains: search, mode: 'insensitive' } } },
+      ] });
+    }
+  }
+  if (compoundFilters.length > 0) where.AND = compoundFilters;
   if (filters.isSensitive !== undefined) {
     where.is_sensitive = filters.isSensitive === 'true' || filters.isSensitive === true;
   }
@@ -1141,6 +1207,8 @@ export const updateComplaintStatus = async (
     if (newStatus === 'rejected' && (normalizedNote === null || normalizedNote === '')) {
       throw new ApiError(422, 'سبب الرفض مطلوب عند رفض الشكوى');
     }
+    const isReopening = isComplaintReopening(complaint.status, newStatus);
+    assertReopeningReason(complaint.status, newStatus, normalizedNote);
 
     const statusChangedAt = new Date();
     const writeDate = nextWriteDate(statusChangedAt, complaint.write_date);
@@ -1177,7 +1245,7 @@ export const updateComplaintStatus = async (
         created_at: new Date(),
       },
     });
-    await recordAuditEvent(tx, {
+    const statusAuditId = await recordAuditEvent(tx, {
       organizationId: parsedOrganizationId,
       actorUserId: parsedChangedByUserId,
       action: 'complaint.status_changed',
@@ -1185,17 +1253,64 @@ export const updateComplaintStatus = async (
       entityId: complaint.id,
       metadata: { fromStatus: complaint.status, toStatus: newStatus },
     });
-    if (complaint.assigned_to_user_id !== null) {
-      await createNotification(tx, {
+    if (isReopening) {
+      await recordAuditEvent(tx, {
         organizationId: parsedOrganizationId,
-        userId: complaint.assigned_to_user_id,
-        notificationType: 'complaint.status_changed',
-        title: 'تحديث حالة الشكوى',
-        message: `تم تغيير حالة الشكوى إلى ${newStatus}`,
+        actorUserId: parsedChangedByUserId,
+        action: 'complaint.reopened',
         entityType: 'complaint',
         entityId: complaint.id,
-        metadata: { fromStatus: complaint.status, toStatus: newStatus },
+        metadata: {
+          previousStatus: complaint.status,
+          nextStatus: newStatus,
+          reason: normalizedNote,
+          statusAuditId,
+        },
       });
+    }
+    if (complaint.assigned_to_user_id !== null) {
+      const assignedUser = await tx.users.findFirst({
+        where: {
+          id: complaint.assigned_to_user_id,
+          is_active: true,
+          user_organizations: {
+            some: { organization_id: parsedOrganizationId, is_active: true },
+          },
+          user_roles: {
+            some: {
+              organization_id: parsedOrganizationId,
+              OR: [
+                { organization_node_id: complaint.assigned_to_organization_id ?? null },
+                { organization_node_id: null },
+              ],
+              roles: {
+                is_active: true,
+                OR: [{ organization_id: parsedOrganizationId }, { organization_id: null }],
+                role_permissions: {
+                  some: {
+                    permissions: { code: { in: ['complaints.view_own', 'complaints.view_all'] } },
+                  },
+                },
+              },
+            },
+          },
+        },
+        select: { id: true },
+      });
+      if (assignedUser) {
+        await enqueueNotificationOutbox(tx, {
+          organizationId: parsedOrganizationId,
+          userId: assignedUser.id,
+          complaintId: complaint.id,
+          idempotencyKey: `complaint-status:${parsedOrganizationId}:${complaint.id}:${statusAuditId}:${assignedUser.id}`,
+          notificationType: 'complaint.status_changed',
+          title: 'تحديث حالة الشكوى',
+          message: `تم تغيير حالة الشكوى إلى ${newStatus}`,
+          entityType: 'complaint',
+          entityId: complaint.id,
+          metadata: { fromStatus: complaint.status, toStatus: newStatus, statusAuditId, recipientRole: 'assignee' },
+        });
+      }
     }
 
     const updated = await tx.complaints.findFirst({
@@ -1627,6 +1742,7 @@ export const assignComplaint = async (
       }
     }
 
+    const assignmentChangedAt = new Date();
     const updated = await tx.complaints.updateMany({
       where: {
         id: complaint.id,
@@ -1637,7 +1753,7 @@ export const assignComplaint = async (
       data: {
         assigned_to_user_id: parsedAssigneeUserId,
         assigned_to_organization_id: parsedAssigneeOrgNodeId,
-        write_date: new Date(),
+        write_date: assignmentChangedAt,
       },
     });
     if (updated.count !== 1) throw new ApiError(409, 'تغير تعيين الشكوى قبل إتمام العملية');
@@ -1649,6 +1765,7 @@ export const assignComplaint = async (
       parsedAssigneeOrgNodeId
     );
     // No assignment audit event when the persisted assignment did not change.
+    let assignmentAuditId: number | null = null;
     if (auditAction !== null) {
       const metadata: Record<string, any> = {
         previousAssigneeId: complaint.assigned_to_user_id,
@@ -1662,7 +1779,7 @@ export const assignComplaint = async (
         metadata.reason = assignment.reason.trim();
       }
 
-      await recordAuditEvent(tx, {
+      assignmentAuditId = await recordAuditEvent(tx, {
         organizationId: parsedOrganizationId,
         actorUserId: parsedAssignedByUserId,
         action: auditAction,
@@ -1672,10 +1789,12 @@ export const assignComplaint = async (
       });
     }
 
-    if (parsedAssigneeUserId !== null) {
-      await createNotification(tx, {
+    if (auditAction !== null && parsedAssigneeUserId !== null && assignmentAuditId !== null) {
+      await enqueueNotificationOutbox(tx, {
         organizationId: parsedOrganizationId,
         userId: parsedAssigneeUserId,
+        complaintId: complaint.id,
+        idempotencyKey: `complaint-assignment:${parsedOrganizationId}:${complaint.id}:${assignmentAuditId}:${parsedAssigneeUserId}`,
         notificationType: 'complaint.assigned',
         title: 'تم تعيين شكوى لك',
         message: 'تم تعيين شكوى جديدة لك للمتابعة',
@@ -1685,11 +1804,13 @@ export const assignComplaint = async (
           previousAssigneeId: complaint.assigned_to_user_id,
           previousAssigneeOrganizationId: complaint.assigned_to_organization_id,
           assigneeOrganizationId: parsedAssigneeOrgNodeId,
+          assignmentAuditId,
+          recipientRole: 'assignee',
         },
       });
     }
 
-    if (isReturningToCentralTriage) {
+    if (isReturningToCentralTriage && auditAction !== null && assignmentAuditId !== null) {
       const adminAssignments = await tx.user_roles.findMany({
         where: {
           organization_id: parsedOrganizationId,
@@ -1713,9 +1834,11 @@ export const assignComplaint = async (
       });
       const recipientUserIds = [...new Set(adminAssignments.map((a) => a.user_id))];
       for (const recipientUserId of recipientUserIds) {
-        await createNotification(tx, {
+        await enqueueNotificationOutbox(tx, {
           organizationId: parsedOrganizationId,
           userId: recipientUserId,
+          complaintId: complaint.id,
+          idempotencyKey: `complaint-assignment:${parsedOrganizationId}:${complaint.id}:${assignmentAuditId}:${recipientUserId}`,
           notificationType: 'complaint.assigned',
           title: 'إعادة شكوى إلى فرز الشكاوى المركزي',
           message: 'تمت إعادة شكوى إلى فرز الشكاوى المركزي للمتابعة',
@@ -1725,6 +1848,8 @@ export const assignComplaint = async (
             previousAssigneeId: complaint.assigned_to_user_id,
             previousAssigneeOrganizationId: complaint.assigned_to_organization_id,
             reason: returnReason,
+            assignmentAuditId,
+            recipientRole: 'central_triage',
           },
         });
       }
@@ -1751,60 +1876,12 @@ export const regenerateTrackingPin = async (
   const parsedRegeneratedByUserId = toPositiveInteger(regeneratedByUserId);
   assertComplaintActorScopeTenant(parsedOrganizationId, actorScope);
 
-  const regenerated = await prisma.$transaction(async (tx) => {
-    const complaint = await tx.complaints.findFirst({
-      where: { id: parsedId, organization_id: parsedOrganizationId },
-      select: {
-        id: true,
-        reference_code: true,
-        assigned_to_organization_id: true,
-        complainants: { select: { phone: true } },
-      },
-    });
-    if (!complaint) throw new ApiError(404, NOT_FOUND_ERROR);
-
-    assertComplaintOperationalAuthority(complaint, actorScope, 'complaints.assign');
-
-    if (!complaint.complainants?.phone) {
-      throw new ApiError(400, 'لا توجد وسيلة اتصال متاحة لإرسال رمز المتابعة.');
-    }
-
-    const trackingPin = generatePin();
-    const trackingPinHash = await hashPin(trackingPin);
-    const updated = await tx.complaints.updateMany({
-      where: { id: complaint.id, organization_id: parsedOrganizationId },
-      data: {
-        tracking_pin_hash: trackingPinHash,
-        write_date: new Date(),
-        write_uid: parsedRegeneratedByUserId,
-      },
-    });
-    if (updated.count !== 1) throw new ApiError(409, 'تغيرت الشكوى قبل إتمام إعادة توليد رمز المتابعة');
-
-    await recordAuditEvent(tx, {
-      organizationId: parsedOrganizationId,
-      actorUserId: parsedRegeneratedByUserId,
-      action: 'complaint.tracking_pin_regenerated',
-      entityType: 'complaint',
-      entityId: complaint.id,
-      metadata: { trackingPinReplaced: true },
-    });
-
-    return {
-      organizationId: parsedOrganizationId,
-      phone: complaint.complainants.phone,
-      referenceCode: complaint.reference_code,
-      trackingPin,
-    };
-  });
-
-  const channel = await sendTrackingPinUpdate(
-    regenerated.organizationId,
-    regenerated.phone,
-    regenerated.referenceCode,
-    regenerated.trackingPin
-  );
-  return { channel };
+  // Fail closed before reading or mutating the complaint. The current
+  // provider layer does not implement tracking-PIN delivery, so rotating the
+  // stored hash would strand the complainant with an unusable new PIN.
+  void parsedId;
+  void parsedRegeneratedByUserId;
+  assertTrackingPinDeliveryAvailable();
 };
 
 const SIMPLIFIED_STATUS_MAP: Record<string, string> = {
@@ -1812,7 +1889,7 @@ const SIMPLIFIED_STATUS_MAP: Record<string, string> = {
   in_review: 'قيد المراجعة',
   resolved: 'تم الحل',
   closed: 'أُغلقت',
-  rejected: 'أُغلقت',
+  rejected: 'تم رفض الطلب',
 };
 
 export const trackComplaint = async (organizationId: IdInput, referenceCode: string, pin: string) => {
@@ -1820,6 +1897,7 @@ export const trackComplaint = async (organizationId: IdInput, referenceCode: str
   const complaint = await prisma.complaints.findFirst({
     where: { organization_id: parsedOrganizationId, reference_code: referenceCode },
     select: {
+      id: true,
       reference_code: true,
       status: true,
       tracking_pin_hash: true,
@@ -1832,6 +1910,12 @@ export const trackComplaint = async (organizationId: IdInput, referenceCode: str
   const isValidPin = await verifyPin(pin, complaint.tracking_pin_hash);
   if (!isValidPin) throw new ApiError(404, INVALID_TRACKING_ERROR);
 
+  const statusHistory = await prisma.complaint_status_history.findMany({
+    where: { complaint_id: complaint.id },
+    orderBy: { created_at: 'asc' },
+    select: { from_status: true, to_status: true, created_at: true },
+  });
+
   return {
     referenceCode: complaint.reference_code,
     status: complaint.status,
@@ -1840,6 +1924,11 @@ export const trackComplaint = async (organizationId: IdInput, referenceCode: str
     writeDate: complaint.write_date,
     submittedAt: complaint.create_date,
     lastUpdatedAt: complaint.write_date,
+    statusHistory: statusHistory.map((entry) => ({
+      fromStatus: entry.from_status,
+      toStatus: entry.to_status,
+      createdAt: entry.created_at,
+    })),
   };
 };
 

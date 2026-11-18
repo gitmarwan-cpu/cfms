@@ -28,8 +28,28 @@ const toPositiveInteger = (value: string | number | undefined): number | null =>
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 };
 
-export const recordAuditEvent = async (client: AuditClient, event: AuditEvent): Promise<void> => {
-  await client.audit_logs.create({
+const COMMUNICATION_CONTENT_ACTIONS = new Set([
+  'complaint.internal_note_added',
+  'complaint.complainant_message_sent',
+  'complaint.additional_information_requested',
+  'complaint.complainant_information_received',
+]);
+
+/**
+ * Audit viewers may see that a communication event happened, but the generic
+ * audit feed is not a complaint-content channel. Sensitive content is exposed
+ * only by the complaint timeline after complaint-level authorization.
+ */
+const sanitizeAuditMetadata = (action: string, metadata: Prisma.JsonValue | null) => {
+  if (!COMMUNICATION_CONTENT_ACTIONS.has(action) || metadata === null || typeof metadata !== 'object' || Array.isArray(metadata)) {
+    return metadata;
+  }
+  const contentKeys = new Set(['note', 'message', 'request', 'response']);
+  return Object.fromEntries(Object.entries(metadata).filter(([key]) => !contentKeys.has(key)));
+};
+
+export const recordAuditEvent = async (client: AuditClient, event: AuditEvent): Promise<number> => {
+  const created = await client.audit_logs.create({
     data: {
       organization_id: event.organizationId ?? null,
       actor_user_id: event.actorUserId ?? null,
@@ -40,6 +60,7 @@ export const recordAuditEvent = async (client: AuditClient, event: AuditEvent): 
       created_at: new Date(),
     },
   });
+  return created.id;
 };
 
 export const listAuditLogs = async (organizationId: number, filters: AuditLogFilters = {}) => {
@@ -82,7 +103,7 @@ export const listAuditLogs = async (organizationId: number, filters: AuditLogFil
       action: row.action,
       entityType: row.entity_type,
       entityId: row.entity_id,
-      metadata: row.metadata,
+      metadata: sanitizeAuditMetadata(row.action, row.metadata),
       createdAt: row.created_at,
     })),
     pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },

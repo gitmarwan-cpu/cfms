@@ -6,9 +6,24 @@ process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'test_secret_key_for_jest_only';
 process.env.JWT_EXPIRES_IN = '1h';
 
-const { prepareTestDatabase, closeTestDatabase } = require('./testDatabase');
-const { default: prisma } = require('../src/prisma/client');
+const { verifyTestSchema } = require('./testDatabase');
+const { createPostgresIntegrationContext } = require('./postgresIntegrationSetup');
+let integrationContext;
+let applicationClient;
+let fixtureHarness;
 const bcrypt = require('bcryptjs');
+
+const lazyClient = (getClient) => new Proxy({}, {
+  get(_target, property) {
+    const client = getClient();
+    if (!client) throw new Error('Integration test Prisma client is not ready before beforeAll');
+    const value = client[property];
+    return typeof value === 'function' ? value.bind(client) : value;
+  },
+});
+
+const prisma = lazyClient(() => applicationClient);
+const integrationContextPromise = createPostgresIntegrationContext();
 
 const REFERENCE_SEED = [
   {
@@ -87,7 +102,10 @@ let seedCountryId;
 const timestamp = () => new Date();
 
 beforeAll(async () => {
-  await prepareTestDatabase();
+  integrationContext = await integrationContextPromise;
+  applicationClient = integrationContext.applicationClient;
+  fixtureHarness = integrationContext.fixtureHarness;
+  await verifyTestSchema(prisma);
 
   const yemen = await prisma.countries.create({
     data: {
@@ -185,6 +203,7 @@ beforeAll(async () => {
     'complaints.reclassify',
     'complaints.escalate',
     'audit.view',
+    'notifications.outbox.view',
   ];
   await prisma.permissions.createMany({
     data: permissionCodes.map((code) => ({
@@ -193,6 +212,7 @@ beforeAll(async () => {
       create_date: timestamp(),
       write_date: timestamp(),
     })),
+    skipDuplicates: true,
   });
   const permissions = await prisma.permissions.findMany({ where: { code: { in: permissionCodes } } });
   await prisma.role_permissions.createMany({
@@ -285,6 +305,8 @@ beforeAll(async () => {
     ['close', 'resolved', 'closed'],
     ['reject_new', 'new', 'rejected'],
     ['reject_in_review', 'in_review', 'rejected'],
+    ['reopen_resolved', 'resolved', 'in_review'],
+    ['reopen_closed', 'closed', 'in_review'],
   ]) {
     await prisma.workflow_transitions.create({
       data: {
@@ -348,11 +370,13 @@ const createUserWithRole = async (
 };
 
 afterAll(async () => {
-  await closeTestDatabase();
+  if (integrationContext) await integrationContext.close();
 });
 
 module.exports = {
   prisma,
+  get fixtureHarness() { return fixtureHarness; },
+  registerCreatedFixture: (...args) => integrationContext.registerCreatedFixture(...args),
   createUserWithRole,
   createOrganization,
   getDefaultOrg: () => global.__defaultOrg,

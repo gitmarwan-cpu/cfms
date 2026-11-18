@@ -131,6 +131,38 @@ model complaint_status_history {
   @@index([complaint_id], map: "complaint_status_history_complaint_id")
 }
 
+model complaint_feedback {
+  id              Int          @id @default(autoincrement())
+  organization_id Int
+  complaint_id    Int          @unique(map: "complaint_feedback_complaint_unique")
+  rating          Int
+  comment         String?      @db.VarChar(2000)
+  submitted_at    DateTime     @db.Timestamptz(6)
+  organizations   organizations @relation(fields: [organization_id], references: [id], onDelete: Cascade)
+  complaints      complaints   @relation(fields: [complaint_id], references: [id], onDelete: Cascade)
+
+  @@index([organization_id, rating], map: "complaint_feedback_organization_rating")
+}
+
+model complaint_communication_outcomes {
+  id                  Int          @id @default(autoincrement())
+  organization_id     Int
+  complaint_id        Int
+  recorded_by_user_id Int
+  channel             String?      @db.VarChar(20)
+  outcome             String       @db.VarChar(40)
+  note                String?      @db.VarChar(1000)
+  idempotency_key     String?      @db.VarChar(255)
+  recorded_at         DateTime     @db.Timestamptz(6)
+  organizations       organizations @relation(fields: [organization_id], references: [id], onDelete: Cascade)
+  complaints          complaints   @relation(fields: [complaint_id], references: [id], onDelete: Cascade)
+  recorded_by_user    users        @relation("ComplaintCommunicationOutcomeRecorder", fields: [recorded_by_user_id], references: [id], onDelete: Restrict)
+
+  @@index([organization_id, complaint_id, recorded_at], map: "complaint_communication_outcomes_timeline")
+  @@index([complaint_id, recorded_at], map: "complaint_communication_outcomes_complaint_timeline")
+  @@unique([organization_id, complaint_id, recorded_by_user_id, idempotency_key], map: "complaint_communication_outcomes_idempotency_unique")
+}
+
 /// Organization-scoped SLA matching rules. An expression unique index on the
 /// active match key is created in SQL and cannot be represented as @@unique.
 model sla_rules {
@@ -347,6 +379,8 @@ model complaints {
   workflow_state_id                                                      Int?
   complaint_attachments                                                  complaint_attachments[]
   complaint_status_history                                               complaint_status_history[]
+  complaint_feedback                                                     complaint_feedback?
+  complaint_communication_outcomes                                       complaint_communication_outcomes[]
   complaint_escalation_events                                            complaint_escalation_events[]
   complaint_sla_history                                                  complaint_sla_history[]
   notification_outbox                                                    notification_outbox[]
@@ -541,6 +575,8 @@ model organizations {
   complaint_escalation_events_assigned complaint_escalation_events[] @relation("EscalationAssignedOrganization")
   complaint_sla_history                complaint_sla_history[]
   notification_outbox                 notification_outbox[]
+  complaint_feedback                  complaint_feedback[]
+  complaint_communication_outcomes    complaint_communication_outcomes[]
 
   @@index([country_id], map: "organizations_country_id")
   @@index([parent_id], map: "organizations_parent_id")
@@ -793,6 +829,7 @@ model users {
   workflow_transitions_created                     workflow_transitions[]        @relation("workflow_transitions_create_uidTousers")
   workflow_transitions_written                     workflow_transitions[]        @relation("workflow_transitions_write_uidTousers")
   complaint_status_history                         complaint_status_history[]
+  complaint_communication_outcomes                  complaint_communication_outcomes[] @relation("ComplaintCommunicationOutcomeRecorder")
   complaints_complaints_assigned_to_user_idTousers complaints[]                  @relation("complaints_assigned_to_user_idTousers")
   user_organizations                               user_organizations[]
   user_roles                                       user_roles[]

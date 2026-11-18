@@ -135,6 +135,7 @@ const PERMISSIONS = [
   ['complaints.transfer', 'complaints', 'تحويل الشكوى بين الأقسام/الفروع'], ['complaints.close', 'complaints', 'إغلاق الشكوى'],
   ['complaints.reclassify', 'complaints', 'إعادة تصنيف الشكاوى'], ['complaints.escalate', 'complaints', 'تصعيد الشكوى'],
   ['audit.view', 'audit', 'عرض سجل التدقيق'],
+  ['notifications.outbox.view', 'notifications', 'عرض صحة صندوق الإشعارات'],
 ] as const;
 const PLATFORM_PERMISSIONS = [
   ['platform.tenant.create', 'إنشاء المستأجرين وإعدادهم'],
@@ -158,6 +159,8 @@ const WORKFLOW_TRANSITIONS = [
   ['close', 'إغلاق الشكوى', 'Close', 'resolved', 'closed'],
   ['reject_new', 'رفض (من جديدة)', 'Reject (from New)', 'new', 'rejected'],
   ['reject_in_review', 'رفض (قيد المراجعة)', 'Reject (from In Review)', 'in_review', 'rejected'],
+  ['reopen_resolved', 'إعادة فتح الشكوى بعد الحل', 'Reopen Resolved Complaint', 'resolved', 'in_review'],
+  ['reopen_closed', 'إعادة فتح الشكوى المغلقة', 'Reopen Closed Complaint', 'closed', 'in_review'],
 ] as const;
 
 const ensureCountryData = async (db: Db): Promise<void> => {

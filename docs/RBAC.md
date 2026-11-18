@@ -52,3 +52,20 @@ Users → UserRoles → Roles → RolePermissions → Permissions
 - لا يمكن إسناد دور لمستخدم غير عضو فعلياً في المؤسسة (`UserOrganization`) أولاً.
 - الدور المُسنَد يجب أن يكون نظامياً أو مملوكاً لنفس المؤسسة تحديداً.
 - لا يمكن إلغاء آخر `admin` في مؤسسة.
+
+## صلاحية صحة صندوق الإشعارات (`notifications.outbox.view`)
+
+- **النطاق**: صلاحية مستأجر مستقلة تماماً (`module: 'notifications'`).
+- **الفصل عن سجل التدقيق**: صلاحية `audit.view` لا تمنح الوصول لصندوق الإشعارات (`/api/notifications/outbox`)، وصلاحية `notifications.outbox.view` لا تمنح الوصول لسجل التدقيق (`/api/audit-logs`).
+- **المنح الافتراضي**: تُمنح حصراً لقالب دور مدير المستأجر النظامي العام (`code = 'admin', scope = 'tenant', is_system = true, organization_id = NULL`) عبر الهجرة `20261117100000_add_notification_outbox_view_permission`.
+- **الأدوار المخصصة**: لا تُعدل تلقائياً ولا تُمنح الصلاحية إلا باختيار صريح من مدير المؤسسة عند إنشاء/تعديل الدور.
+
+### توافق النشر (Deployment Compatibility Order)
+
+> [!WARNING]
+> تطبيق كود الواجهة الخلفية (Backend) والواجهة الأمامية (Frontend) المعتمد على `notifications.outbox.view` **قبل** تطبيق الهجرة في قاعدة البيانات سيؤدي إلى حرمان مديري النظام الحاليين من الوصول لشاشة `/admin/notification-outbox` ومسار `/api/notifications/outbox` (خطأ 403)؛ لأن الصلاحية لن تكون مسندة لأدوارهم بعد.
+
+**ترتيب النشر الإلزامي الآمن لمنع أي انقطاع**:
+1. **تطبيق هجرة قاعدة البيانات أولاً** (`npm run migrate` لتشغيل `20261117100000_add_notification_outbox_view_permission`): تضيف الصلاحية وتربطها بدور `admin` النظامي بصورة idempotent وآمنة دون تعطيل النظام القائم.
+2. **نشر الواجهة الخلفية (Backend)**: تفعيل التحقق من الصلاحية الجديدة في مسار `GET /api/notifications/outbox`.
+3. **نشر الواجهة الأمامية (Frontend)**: تفعيل الـ Gate والقائمة بناءً على الصلاحية الجديدة.

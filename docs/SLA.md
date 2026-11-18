@@ -64,6 +64,20 @@ Tie-breaking: Lower `id` wins. If no rule matches, SLA calculation falls back to
 - **Status Transition Tracking**:
   - Closed/terminal status (`resolved`, `closed`, `rejected`) stops SLA timer and marks `sla_status` appropriately.
   - When status changes from `new`, `sla_first_responded_at` is set if previously null.
+  - Reopening from `resolved` or `closed` to `in_review` preserves `sla_due_at`,
+    `sla_first_responded_at`, escalation history, and escalation level; only the
+    current `sla_status` is recalculated against the original UTC deadline.
+
+### Reclassification policy
+
+Reclassification is an explicit SLA recalculation event, not a silent overwrite.
+For an eligible complaint, the active rule matching the new category, priority,
+type, and sensitivity is evaluated from the original complaint creation time.
+The previous and new rule snapshots, deadlines, outcomes, classification values,
+SLA status, and escalation evidence are stored in `complaint_sla_history` and the
+`complaint.reclassified` audit event. The escalation level and prior escalation
+timestamps are preserved; notification delivery state remains separate from SLA
+status.
 
 - **Automated Level Increment**:
   - For open complaints exceeding `sla_due_at`:

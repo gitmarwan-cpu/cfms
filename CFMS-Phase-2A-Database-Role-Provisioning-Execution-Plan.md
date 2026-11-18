@@ -154,10 +154,10 @@ These controls are additional Phase 2A gates. They do not authorize provisioning
 - Most objects were owned by `postgres`; `audit_logs`, `notifications`, `sla_rules`, and `complaint_escalation_events` were owned by `odoo`.
 - Active enum types were owned by `postgres`.
 - `PUBLIC` had database `CONNECT` and `TEMPORARY`; `PUBLIC` had schema `USAGE`; no `PUBLIC` table or sequence grants were found; no custom default ACL rows were found.
-- `backend/prisma.config.ts:11-13` uses `DATABASE_URL` for Prisma CLI operations.
-- `backend/package.json:12` defines migrations as plain `prisma migrate deploy`.
-- `backend/src/prisma/databaseUrl.ts:25-37` prefers `CFMS_APP_DATABASE_URL` but permits `DATABASE_URL` fallback outside production.
-- `backend/src/server.ts:20-25` runs runtime-role verification only in production, before worker and HTTP startup in that environment.
+- `backend/prisma.config.ts:66-68` uses `DATABASE_URL` for Prisma CLI operations.
+- `backend/package.json:81` routes the approved migration command through `scripts/migrateWithIdentity.ts`.
+- `backend/src/prisma/databaseUrl.ts:34-42` requires `CFMS_APP_DATABASE_URL` for every non-test runtime and rejects other database names.
+- `backend/src/server.ts:29-37` runs runtime-role verification in every non-test environment before workers and HTTP startup.
 
 ### Assumptions requiring confirmation during execution
 
@@ -470,10 +470,10 @@ These commands must be executed by, or explicitly scoped to, `cfms_schema_owner`
 ```sql
 ALTER DEFAULT PRIVILEGES FOR ROLE cfms_schema_owner
 IN SCHEMA public
-GRANT SELECT, INSERT ON TABLES TO cfms_app;
+GRANT SELECT ON TABLES TO cfms_app;
 ```
 
-Default privileges are owner-specific and do not alter existing tables or sequences. No blanket default sequence privilege is granted to `cfms_app`. Each future sequence must be reviewed in its migration; grant `USAGE` explicitly only when its associated table requires approved runtime inserts. The runtime role must not receive sequence `SELECT` or `UPDATE`. Future mutable tables must receive explicit reviewed `UPDATE` or `DELETE` grants in the same migration that creates or enables them.
+Default privileges are owner-specific and do not alter existing tables or sequences. No default `INSERT`, `UPDATE`, or `DELETE` is granted to `cfms_app`. Each future table must be reviewed in its migration; grant `INSERT` explicitly only when the approved runtime matrix requires it, and grant `UPDATE` or `DELETE` explicitly only for the reviewed table operation. No blanket default sequence privilege is granted to `cfms_app`. Each future sequence must be reviewed in its migration; grant `USAGE` explicitly only when its associated table requires approved runtime inserts. The runtime role must not receive sequence `SELECT` or `UPDATE`.
 
 ## 7. Migration identity enforcement proposal
 
@@ -481,11 +481,13 @@ Current facts:
 
 - `prisma migrate deploy` is the current migration command.
 - `backend/prisma.config.ts` reads `DATABASE_URL`.
-- `backend/src/prisma/client.ts` can set `process.env.DATABASE_URL` from the runtime URL when the application starts.
+- `backend/package.json` exposes `npm run migrate` as the approved entry point.
+- `backend/scripts/migrateWithIdentity.ts` invokes `runMigrationsWithIdentity()`.
+- `backend/src/prisma/migrationIdentity.ts` verifies the actual database identity before invoking Prisma and reuses the exact verified URL for the CLI.
 
 Minimum future control:
 
-1. The migration wrapper or deployment step injects only the schema-owner URL into `DATABASE_URL`.
+1. The approved `npm run migrate` wrapper injects only the schema-owner URL into `DATABASE_URL`.
 2. Before Prisma starts, it establishes a connection and asserts:
 
 ```sql
@@ -496,7 +498,10 @@ SELECT current_database(), current_user;
 4. Only after the check succeeds may it invoke `prisma migrate deploy`.
 5. The application process receives only `CFMS_APP_DATABASE_URL`.
 
-The current repository has no automated migration wrapper implementing this check. Adding that guard is a future implementation task and is not performed here.
+The repository implements this check in `backend/src/prisma/migrationIdentity.ts`. A direct
+`npx prisma migrate deploy` invocation can still bypass the wrapper because the repository
+contains no CI/CD or deployment definition that technically blocks such an invocation. It is
+therefore not an approved operational path and remains an external deployment-control prerequisite.
 
 ## 8. Environment separation
 
@@ -509,9 +514,7 @@ The current repository has no automated migration wrapper implementing this chec
 
 The application must not receive the migration URL. The test admin URL must not be used as an application runtime URL.
 
-Non-test application startup must eventually fail closed when `CFMS_APP_DATABASE_URL` is missing. The current implementation still permits non-production fallback to `DATABASE_URL`; this is a later implementation task.
-
-Runtime-role verification should execute in development and production after connection and before workers or HTTP startup. Test workflows remain separately controlled by their dedicated test-database guards.
+Every non-test application startup fails closed when `CFMS_APP_DATABASE_URL` is missing or does not target `cfms_db`. Runtime-role verification executes in development and production after connection and before workers or HTTP startup. Test workflows remain separately controlled by their dedicated test-database guards.
 
 ## 9. Pre-provision verification SQL
 
@@ -641,7 +644,7 @@ Recovery rules:
 | Migration credentials reach the application | Critical | Separate migration `DATABASE_URL` from runtime `CFMS_APP_DATABASE_URL` |
 | `cfms_app` inherits a privileged role | Critical | No memberships and recursive `INHERIT/SET/ADMIN` verification |
 | `odoo` depends on ownership of four active tables | High | Individual pre-transfer review and stop condition |
-| Development runtime uses unrestricted `DATABASE_URL` | High | Later require `CFMS_APP_DATABASE_URL` and run verifier in development |
+| Direct Prisma CLI invocation bypasses migration identity wrapper | High | Use only `npm run migrate`; deployment tooling must block or prohibit direct CLI invocation |
 | `PUBLIC TEMPORARY` remains available | Medium | Leave unchanged now; evaluate separately after dependency review |
 | Default privileges are set by the wrong role | High | Verify `current_user = cfms_schema_owner` before migration |
 | Sequence ownership or `OWNED BY` linkage is lost | High | Verify each sequence with catalog dependency queries |
@@ -672,7 +675,7 @@ Recovery rules:
 - [ ] Protected tables have no runtime UPDATE/DELETE.
 - [ ] Exactly 22 runtime sequence `USAGE` grants are planned.
 - [ ] No runtime sequence SELECT/UPDATE grants are planned.
-- [ ] Default privileges are scoped to `cfms_schema_owner`.
+- [ ] Default privileges are scoped to `cfms_schema_owner` and grant no default runtime INSERT.
 - [ ] No blanket default sequence privilege exists for `cfms_app`; future sequence `USAGE` is explicit and reviewed.
 - [ ] Automated migration identity enforcement is available or separately approved as a prerequisite.
 - [ ] Post-provision verification queries are prepared.
@@ -726,10 +729,8 @@ WITH RECURSIVE role_paths AS (
     ARRAY[format('%s -> %s', m.member::regrole, m.roleid::regrole)]::text[] AS edge_path,
     ARRAY[m.inherit_option]::boolean[] AS inherit_path,
     ARRAY[m.set_option]::boolean[] AS set_path,
-    ARRAY[m.admin_option]::boolean[] AS admin_path,
-    ARRAY[member_role.rolinherit]::boolean[] AS member_rolinherit_path
+    ARRAY[m.admin_option]::boolean[] AS admin_path
   FROM pg_auth_members AS m
-  JOIN pg_roles AS member_role ON member_role.oid = m.member
   WHERE m.member = 'cfms_app'::regrole
 
   UNION ALL
@@ -741,11 +742,9 @@ WITH RECURSIVE role_paths AS (
     p.edge_path || format('%s -> %s', m.member::regrole, m.roleid::regrole),
     p.inherit_path || m.inherit_option,
     p.set_path || m.set_option,
-    p.admin_path || m.admin_option,
-    p.member_rolinherit_path || member_role.rolinherit
+    p.admin_path || m.admin_option
   FROM role_paths AS p
   JOIN pg_auth_members AS m ON m.member = p.reached_oid
-  JOIN pg_roles AS member_role ON member_role.oid = m.member
   WHERE NOT (m.roleid = ANY(p.oid_path))
 )
 SELECT
@@ -755,9 +754,7 @@ SELECT
   inherit_path,
   set_path,
   admin_path,
-  member_rolinherit_path,
   NOT (false = ANY(inherit_path)) AS all_memberships_allow_inherit,
-  NOT (false = ANY(member_rolinherit_path)) AS all_member_roles_have_rolinherit,
   NOT (false = ANY(set_path)) AS all_membership_edges_allow_set,
   array_positions(admin_path, true) AS admin_option_edge_indexes,
   r.rolsuper,
@@ -779,7 +776,6 @@ SELECT
      OR r.rolcreatedb
      OR r.rolbypassrls)
     AND NOT (false = ANY(inherit_path))
-    AND NOT (false = ANY(member_rolinherit_path))
   ) AS inheritance_capability_check_passed,
   NOT (
     (r.rolname = 'cfms_schema_owner'
@@ -811,11 +807,11 @@ ORDER BY membership_path;
 
 The three capability dimensions are intentionally separate. The aggregate columns below are path predicates or descriptive diagnostics, not claims that PostgreSQL will necessarily grant the resulting capability:
 
-1. `all_memberships_allow_inherit` says that every membership edge in the path has `inherit_option = true`. `all_member_roles_have_rolinherit` separately reports the `rolinherit` attribute of each member role in the path. Both are necessary inputs to inheritance analysis, not a substitute for PostgreSQL effective-privilege checks.
+1. `all_memberships_allow_inherit` says that every membership edge in the path has `inherit_option = true`. The role-level `rolinherit` attribute is not an additional runtime requirement; it is a default used when memberships are created. This path predicate is not a substitute for PostgreSQL effective-privilege checks.
 2. `all_membership_edges_allow_set` says that every edge in the path has `set_option = true`. It is only a necessary path condition for a multi-hop `SET ROLE` analysis; it is not proof that the entire path can be assumed in one operation.
 3. `admin_option_edge_indexes` identifies the individual membership edges carrying `ADMIN OPTION`. `ADMIN OPTION` applies to the corresponding membership edge; any non-empty result must be reviewed separately and must not be interpreted as proof that the final reached role's memberships can be administered.
 
-The result also exposes four independent pass/fail outcomes: `membership_reachability_check_passed`, `inheritance_capability_check_passed`, `set_role_capability_check_passed`, and `admin_option_check_passed`. Every path must pass all four. A failure in one capability does not make a reachable prohibited role acceptable; the reachability result remains a separate hard failure. These are conservative membership-path rejection indicators, not a complete security proof.
+The result exposes independent reachability, inheritance, SET ROLE, and ADMIN OPTION indicators. A failure in one capability does not make a reachable prohibited role acceptable; the reachability result remains a separate hard failure. These are conservative membership-path rejection indicators, not a complete security proof.
 
 Membership reachability itself is conservative: every reached role is treated as reachable for rejection purposes, regardless of the option flags. This prevents an indirect path to `cfms_schema_owner` or another prohibited role from being accepted merely because one option is false. A clean result does not establish that every possible PostgreSQL privilege-escalation route is absent; ownership, `PUBLIC` grants, object ACLs, database/schema ACLs, `SECURITY DEFINER` functions, and privileged role attributes require separate verification.
 
@@ -1313,7 +1309,10 @@ exec `prisma migrate deploy` inheriting the unchanged exported DATABASE_URL
 
 The identity verification connection and the Prisma migration connection must therefore use the same approved connection configuration: the same environment variable value, the same secret resolution, and the same target-selection rules. The wrapper must treat connection failure, malformed identity, unexpected database, and unexpected role as fatal. It must not log the URL, reload environment files, or continue to Prisma after a failed check.
 
-Until this wrapper or an equivalent enforced mechanism exists, direct `npm run migrate` is not an accepted provisioning/migration path for the separated-role design.
+The repository's `npm run migrate` path invokes the implemented wrapper and is
+the approved migration entry point, subject to successful identity verification.
+Direct `npx prisma migrate deploy` remains unapproved because it can bypass the
+wrapper; deployment tooling must prevent or prohibit that alternative path.
 
 ### 15.8 SQL and matrix audit result
 
@@ -1330,11 +1329,15 @@ The SQL in this document was reviewed against Phase 1D:
 
 ## 16. Final documentation-only verification
 
-After this update:
+After the original plan creation, this reconciliation update was made on
+`feature/admin-ui-ux` at the current repository HEAD. The original plan
+baseline above remains historical; the reconciliation task modified only the
+three allowed documentation files:
 
-- The branch remains `feature/admin-ui-ux`.
-- HEAD remains `46221cd3be4405fc54402a0ac2dbe5125e7b549e`.
-- The only file modified by this task is `CFMS-Phase-2A-Database-Role-Provisioning-Execution-Plan.md`.
+- `CFMS-Phase-2A-Database-Role-Provisioning-Execution-Plan.md`
+- `docs/DATABASE_ROLE_SETUP.md`
+- `docs/DATABASE_CONVENTIONS.md`
+
 - No database connection was made.
 - No SQL was executed, including read-only SQL.
 - No role, privilege, ownership, environment, source, migration, test, build, seed, startup, or Git operation was performed.

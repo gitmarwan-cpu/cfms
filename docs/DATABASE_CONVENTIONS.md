@@ -2,12 +2,49 @@
 
 ## Current test-database rule
 
-The application and Jest tests use PostgreSQL. Jest must receive `CFMS_TEST_DATABASE_URL`; the test guard rejects missing or non-PostgreSQL URLs and verifies `current_database() = 'cfms_test'` before the allowlisted test reset. Tests must never derive their URL from the development `DATABASE_URL` or `DB_NAME=cfms_db` values. The SQLite/`sequelize.sync()` guidance below is historical and does not describe the current test harness.
+The application and Jest tests use PostgreSQL. Application integration tests must receive `CFMS_TEST_DATABASE_URL` targeting exactly `cfms_test` through the restricted `cfms_app` role; `postgres` and `cfms_schema_owner` are rejected for application operations. The test guard rejects missing or non-PostgreSQL URLs and verifies `current_database() = 'cfms_test'` before any database helper runs. `CFMS_TEST_ADMIN_DATABASE_URL` is optional at generic environment validation, but any destructive reset requires a separate local cleanup identity targeting the same host, port, and database; it must not reuse the application role or migration role. Tests must never derive their URL from the development `DATABASE_URL` or `DB_NAME=cfms_db` values. The SQLite/`sequelize.sync()` guidance below is historical and does not describe the current test harness.
+
+## Run-scoped fixture cleanup contract
+
+The PostgreSQL fixture harness is intentionally fail-closed. It may delete only
+explicitly registered primary keys, after checking the registered scalar fields
+and foreign-key values against the persisted row. The conditional `deleteMany`
+must include those same values so a row changed after the read is not deleted;
+a zero-row result is a concurrency or verification failure.
+
+The harness resolves omitted Prisma `onDelete` actions using PostgreSQL Prisma
+defaults: `Restrict` for required relations and `SetNull` for optional
+relations. Any incoming `Cascade` or `SetNull` action blocks cleanup because
+the harness cannot prove that unregistered rows are absent without a
+database-backed dependent-row check under an appropriate lock. `Restrict` and
+`NoAction` do not prove that cleanup will succeed; PostgreSQL may reject the
+transaction, which must then roll back and remain retryable.
+
+The registered fixture graph is used only for ordering and relationship
+verification. It is not evidence that no unregistered dependents exist. A
+run ID and caller-supplied record ID do not prove fixture provenance; durable
+provenance would require an explicit database-backed design. Mocked unit tests
+verify control flow only and do not prove PostgreSQL cascade, locking, or
+rollback behavior.
+
+Unit-test Jest runs use a database-free setup and must not load a Prisma client.
+PostgreSQL integration runs use the separate integration Jest configuration;
+they require `CFMS_TEST_DATABASE_URL` for `cfms_app` and a distinct
+`CFMS_TEST_ADMIN_DATABASE_URL` cleanup identity targeting the same local
+`cfms_test` endpoint. Integration setup creates one application client, one
+explicit cleanup client, and one run-scoped fixture harness. It never falls
+back to `postgres` or `cfms_schema_owner`, and it does not invoke global
+`TRUNCATE`, `RESTART IDENTITY`, or broad deletion. Cleanup is limited to
+fixtures explicitly registered with that run's harness and any cleanup failure
+is surfaced. The current repository is not authorized for integration
+execution until the external cleanup identity is provisioned.
 
 ## Migrations
 
 - الهجرات التشغيلية الحالية موجودة في `backend/prisma/migrations` وتُطبَّق
-  عبر `prisma migrate deploy`.
+  عبر `npm run migrate`، الذي يشغّل فحص هوية الاتصال قبل `prisma migrate deploy`.
+  لا يُعد تشغيل `npx prisma migrate deploy` مباشرة مسارًا معتمدًا؛ فهو قد يتجاوز
+  غلاف التحقق إذا شغّله مشغّل أو خط نشر خارج المسار المعتمد.
 - هجرات Prisma forward-only؛ لا يوجد أمر عام مكافئ لـ
   `sequelize-cli db:migrate:undo:all`. تُعالَج التصحيحات بهجرة Prisma جديدة
   ومراجَعة.
@@ -16,19 +53,36 @@ The application and Jest tests use PostgreSQL. Jest must receive `CFMS_TEST_DATA
 
 ## Runtime database role
 
-The deployed application must use a dedicated runtime role through
-`CFMS_APP_DATABASE_URL`. The role must not own the schema or
-`complaint_sla_history`; it requires the existing application privileges on
-the operational tables, plus only `SELECT` and `INSERT` on
-`complaint_sla_history`. It must not have ordinary `UPDATE` or `DELETE`
-privileges on that history table.
+Every non-test application runtime, including development, must use a dedicated
+runtime role through `CFMS_APP_DATABASE_URL`. `DATABASE_URL` is reserved for
+the migration wrapper and must never be a runtime fallback. The runtime role
+must not own the schema, application objects, or `complaint_sla_history`.
+Runtime startup verifies `current_database() = 'cfms_db'`,
+`session_user = 'cfms_app'`, and `current_user = 'cfms_app'` before workers or
+HTTP startup.
+
+The complete 29-table runtime privilege matrix and the approved 22-sequence
+`USAGE` list are maintained in
+`CFMS-Phase-2A-Database-Role-Provisioning-Execution-Plan.md` and
+`docs/DATABASE_ROLE_SETUP.md`. The runtime receives only the matrix entries:
+no `TRUNCATE`, `REFERENCES`, or `TRIGGER` privileges, no sequence `SELECT` or
+`UPDATE`, and no access to `_prisma_migrations`. In particular,
+`complaint_sla_history`, `audit_logs`, and `complaint_status_history` allow
+runtime `SELECT`/`INSERT` only, never runtime `UPDATE`/`DELETE`.
 
 Role creation, password injection, ownership transfer, and grants are
 deployment operations and must not be encoded with credentials in source,
 migrations, or committed environment files. The schema-owner role must remain
-separate from the runtime role. The application connection must use
-`CFMS_APP_DATABASE_URL`; `DATABASE_URL` remains a development fallback for
-non-production local setups.
+separate from the runtime role. The migration implementation connects directly
+as the login-capable `cfms_schema_owner`; it does not use a separate migration
+login or `SET ROLE`. Both roles are `NOINHERIT` and must have no unapproved
+membership or privilege path.
+
+Default privileges must not grant `INSERT` to every future table. Future table
+and sequence privileges require explicit review in the creating migration, and
+future runtime `USAGE` is granted only for an approved sequence whose table
+requires runtime inserts. Default privileges are owner-specific and do not
+retroactively change existing objects.
 
 The Work Package C migration makes `complaint_sla_history.new_sla_rule_id`
 non-null and changes its SLA-rule foreign key to `ON DELETE RESTRICT`.

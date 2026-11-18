@@ -7,37 +7,110 @@ environment examples.
 
 The deployment DBA must provision two roles:
 
-- a non-login schema-owner role used for migrations and DDL;
-- a login runtime role used by the CFMS application.
+- a dedicated login, `NOINHERIT` schema-owner role used only by the migration
+  wrapper and Prisma DDL;
+- a dedicated login, `NOINHERIT` runtime role used by the CFMS application.
+
+The current migration implementation connects directly as `cfms_schema_owner`.
+It does not use a separate login role or `SET ROLE`. Therefore
+`cfms_schema_owner` must be login-capable. Neither role may be a superuser,
+database-creation role, role-creation role, replication role, or RLS-bypass
+role. `cfms_app` must not own application objects or have membership in
+`cfms_schema_owner` or another privileged role.
 
 The runtime role keeps the existing privileges required by the application on
 the operational tables. For `complaint_sla_history`, its direct privileges are
 limited to `SELECT` and `INSERT`:
 
 ```sql
-CREATE ROLE cfms_schema_owner NOLOGIN;
-CREATE ROLE cfms_app LOGIN;
+CREATE ROLE cfms_schema_owner LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE
+  NOREPLICATION NOBYPASSRLS;
+CREATE ROLE cfms_app LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE
+  NOREPLICATION NOBYPASSRLS;
 -- Set the password through the DBA's secret-management process.
 
 ALTER TABLE complaint_sla_history OWNER TO cfms_schema_owner;
 GRANT USAGE ON SCHEMA public TO cfms_app;
 GRANT SELECT, INSERT ON complaint_sla_history TO cfms_app;
 REVOKE UPDATE, DELETE ON complaint_sla_history FROM cfms_app;
-GRANT USAGE, SELECT ON SEQUENCE complaint_sla_history_id_seq TO cfms_app;
+GRANT USAGE ON SEQUENCE complaint_sla_history_id_seq TO cfms_app;
 ```
 
-The existing application grants on other tables must remain available to
-`cfms_app`; this document does not grant unrelated privileges. The runtime
-role must not be a superuser, a bypass-RLS role, or the owner of the history
-table.
+The complete runtime grant matrix is the following. `S/I/U/D` mean
+`SELECT/INSERT/UPDATE/DELETE`. No runtime `TRUNCATE`, `REFERENCES`, or
+`TRIGGER` privilege is approved on any table. The runtime role receives no
+access to `_prisma_migrations`.
+
+| Table | Runtime privileges |
+|---|---|
+| `complainants` | S, I |
+| `complaint_attachments` | S, I |
+| `complaint_status_history` | S, I |
+| `sla_rules` | S, I, U |
+| `complaint_escalation_events` | S, I |
+| `complaint_sla_history` | S, I |
+| `audit_logs` | S, I |
+| `notifications` | S, I, U |
+| `notification_outbox` | S, I, U |
+| `complaints` | S, I, U |
+| `countries` | S |
+| `districts` | S |
+| `governorates` | S |
+| `org_unit_types` | S, I, U |
+| `organizations` | S, I, U |
+| `permissions` | S |
+| `reference_list_items` | S, I, U |
+| `reference_lists` | S, I |
+| `role_permissions` | S, I, D |
+| `roles` | S, I, U, D |
+| `user_organizations` | S, I, U |
+| `user_roles` | S, I, U, D |
+| `user_platform_roles` | S, I, D |
+| `platform_settings` | S, I, U |
+| `password_reset_tokens` | S, I, U |
+| `users` | S, I, U |
+| `workflow_definitions` | S |
+| `workflow_states` | S |
+| `workflow_transitions` | S |
+
+`complaint_sla_history`, `audit_logs`, and `complaint_status_history` are
+append-only for `cfms_app`: no `UPDATE` or `DELETE` is permitted. The same
+matrix is maintained in the Phase 2A execution plan and must be verified with
+effective PostgreSQL privileges before provisioning is accepted.
+
+Runtime `USAGE` is approved only on these 22 sequences:
+
+```text
+audit_logs_id_seq, complainants_id_seq, complaint_attachments_id_seq,
+complaint_escalation_events_id_seq, complaint_sla_history_id_seq,
+complaint_status_history_id_seq, complaints_id_seq, notification_outbox_id_seq,
+notifications_id_seq, org_unit_types_id_seq, organizations_id_seq,
+password_reset_tokens_id_seq, platform_settings_id_seq,
+reference_list_items_id_seq, reference_lists_id_seq, role_permissions_id_seq,
+roles_id_seq, sla_rules_id_seq, user_organizations_id_seq,
+user_platform_roles_id_seq, user_roles_id_seq, users_id_seq
+```
+
+The seven sequences `countries_id_seq`, `districts_id_seq`,
+`governorates_id_seq`, `permissions_id_seq`, `workflow_definitions_id_seq`,
+`workflow_states_id_seq`, and `workflow_transitions_id_seq` receive no runtime
+privilege. Runtime sequence `SELECT` and `UPDATE` are not approved.
+
+Future tables and sequences do not receive blanket runtime `INSERT` or
+sequence privileges. Each future object must receive explicit, reviewed
+privileges in its migration; default privileges must not broaden the matrix.
 
 The complaint-to-history foreign key remains `ON DELETE CASCADE`, so deleting
 a complaint follows the approved retention policy. The SLA-rule-to-history
 foreign key is `ON DELETE RESTRICT`; referenced SLA rules must be deactivated
 with `is_active = false` instead of physically deleted.
 
-The deployment must verify the effective database name and role before starting
-the application. Production startup rejects a missing `CFMS_APP_DATABASE_URL`.
+Every non-test runtime, including development, must use
+`CFMS_APP_DATABASE_URL`; `DATABASE_URL` is reserved for migrations. Before
+workers or HTTP startup, runtime verification must confirm `current_database()`
+is `cfms_db`, both `session_user` and `current_user` are `cfms_app`, and the
+effective history-table privileges are `SELECT`/`INSERT` only. A missing or
+incorrect runtime URL fails closed.
 
 ## Local restricted-role verification
 

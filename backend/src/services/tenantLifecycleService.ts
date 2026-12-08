@@ -1,8 +1,12 @@
 import { Prisma, enum_organizations_lifecycle_status } from '@prisma/client';
 import prisma from '../prisma/client';
+import { withExplicitRlsTransaction } from '../prisma/rlsTransaction';
+import { getRlsContext, isInsideRlsTransaction } from '../utils/rlsContext';
 import ApiError from '../utils/ApiError';
 import { getEffectivePlatformPermissions } from './rbacService';
 import { recordAuditEvent } from './auditService';
+import { consumeApprovedRequest } from './approvalService';
+import { lockTenantOrganization } from './membershipService';
 
 export type OrganizationId = string | number;
 export type LifecycleStatus = enum_organizations_lifecycle_status;
@@ -54,22 +58,29 @@ const normalizeReason = (reason?: string | null): string | null => {
   return normalized || null;
 };
 
-const assertPlatformLifecycleAuthority = async (actorUserId: number): Promise<void> => {
-  const actor = await prisma.users.findUnique({ where: { id: actorUserId }, select: { id: true, is_active: true } });
+const assertPlatformLifecycleAuthority = async (actorUserId: number, client: DbClient = prisma): Promise<void> => {
+  const lookupClient = typeof (client as any).users?.findUnique === 'function' ? client : prisma;
+  const actor = await lookupClient.users.findUnique({ where: { id: actorUserId }, select: { id: true, is_active: true } });
   if (!actor || !actor.is_active) throw new ApiError(403, 'لا يملك المستخدم صلاحية إدارة دورة حياة المنصة');
 
-  const permissions = await getEffectivePlatformPermissions(actorUserId);
+  const permissions = await getEffectivePlatformPermissions(actorUserId, lookupClient);
   if (!permissions.some(({ code }) => code === LIFECYCLE_PERMISSION)) {
     throw new ApiError(403, 'لا يملك المستخدم صلاحية إدارة دورة حياة المؤسسة');
   }
 };
+
+export interface TenantLifecycleApprovalOptions {
+  requireApproval?: boolean;
+  approvalRequestId?: unknown;
+}
 
 export const transitionTenantLifecycle = async (
   organizationId: OrganizationId,
   nextStatus: LifecycleStatus,
   actorUserId: number,
   reason?: string | null,
-  client?: DbClient
+  client?: DbClient,
+  approvalOptions?: TenantLifecycleApprovalOptions
 ) => {
   const parsedOrganizationId = toSafeInteger(organizationId);
   const parsedActorUserId = toSafeInteger(actorUserId);
@@ -80,9 +91,24 @@ export const transitionTenantLifecycle = async (
   if (!allowedStatuses.includes(nextStatus)) throw new ApiError(422, 'حالة دورة الحياة غير صالحة');
   const normalizedReason = normalizeReason(reason);
 
-  await assertPlatformLifecycleAuthority(parsedActorUserId);
-
   const applyTransition = async (tx: DbClient) => {
+    await assertPlatformLifecycleAuthority(parsedActorUserId, tx);
+
+    if (nextStatus === 'archived' && approvalOptions?.requireApproval) {
+      await consumeApprovedRequest(tx, {
+        approvalRequestId: approvalOptions.approvalRequestId,
+        expectedAction: 'tenant.archive',
+        expectedEntityType: 'organization',
+        expectedEntityId: parsedOrganizationId,
+        expectedPayload: { reason: normalizedReason },
+        executorUserId: parsedActorUserId,
+      });
+    }
+
+    if (typeof (tx as any).$queryRaw === 'function') {
+      await lockTenantOrganization(tx as Prisma.TransactionClient, parsedOrganizationId);
+    }
+
     const organization = await tx.organizations.findFirst({
       where: {
         id: parsedOrganizationId,
@@ -137,5 +163,22 @@ export const transitionTenantLifecycle = async (
     return updated;
   };
 
-  return client ? applyTransition(client) : prisma.$transaction(applyTransition);
+  const currentRlsContext = getRlsContext();
+  if (currentRlsContext?.mode === 'tenant') {
+    throw new ApiError(403, 'لا يمكن إدارة دورة حياة المؤسسة من سياق مستأجر', {
+      code: 'TENANT_LIFECYCLE_PLATFORM_ONLY',
+    });
+  }
+
+  if (client) {
+    return applyTransition(client);
+  }
+  if (!isInsideRlsTransaction() && (nextStatus === 'deactivated' || nextStatus === 'archived')) {
+    return withExplicitRlsTransaction(
+      prisma,
+      currentRlsContext ?? { mode: 'platform_admin' },
+      applyTransition
+    );
+  }
+  return prisma.$transaction(applyTransition);
 };

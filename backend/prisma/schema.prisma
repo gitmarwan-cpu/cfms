@@ -177,12 +177,16 @@ model sla_rules {
   resolution_hours                                                      Int
   escalation_interval_hours                                             Int
   max_escalation_level                                                  Int                           @default(3)
+  escalation_target_user_id                                             Int?
+  escalation_target_organization_id                                     Int?
   is_active                                                             Boolean                       @default(true)
   create_date                                                           DateTime                      @db.Timestamptz(6)
   write_date                                                            DateTime                      @db.Timestamptz(6)
   create_uid                                                            Int?
   write_uid                                                             Int?
   organizations                                                         organizations                 @relation(fields: [organization_id], references: [id], onDelete: Cascade)
+  escalation_target_user                                                users?                        @relation("SlaRuleEscalationTargetUser", fields: [escalation_target_user_id], references: [id], onDelete: SetNull)
+  escalation_target_organization                                        organizations?                @relation("SlaRuleEscalationTargetOrganization", fields: [escalation_target_organization_id], references: [id], onDelete: SetNull)
   create_user                                                           users?                        @relation("sla_rules_create_uidTousers", fields: [create_uid], references: [id], onDelete: SetNull)
   write_user                                                            users?                        @relation("sla_rules_write_uidTousers", fields: [write_uid], references: [id], onDelete: SetNull)
   reference_list_items_sla_rules_category_item_idToreference_list_items reference_list_items?         @relation("sla_rules_category_item_idToreference_list_items", fields: [category_item_id], references: [id])
@@ -283,6 +287,7 @@ model audit_logs {
   action          String         @db.VarChar(100)
   entity_type     String         @db.VarChar(100)
   entity_id       Int?
+  ip_address      String?        @db.VarChar(64)
   metadata        Json?
   created_at      DateTime       @db.Timestamptz(6)
   organizations   organizations? @relation(fields: [organization_id], references: [id], onDelete: SetNull)
@@ -565,12 +570,17 @@ model organizations {
   user_organizations                  user_organizations[]
   user_roles                          user_roles[]
   user_roles_organization_node        user_roles[]                                   @relation("UserRoleOrganizationNode")
+  user_permission_overrides           user_permission_overrides[]                    @relation("UserPermissionOverrideOrganization")
+  user_permission_overrides_organization_node user_permission_overrides[]             @relation("UserPermissionOverrideOrganizationNode")
   users                               users[]
   users_primary_organization_node     users[]                                        @relation("UserPrimaryOrganizationNode")
   workflow_definitions                workflow_definitions[]
   audit_logs                          audit_logs[]
   notifications                       notifications[]
   sla_rules                           sla_rules[]
+  sla_rules_escalation_target         sla_rules[]                                    @relation("SlaRuleEscalationTargetOrganization")
+  approval_requests                   approval_requests[]
+  impersonation_sessions              impersonation_sessions[]
   complaint_escalation_events         complaint_escalation_events[]
   complaint_escalation_events_assigned complaint_escalation_events[] @relation("EscalationAssignedOrganization")
   complaint_sla_history                complaint_sla_history[]
@@ -599,6 +609,7 @@ model permissions {
   create_user      users?             @relation("permissions_create_uidTousers", fields: [create_uid], references: [id], onDelete: SetNull)
   write_user       users?             @relation("permissions_write_uidTousers", fields: [write_uid], references: [id], onDelete: SetNull)
   role_permissions role_permissions[]
+  user_permission_overrides user_permission_overrides[]
 
   @@index([module], map: "permissions_module")
 }
@@ -732,6 +743,59 @@ model user_roles {
   @@index([user_id], map: "user_roles_user_id")
 }
 
+/// Explicit tenant-scoped exceptions to role-derived permissions.  A denial
+/// always wins over a grant at the same or broader scope; expired/revoked rows
+/// are retained for auditability and ignored by authorization.
+/// This model contains a partial expression unique index (`user_permission_overrides_active_unique`).
+model user_permission_overrides {
+  id                   Int                            @id @default(autoincrement())
+  user_id              Int
+  permission_id        Int
+  organization_id      Int
+  organization_node_id Int?
+  effect               enum_permission_override_effect
+  expires_at           DateTime?                      @db.Timestamptz(6)
+  revoked_at           DateTime?                      @db.Timestamptz(6)
+  revoked_by_user_id   Int?
+  create_date          DateTime                       @db.Timestamptz(6)
+  write_date           DateTime                       @db.Timestamptz(6)
+  create_uid           Int?
+  write_uid            Int?
+  users                users                          @relation("UserPermissionOverrideSubject", fields: [user_id], references: [id], onDelete: Cascade)
+  permissions          permissions                    @relation(fields: [permission_id], references: [id], onDelete: Cascade)
+  organizations        organizations                  @relation("UserPermissionOverrideOrganization", fields: [organization_id], references: [id], onDelete: Cascade)
+  organization_node    organizations?                 @relation("UserPermissionOverrideOrganizationNode", fields: [organization_node_id], references: [id], onDelete: Cascade)
+  create_user          users?                         @relation("user_permission_overrides_create_uidTousers", fields: [create_uid], references: [id], onDelete: SetNull)
+  write_user           users?                         @relation("user_permission_overrides_write_uidTousers", fields: [write_uid], references: [id], onDelete: SetNull)
+  revoked_by_user      users?                         @relation("UserPermissionOverrideRevokedBy", fields: [revoked_by_user_id], references: [id], onDelete: SetNull)
+
+  @@index([user_id, organization_id, revoked_at, expires_at], map: "user_permission_overrides_effective")
+  @@index([organization_id, organization_node_id], map: "user_permission_overrides_scope")
+  @@index([permission_id], map: "user_permission_overrides_permission_id")
+}
+
+/// Server-side session registry. JWTs carry this row's UUID in `jti`; every
+/// authenticated request verifies the row has not been revoked or expired.
+model user_sessions {
+  id              String    @id @db.Uuid
+  user_id         Int
+  device_id       String?   @db.VarChar(150)
+  user_agent      String?   @db.VarChar(500)
+  ip_address      String?   @db.VarChar(64)
+  created_at      DateTime  @db.Timestamptz(6)
+  last_activity_at DateTime @db.Timestamptz(6)
+  expires_at      DateTime  @db.Timestamptz(6)
+  mfa_verified_at DateTime? @db.Timestamptz(6)
+  revoked_at      DateTime? @db.Timestamptz(6)
+  revoked_by_user_id Int?
+  revocation_reason String? @db.VarChar(100)
+  users           users     @relation("UserSessions", fields: [user_id], references: [id], onDelete: Cascade)
+  revoked_by_user users?    @relation("UserSessionsRevokedBy", fields: [revoked_by_user_id], references: [id], onDelete: SetNull)
+
+  @@index([user_id, revoked_at, expires_at], map: "user_sessions_active")
+  @@index([expires_at], map: "user_sessions_expires_at")
+}
+
 model user_platform_roles {
   id          Int      @id @default(autoincrement())
   user_id     Int
@@ -779,6 +843,11 @@ model users {
   email                                            String                        @unique @db.VarChar(150)
   password_hash                                    String                        @db.VarChar(255)
   is_active                                        Boolean                       @default(true)
+  is_super_admin                                   Boolean                       @default(false)
+  mfa_enabled                                      Boolean                       @default(false)
+  mfa_secret_encrypted                             String?                       @db.Text
+  mfa_recovery_hashes                              Json?
+  mfa_enrolled_at                                  DateTime?                     @db.Timestamptz(6)
   create_date                                      DateTime                      @db.Timestamptz(6)
   write_date                                       DateTime                      @db.Timestamptz(6)
   create_uid                                       Int?
@@ -816,6 +885,7 @@ model users {
   roles_written                                    roles[]                       @relation("roles_write_uidTousers")
   sla_rules_created                                sla_rules[]                   @relation("sla_rules_create_uidTousers")
   sla_rules_written                                sla_rules[]                   @relation("sla_rules_write_uidTousers")
+  sla_rules_escalation_target                      sla_rules[]                   @relation("SlaRuleEscalationTargetUser")
   user_organizations_created                       user_organizations[]          @relation("user_organizations_create_uidTousers")
   user_organizations_written                       user_organizations[]          @relation("user_organizations_write_uidTousers")
   user_roles_created                               user_roles[]                  @relation("user_roles_create_uidTousers")
@@ -834,6 +904,17 @@ model users {
   user_organizations                               user_organizations[]
   user_roles                                       user_roles[]
   user_platform_roles                              user_platform_roles[]
+  user_permission_overrides                        user_permission_overrides[] @relation("UserPermissionOverrideSubject")
+  user_permission_overrides_created                user_permission_overrides[] @relation("user_permission_overrides_create_uidTousers")
+  user_permission_overrides_written                user_permission_overrides[] @relation("user_permission_overrides_write_uidTousers")
+  user_permission_overrides_revoked                user_permission_overrides[] @relation("UserPermissionOverrideRevokedBy")
+  user_sessions                                    user_sessions[]             @relation("UserSessions")
+  user_sessions_revoked                             user_sessions[]             @relation("UserSessionsRevokedBy")
+  approval_requests_requested                      approval_requests[]         @relation("ApprovalRequestRequester")
+  approval_requests_approved                       approval_requests[]         @relation("ApprovalRequestApprover")
+  approval_requests_rejected                       approval_requests[]         @relation("ApprovalRequestRejecter")
+  impersonation_sessions_actor                     impersonation_sessions[]    @relation("ImpersonationActor")
+  impersonation_sessions_target                    impersonation_sessions[]    @relation("ImpersonationTarget")
   password_reset_tokens                            password_reset_tokens[]
   audit_logs                                       audit_logs[]
   notifications                                    notifications[]
@@ -976,4 +1057,57 @@ enum enum_organizations_lifecycle_status {
 enum enum_role_scope {
   tenant
   platform
+}
+
+enum enum_permission_override_effect {
+  grant
+  deny
+}
+
+model approval_requests {
+  id                   Int            @id @default(autoincrement())
+  action               String         @db.VarChar(100)
+  organization_id      Int?
+  entity_type          String         @db.VarChar(100)
+  entity_id            Int?
+  payload_hash         String         @db.VarChar(64)
+  payload_snapshot     Json?
+  reason               String?        @db.VarChar(500)
+  requested_by_user_id Int
+  approved_by_user_id  Int?
+  rejected_by_user_id  Int?
+  status               String         @default("pending") @db.VarChar(20)
+  expires_at           DateTime       @db.Timestamptz(6)
+  resolved_at          DateTime?      @db.Timestamptz(6)
+  executed_at          DateTime?      @db.Timestamptz(6)
+  created_at           DateTime       @default(now()) @db.Timestamptz(6)
+  updated_at           DateTime       @updatedAt @db.Timestamptz(6)
+  organizations        organizations? @relation(fields: [organization_id], references: [id], onDelete: SetNull)
+  requester            users          @relation("ApprovalRequestRequester", fields: [requested_by_user_id], references: [id], onDelete: Restrict)
+  approver             users?         @relation("ApprovalRequestApprover", fields: [approved_by_user_id], references: [id], onDelete: Restrict)
+  rejecter             users?         @relation("ApprovalRequestRejecter", fields: [rejected_by_user_id], references: [id], onDelete: Restrict)
+
+  @@index([status, expires_at], map: "approval_requests_status_expires")
+  @@index([action, entity_type, entity_id], map: "approval_requests_action_entity")
+  @@index([requested_by_user_id, status], map: "approval_requests_requester")
+}
+
+model impersonation_sessions {
+  id              Int           @id @default(autoincrement())
+  actor_user_id   Int
+  target_user_id  Int
+  organization_id Int
+  reason          String        @db.VarChar(500)
+  ticket_id       String        @db.VarChar(100)
+  mfa_verified_at DateTime      @db.Timestamptz(6)
+  started_at      DateTime      @db.Timestamptz(6)
+  expires_at      DateTime      @db.Timestamptz(6)
+  ended_at        DateTime?     @db.Timestamptz(6)
+  created_at      DateTime      @default(now()) @db.Timestamptz(6)
+  actor_user      users         @relation("ImpersonationActor", fields: [actor_user_id], references: [id], onDelete: Restrict)
+  target_user     users         @relation("ImpersonationTarget", fields: [target_user_id], references: [id], onDelete: Restrict)
+  organizations   organizations @relation(fields: [organization_id], references: [id], onDelete: Cascade)
+
+  @@index([actor_user_id, ended_at, expires_at], map: "impersonation_sessions_actor_active")
+  @@index([organization_id, started_at], map: "impersonation_sessions_org")
 }

@@ -1,10 +1,18 @@
 import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
-import { recordAuditEvent } from './auditService';
+import { recordAuditEvent, withAuditOrigin, type AuditOriginContext } from './auditService';
 import { createNotification } from './notificationService';
+import { revokeAllSessionsForUser } from './sessionService';
+import {
+  assertNotSuperAdminForTenantOperation,
+  extractErrorCode,
+  lockSuperAdminInvariant,
+  lockTargetUserRow,
+  recordBlockedSuperAdminAuditEvent,
+} from './superAdminInvariant';
 
 /**
- * Membership lifecycle management (Phase 3).
+ * Membership lifecycle management (Phase 3 + WP-02 concurrency hardening).
  *
  * Single authoritative implementation of the tenant-membership invariants:
  *
@@ -22,11 +30,10 @@ import { createNotification } from './notificationService';
  *  - Primary/default sync: setting a membership primary unsets primary on the
  *    user's OTHER organizations and syncs `users.default_organization_id`,
  *    atomically in one transaction.
- *
- * Every mutation writes its audit event inside the same Prisma transaction
- * (recordAuditEvent receives the transaction client), so a mutation can never
- * succeed without its audit record. Notifications are sent AFTER the
- * transaction commits.
+ *  - Global lock order (Level 1 -> Level 2 -> Level 3): every membership
+ *    mutation acquires the Super Admin advisory lock, then tenant org lock,
+ *    then locks the target user row FOR UPDATE, preventing tenant membership
+ *    creation on any Super Administrator account.
  */
 
 const USER_NOT_FOUND = 'المستخدم غير موجود';
@@ -71,26 +78,76 @@ const mapMembership = (membership: any) => ({
 /** Minimal type accepted anywhere Prisma accepts a client/transaction client. */
 type DbClient = Parameters<Parameters<typeof prisma.$transaction>[0]>[0];
 
-/**
- * Counts the organization's active admins: users holding the `admin` role in
- * this org whose user record is active AND whose membership row in this org is
- * active. Mirrors the corrected counting logic in userRoleService.revokeRole
- * (Fix 1.1) — inactive users or inactive memberships never keep a tenant
- * administrable.
- *
- * Exported as the SINGLE AUTHORITATIVE active-admin counter: the last-admin
- * guards in membershipService, userRoleService.revokeRole (Fix 1.4) and
- * userAdminService.deactivateUser (Fix 1.5) must all share this definition —
- * counting raw user_roles rows would let a stale admin row (active user,
- * removed membership) mask the removal of the last functioning admin.
- */
-export const countActiveAdmins = async (tx: DbClient, organizationId: number): Promise<number> => {
+export const ESSENTIAL_TENANT_ADMIN_PERMISSION_CODES = [
+  'users.view',
+  'users.manage',
+  'roles.view',
+  'roles.manage',
+  'roles.create',
+  'roles.update',
+  'roles.delete',
+  'roles.assign',
+  'users.create',
+  'users.update',
+  'users.delete',
+  'permissions.assign',
+] as const;
+
+export const isEssentialTenantAdminPermission = (code: string): boolean =>
+  (ESSENTIAL_TENANT_ADMIN_PERMISSION_CODES as readonly string[]).includes(code);
+
+export const lockTenantOrganization = async (tx: DbClient, organizationId: number): Promise<void> => {
+  if (typeof (tx as any).$queryRaw !== 'function') return;
+  const rows = await tx.$queryRaw<Array<{ id: number }>>`SELECT id FROM organizations WHERE id = ${organizationId} FOR UPDATE`;
+  if (rows.length === 0) throw new ApiError(404, 'المؤسسة غير موجودة');
+};
+
+export const countActiveAdmins = async (
+  tx: DbClient,
+  organizationId: number,
+  options: { excludeUserId?: number } = {}
+): Promise<number> => {
   const adminRoleHolders = await tx.user_roles.findMany({
-    where: { organization_id: organizationId, roles: { code: 'admin', scope: 'tenant' } },
+    where: {
+      organization_id: organizationId,
+      organization_node_id: null,
+      ...(options.excludeUserId ? { user_id: { not: options.excludeUserId } } : {}),
+      roles: { code: 'admin', scope: 'tenant', is_active: true },
+    },
     select: { user_id: true },
   });
   const adminUserIds = Array.from(new Set(adminRoleHolders.map((holder) => holder.user_id)));
   if (adminUserIds.length === 0) return 0;
+  if (typeof (tx as any).user_organizations?.findMany === 'function') {
+    const activeMembers = await tx.user_organizations.findMany({
+      where: {
+        organization_id: organizationId,
+        is_active: true,
+        user_id: { in: adminUserIds },
+        users: { is_active: true },
+      },
+      select: { user_id: true },
+    });
+    const candidateIds = activeMembers.map((m) => m.user_id);
+    if (candidateIds.length === 0) return 0;
+    if (typeof (tx as any).user_permission_overrides?.findMany !== 'function') {
+      return candidateIds.length;
+    }
+    const now = new Date();
+    const deniedAdmins = await tx.user_permission_overrides.findMany({
+      where: {
+        organization_id: organizationId,
+        user_id: { in: candidateIds },
+        effect: 'deny',
+        revoked_at: null,
+        OR: [{ expires_at: null }, { expires_at: { gt: now } }],
+        permissions: { code: { in: [...ESSENTIAL_TENANT_ADMIN_PERMISSION_CODES] } },
+      },
+      select: { user_id: true },
+    });
+    const deniedUserIds = new Set(deniedAdmins.map((entry) => entry.user_id));
+    return candidateIds.filter((id) => !deniedUserIds.has(id)).length;
+  }
 
   return tx.user_organizations.count({
     where: {
@@ -118,7 +175,7 @@ const syncDefaultOrganization = async (
 
 /**
  * Returns the memberships of a user scoped to the given organization
- * (≤ 1 row today due to the @@unique constraint, but returned as an array
+ * (<= 1 row today due to the @@unique constraint, but returned as an array
  * for forward compatibility).
  */
 export const listMemberships = async (organizationId: unknown, userId: unknown) => {
@@ -148,7 +205,8 @@ export const listMemberships = async (organizationId: unknown, userId: unknown) 
 export const addMembership = async (
   organizationId: unknown,
   actorUserId: number | null | undefined,
-  targetUserId: unknown
+  targetUserId: unknown,
+  auditContext?: AuditOriginContext
 ) => {
   const parsedOrganizationId = toPositiveInteger(organizationId);
   if (!parsedOrganizationId) throw new ApiError(400, 'المؤسسة غير موجودة');
@@ -163,38 +221,87 @@ export const addMembership = async (
 
   const now = new Date();
 
-  const result = await prisma.$transaction(async (tx) => {
-    // @@unique([user_id, organization_id]) means at most one row can ever
-    // exist for this (user, org) pair — check BEFORE attempting a create.
-    const existing = await tx.user_organizations.findFirst({
-      where: { user_id: parsedTargetUserId, organization_id: parsedOrganizationId },
-      select: { id: true, is_active: true, is_primary: true },
-    });
-
-    if (existing && existing.is_active) {
-      throw new ApiError(409, 'المستخدم عضو نشط في هذه المؤسسة بالفعل');
-    }
-
-    if (existing) {
-      // Reactivation in place: the existing row (and its audit history) is
-      // preserved; no new row is ever created over an inactive one.
-      const otherActiveCount = await tx.user_organizations.count({
-        where: {
-          user_id: parsedTargetUserId,
-          organization_id: { not: parsedOrganizationId },
-          is_active: true,
-        },
+  let result;
+  try {
+    result = await prisma.$transaction(async (tx) => {
+      await lockSuperAdminInvariant(tx);
+      await lockTenantOrganization(tx, parsedOrganizationId);
+      await assertNotSuperAdminForTenantOperation(tx, parsedTargetUserId, {
+        code: 'SUPER_ADMIN_TENANT_FORBIDDEN',
+        message: 'لا يمكن منح عضوية مؤسسة لحساب المدير الأعلى للمنصة',
       });
-      // First-active-membership rule: primary state may only change here when
-      // the user has zero other active memberships.
-      const shouldBecomePrimary = otherActiveCount === 0;
 
-      const updated = await tx.user_organizations.update({
-        where: { id: existing.id },
+      // @@unique([user_id, organization_id]) means at most one row can ever
+      // exist for this (user, org) pair — check BEFORE attempting a create.
+      const existing = await tx.user_organizations.findFirst({
+        where: { user_id: parsedTargetUserId, organization_id: parsedOrganizationId },
+        select: { id: true, is_active: true, is_primary: true },
+      });
+
+      if (existing && existing.is_active) {
+        throw new ApiError(409, 'المستخدم عضو نشط في هذه المؤسسة بالفعل');
+      }
+
+      if (existing) {
+        // Reactivation in place: the existing row (and its audit history) is
+        // preserved; no new row is ever created over an inactive one.
+        const otherActiveCount = await tx.user_organizations.count({
+          where: {
+            user_id: parsedTargetUserId,
+            organization_id: { not: parsedOrganizationId },
+            is_active: true,
+          },
+        });
+        // First-active-membership rule: primary state may only change here when
+        // the user has zero other active memberships.
+        const shouldBecomePrimary = otherActiveCount === 0;
+
+        const updated = await tx.user_organizations.update({
+          where: { id: existing.id },
+          data: {
+            is_active: true,
+            is_primary: shouldBecomePrimary ? true : existing.is_primary,
+            write_date: now,
+            write_uid: actorUserId ?? null,
+          },
+          select: MEMBERSHIP_SELECT,
+        });
+
+        await recordAuditEvent(tx, {
+          organizationId: parsedOrganizationId,
+          actorUserId: actorUserId ?? null,
+          action: 'membership.granted',
+          entityType: 'user_organization',
+          entityId: updated.id,
+          metadata: withAuditOrigin({
+            userId: parsedTargetUserId,
+            reactivated: true,
+            isPrimary: updated.is_primary,
+          }, auditContext),
+        });
+
+        if (shouldBecomePrimary) {
+          await syncDefaultOrganization(tx, parsedTargetUserId, parsedOrganizationId);
+        }
+
+        return { membership: mapMembership(updated), reactivated: true };
+      }
+
+      // Fresh grant: primary only if this is the user's first active membership.
+      const firstActiveCount = await tx.user_organizations.count({
+        where: { user_id: parsedTargetUserId, is_active: true },
+      });
+      const isPrimary = firstActiveCount === 0;
+
+      const created = await tx.user_organizations.create({
         data: {
+          user_id: parsedTargetUserId,
+          organization_id: parsedOrganizationId,
+          is_primary: isPrimary,
           is_active: true,
-          is_primary: shouldBecomePrimary ? true : existing.is_primary,
+          create_date: now,
           write_date: now,
+          create_uid: actorUserId ?? null,
           write_uid: actorUserId ?? null,
         },
         select: MEMBERSHIP_SELECT,
@@ -205,60 +312,34 @@ export const addMembership = async (
         actorUserId: actorUserId ?? null,
         action: 'membership.granted',
         entityType: 'user_organization',
-        entityId: updated.id,
-        metadata: {
+        entityId: created.id,
+        metadata: withAuditOrigin({
           userId: parsedTargetUserId,
-          reactivated: true,
-          isPrimary: updated.is_primary,
-        },
+          reactivated: false,
+          isPrimary: created.is_primary,
+        }, auditContext),
       });
 
-      if (shouldBecomePrimary) {
+      if (isPrimary) {
         await syncDefaultOrganization(tx, parsedTargetUserId, parsedOrganizationId);
       }
 
-      return { membership: mapMembership(updated), reactivated: true };
+      return { membership: mapMembership(created), reactivated: false };
+    });
+  } catch (error: unknown) {
+    if (extractErrorCode(error) === 'SUPER_ADMIN_TENANT_FORBIDDEN') {
+      await recordBlockedSuperAdminAuditEvent({
+        actorUserId: actorUserId ?? null,
+        action: 'super_admin.tenant_membership_blocked',
+        entityType: 'user',
+        entityId: parsedTargetUserId,
+        targetUserId: parsedTargetUserId,
+        reason: 'SUPER_ADMIN_TENANT_FORBIDDEN',
+        operation: 'tenant.membership.add',
+      });
     }
-
-    // Fresh grant: primary only if this is the user's first active membership.
-    const firstActiveCount = await tx.user_organizations.count({
-      where: { user_id: parsedTargetUserId, is_active: true },
-    });
-    const isPrimary = firstActiveCount === 0;
-
-    const created = await tx.user_organizations.create({
-      data: {
-        user_id: parsedTargetUserId,
-        organization_id: parsedOrganizationId,
-        is_primary: isPrimary,
-        is_active: true,
-        create_date: now,
-        write_date: now,
-        create_uid: actorUserId ?? null,
-        write_uid: actorUserId ?? null,
-      },
-      select: MEMBERSHIP_SELECT,
-    });
-
-    await recordAuditEvent(tx, {
-      organizationId: parsedOrganizationId,
-      actorUserId: actorUserId ?? null,
-      action: 'membership.granted',
-      entityType: 'user_organization',
-      entityId: created.id,
-      metadata: {
-        userId: parsedTargetUserId,
-        reactivated: false,
-        isPrimary: created.is_primary,
-      },
-    });
-
-    if (isPrimary) {
-      await syncDefaultOrganization(tx, parsedTargetUserId, parsedOrganizationId);
-    }
-
-    return { membership: mapMembership(created), reactivated: false };
-  });
+    throw error;
+  }
 
   // Notification AFTER commit — never inside the transaction.
   try {
@@ -294,7 +375,8 @@ export const addMembership = async (
 export const removeMembership = async (
   organizationId: unknown,
   actorUserId: number | null | undefined,
-  membershipId: unknown
+  membershipId: unknown,
+  auditContext?: AuditOriginContext
 ) => {
   const parsedOrganizationId = toPositiveInteger(organizationId);
   if (!parsedOrganizationId) throw new ApiError(400, 'المؤسسة غير موجودة');
@@ -304,6 +386,8 @@ export const removeMembership = async (
   const now = new Date();
 
   const removed = await prisma.$transaction(async (tx) => {
+    await lockSuperAdminInvariant(tx);
+    await lockTenantOrganization(tx, parsedOrganizationId);
     const membership = await tx.user_organizations.findFirst({
       where: { id: parsedMembershipId },
       select: { id: true, user_id: true, organization_id: true, is_active: true, is_primary: true },
@@ -318,6 +402,7 @@ export const removeMembership = async (
     }
 
     const targetUserId = membership.user_id;
+    await lockTargetUserRow(tx, targetUserId);
 
     // Last-membership invariant: at least one ACTIVE membership must remain.
     const otherActiveCount = await tx.user_organizations.count({
@@ -332,11 +417,13 @@ export const removeMembership = async (
     }
 
     // Last-active-admin invariant: does the target hold the admin role here?
-    // Only a target who is THEMSELVES an active admin (admin role + active
-    // user record + this active membership) can reduce the organization's
-    // active-admin count — removing an inactive admin's membership cannot.
     const holdsAdminRole = await tx.user_roles.findFirst({
-      where: { user_id: targetUserId, organization_id: parsedOrganizationId, roles: { code: 'admin', scope: 'tenant' } },
+      where: {
+        user_id: targetUserId,
+        organization_id: parsedOrganizationId,
+        organization_node_id: null,
+        roles: { code: 'admin', scope: 'tenant', is_active: true },
+      },
       select: { id: true },
     });
     if (holdsAdminRole) {
@@ -345,10 +432,8 @@ export const removeMembership = async (
         select: { is_active: true },
       });
       if (targetUser?.is_active) {
-        const activeAdminCount = await countActiveAdmins(tx, parsedOrganizationId);
-        if (activeAdminCount <= 1) {
-          // Self-removal is covered by the same invariant: removing your own
-          // membership must never leave the org with zero active admins either.
+        const remainingAdmins = await countActiveAdmins(tx, parsedOrganizationId, { excludeUserId: targetUserId });
+        if (remainingAdmins < 1) {
           throw new ApiError(400, 'لا يمكن إزالة العضوية لأنها ستترك المؤسسة بدون مدير نشط');
         }
       }
@@ -366,11 +451,13 @@ export const removeMembership = async (
       action: 'membership.revoked',
       entityType: 'user_organization',
       entityId: updated.id,
-      metadata: {
+      metadata: withAuditOrigin({
         userId: targetUserId,
         wasPrimary: membership.is_primary,
-      },
+      }, auditContext),
     });
+
+    await revokeAllSessionsForUser(tx, targetUserId, actorUserId ?? null, 'membership_revoked');
 
     return { membership: mapMembership(updated), targetUserId };
   });
@@ -408,7 +495,8 @@ export const removeMembership = async (
 export const setPrimaryMembership = async (
   organizationId: unknown,
   actorUserId: number | null | undefined,
-  membershipId: unknown
+  membershipId: unknown,
+  auditContext?: AuditOriginContext
 ) => {
   const parsedOrganizationId = toPositiveInteger(organizationId);
   if (!parsedOrganizationId) throw new ApiError(400, 'المؤسسة غير موجودة');
@@ -418,6 +506,9 @@ export const setPrimaryMembership = async (
   const now = new Date();
 
   return prisma.$transaction(async (tx) => {
+    await lockSuperAdminInvariant(tx);
+    await lockTenantOrganization(tx, parsedOrganizationId);
+
     const membership = await tx.user_organizations.findFirst({
       where: { id: parsedMembershipId },
       select: { id: true, user_id: true, organization_id: true, is_active: true, is_primary: true },
@@ -429,6 +520,11 @@ export const setPrimaryMembership = async (
       throw new ApiError(400, 'لا يمكن تعيين عضوية غير مفعّلة كعضوية أساسية');
     }
 
+    await assertNotSuperAdminForTenantOperation(tx, membership.user_id, {
+      code: 'SUPER_ADMIN_TENANT_FORBIDDEN',
+      message: 'لا يمكن تعيين مؤسسة افتراضية لحساب المدير الأعلى للمنصة',
+    });
+
     const user = await tx.users.findUnique({
       where: { id: membership.user_id },
       select: { id: true, default_organization_id: true },
@@ -438,7 +534,6 @@ export const setPrimaryMembership = async (
     const alreadyPrimary =
       membership.is_primary && user.default_organization_id === parsedOrganizationId;
     if (alreadyPrimary) {
-      // Idempotent no-op: nothing changes, so nothing is audited.
       const current = await tx.user_organizations.findFirst({
         where: { id: membership.id },
         select: MEMBERSHIP_SELECT,
@@ -446,9 +541,6 @@ export const setPrimaryMembership = async (
       return mapMembership(current);
     }
 
-    // Unset primary on the user's OTHER organizations. A user can hold at
-    // most one membership row per organization (@@unique), so "other rows in
-    // the same org" cannot exist — updateMany keeps that future-proof.
     await tx.user_organizations.updateMany({
       where: {
         user_id: membership.user_id,
@@ -472,11 +564,11 @@ export const setPrimaryMembership = async (
       action: 'membership.primary_changed',
       entityType: 'user_organization',
       entityId: updated.id,
-      metadata: {
+      metadata: withAuditOrigin({
         userId: membership.user_id,
         from: user.default_organization_id ?? null,
         to: parsedOrganizationId,
-      },
+      }, auditContext),
     });
 
     return mapMembership(updated);

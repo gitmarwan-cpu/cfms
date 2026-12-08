@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
+import { getRlsContext, runWithRlsContext } from '../utils/rlsContext';
 
 type NotificationClient = typeof prisma | Prisma.TransactionClient;
 
@@ -48,6 +49,17 @@ export const createNotification = async (client: NotificationClient, event: Noti
       metadata: event.metadata ?? undefined,
       created_at: new Date(),
   };
+
+  if (getRlsContext()?.mode === 'platform_admin' && typeof (client as any).notifications?.createMany === 'function') {
+    // Platform-admin mode is intentionally excluded from notifications_select RLS,
+    // so Prisma create/upsert (which emit INSERT ... RETURNING) fail with 42501.
+    // createMany omits RETURNING while still enforcing notifications_insert RLS.
+    await client.notifications.createMany({
+      data: [data],
+      ...(event.idempotencyKey ? { skipDuplicates: true } : {}),
+    });
+    return;
+  }
 
   if (event.idempotencyKey) {
     await client.notifications.upsert({
@@ -131,7 +143,8 @@ const claimNextNotificationOutbox = async () => prisma.$transaction(async (tx) =
 
 export type NotificationOutboxProcessResult = 'idle' | 'delivered' | 'retry' | 'failed';
 
-export const processNextNotificationOutbox = async (): Promise<NotificationOutboxProcessResult> => {
+export const processNextNotificationOutbox = async (): Promise<NotificationOutboxProcessResult> =>
+  runWithRlsContext({ mode: 'worker_outbox' }, async () => {
   const row = await claimNextNotificationOutbox();
   if (!row) return 'idle';
 
@@ -173,7 +186,7 @@ export const processNextNotificationOutbox = async (): Promise<NotificationOutbo
     console.error(`[Notification Outbox] ${exhausted ? 'Permanently failed' : 'Delivery failed'} for ${row.idempotency_key}:`, errorMessage(error));
     return exhausted ? 'failed' : 'retry';
   }
-};
+});
 
 export const processNotificationOutboxBatch = async (limit = 25): Promise<number> => {
   let processed = 0;

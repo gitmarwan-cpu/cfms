@@ -1,6 +1,9 @@
 import { Prisma } from '@prisma/client';
 import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
+import { getRequestIpAddress } from '../utils/requestContext';
+import { normalizeClientIp } from '../utils/requestIp';
+import { getRlsContext } from '../utils/rlsContext';
 
 type AuditClient = typeof prisma | Prisma.TransactionClient;
 
@@ -10,8 +13,29 @@ export interface AuditEvent {
   action: string;
   entityType: string;
   entityId?: number | null;
+  ipAddress?: string | null;
   metadata?: Prisma.InputJsonValue | null;
 }
+
+/**
+ * Trusted server-side context for an operation initiated by platform
+ * administration. It is intentionally separate from request payload data:
+ * only platform service call paths may supply it.
+ */
+export interface AuditOriginContext {
+  origin?: 'platform';
+}
+
+/**
+ * Preserves legacy metadata for ordinary tenant callers while marking an
+ * explicitly platform-initiated event for the approved platform audit filter.
+ */
+export const withAuditOrigin = (
+  metadata: Prisma.InputJsonObject,
+  context?: AuditOriginContext
+): Prisma.InputJsonObject => (
+  context?.origin === 'platform' ? { ...metadata, source: 'platform' } : metadata
+);
 
 export interface AuditLogFilters {
   page?: string | number;
@@ -19,7 +43,51 @@ export interface AuditLogFilters {
   entityType?: string;
   entityId?: string | number;
   organizationId?: string | number;
+  action?: string;
+  search?: string;
+  dateFrom?: string;
+  dateTo?: string;
 }
+
+const applyCommonAuditFilters = (
+  where: Prisma.audit_logsWhereInput,
+  filters: AuditLogFilters
+): void => {
+  const action = typeof filters.action === 'string' ? filters.action.trim() : '';
+  if (action) {
+    where.action = { contains: action, mode: 'insensitive' };
+  }
+
+  const dateFrom = typeof filters.dateFrom === 'string' && filters.dateFrom.trim()
+    ? new Date(filters.dateFrom.trim())
+    : null;
+  const dateTo = typeof filters.dateTo === 'string' && filters.dateTo.trim()
+    ? new Date(filters.dateTo.trim())
+    : null;
+  if ((dateFrom && !Number.isNaN(dateFrom.getTime())) || (dateTo && !Number.isNaN(dateTo.getTime()))) {
+    where.created_at = {
+      ...(dateFrom && !Number.isNaN(dateFrom.getTime()) ? { gte: dateFrom } : {}),
+      ...(dateTo && !Number.isNaN(dateTo.getTime()) ? { lte: dateTo } : {}),
+    };
+  }
+
+  const search = typeof filters.search === 'string' ? filters.search.trim() : '';
+  if (search) {
+    const searchClauses: Prisma.audit_logsWhereInput[] = [
+      { action: { contains: search, mode: 'insensitive' } },
+      { entity_type: { contains: search, mode: 'insensitive' } },
+      { users: { full_name: { contains: search, mode: 'insensitive' } } },
+      { users: { email: { contains: search, mode: 'insensitive' } } },
+    ];
+    if (Array.isArray(where.AND)) {
+      where.AND.push({ OR: searchClauses });
+    } else if (where.AND) {
+      where.AND = [where.AND, { OR: searchClauses }];
+    } else {
+      where.AND = [{ OR: searchClauses }];
+    }
+  }
+};
 
 const toPositiveInteger = (value: string | number | undefined): number | null => {
   if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : null;
@@ -48,18 +116,51 @@ const sanitizeAuditMetadata = (action: string, metadata: Prisma.JsonValue | null
   return Object.fromEntries(Object.entries(metadata).filter(([key]) => !contentKeys.has(key)));
 };
 
-export const recordAuditEvent = async (client: AuditClient, event: AuditEvent): Promise<number> => {
-  const created = await client.audit_logs.create({
-    data: {
-      organization_id: event.organizationId ?? null,
-      actor_user_id: event.actorUserId ?? null,
-      action: event.action,
-      entity_type: event.entityType,
-      entity_id: event.entityId ?? null,
-      metadata: event.metadata ?? undefined,
-      created_at: new Date(),
-    },
-  });
+const isWriteOnlyAuditContext = (event: AuditEvent): boolean => {
+  const mode = getRlsContext()?.mode;
+  if (mode === 'auth_user' || mode === 'auth_anonymous' || mode === 'worker_outbox') {
+    return true;
+  }
+  if (mode === 'platform_admin') {
+    const metadataSource =
+      event.metadata && typeof event.metadata === 'object' && !Array.isArray(event.metadata)
+        ? (event.metadata as Record<string, unknown>).source
+        : undefined;
+    const isReadableByPlatformAdmin =
+      event.organizationId == null ||
+      metadataSource === 'platform' ||
+      event.action === 'organization.created' ||
+      event.action === 'organization.lifecycle.changed';
+    return !isReadableByPlatformAdmin;
+  }
+  return false;
+};
+
+export const recordAuditEvent = async (client: AuditClient, event: AuditEvent): Promise<number | null> => {
+  const ipAddress = normalizeClientIp(
+    event.ipAddress !== undefined ? event.ipAddress : getRequestIpAddress()
+  );
+  const data = {
+    organization_id: event.organizationId ?? null,
+    actor_user_id: event.actorUserId ?? null,
+    action: event.action,
+    entity_type: event.entityType,
+    entity_id: event.entityId ?? null,
+    ip_address: ipAddress,
+    metadata: event.metadata ?? undefined,
+    created_at: new Date(),
+  };
+
+  if (isWriteOnlyAuditContext(event) && typeof (client as any).audit_logs?.createMany === 'function') {
+    // Write-only RLS modes (auth_user, auth_anonymous, worker_outbox, and non-platform-marked
+    // tenant rows under platform_admin) are intentionally excluded from audit_logs_select.
+    // Prisma create() emits INSERT ... RETURNING which evaluates SELECT RLS and fails with 42501;
+    // createMany omits RETURNING while still strictly enforcing audit_logs_insert WITH CHECK.
+    await client.audit_logs.createMany({ data: [data] });
+    return null;
+  }
+
+  const created = await client.audit_logs.create({ data });
   return created.id;
 };
 
@@ -70,6 +171,7 @@ export const listAuditLogs = async (organizationId: number, filters: AuditLogFil
   const where: Prisma.audit_logsWhereInput = { organization_id: organizationId };
   if (filters.entityType) where.entity_type = filters.entityType;
   if (filters.entityId !== undefined) where.entity_id = entityId;
+  applyCommonAuditFilters(where, filters);
 
   const [rows, total] = await Promise.all([
     prisma.audit_logs.findMany({
@@ -84,6 +186,7 @@ export const listAuditLogs = async (organizationId: number, filters: AuditLogFil
         action: true,
         entity_type: true,
         entity_id: true,
+        ip_address: true,
         metadata: true,
         created_at: true,
         users: { select: { id: true, full_name: true, email: true } },
@@ -103,6 +206,7 @@ export const listAuditLogs = async (organizationId: number, filters: AuditLogFil
       action: row.action,
       entityType: row.entity_type,
       entityId: row.entity_id,
+      ipAddress: row.ip_address ?? null,
       metadata: sanitizeAuditMetadata(row.action, row.metadata),
       createdAt: row.created_at,
     })),
@@ -113,12 +217,38 @@ export const listAuditLogs = async (organizationId: number, filters: AuditLogFil
 const PLATFORM_AUDIT_METADATA_KEYS = new Set([
   'source',
   'method',
+  'result',
   'userId',
+  'targetUserId',
   'roleId',
   'roleCode',
   'previousStatus',
   'nextStatus',
+  'previousIsSuperAdmin',
+  'nextIsSuperAdmin',
+  'operation',
+  'outcome',
   'reason',
+  'fields',
+  'templateKey',
+  'category',
+  'version',
+  'updatePolicy',
+  'publishedScope',
+  'targetOrganizationIds',
+  'permissionCount',
+  'targetAction',
+  'targetEntityType',
+  'targetEntityId',
+  'requestedByUserId',
+  'approvedByUserId',
+  'expiresAt',
+  'approvalRequestId',
+  'revokedSessionsCount',
+  'wasMfaEnabled',
+  'remainingRecoveryCodes',
+  'totpDecryptionUnavailable',
+  'provider',
 ]);
 
 const sanitizePlatformAuditMetadata = (metadata: Prisma.JsonValue | null) => {
@@ -150,6 +280,7 @@ export const listPlatformAuditLogs = async (filters: AuditLogFilters = {}) => {
 
   if (filters.entityType) where.entity_type = filters.entityType;
   if (filters.entityId !== undefined) where.entity_id = entityId;
+  applyCommonAuditFilters(where, filters);
 
   const [rows, total] = await Promise.all([
     prisma.audit_logs.findMany({
@@ -164,6 +295,7 @@ export const listPlatformAuditLogs = async (filters: AuditLogFilters = {}) => {
         action: true,
         entity_type: true,
         entity_id: true,
+        ip_address: true,
         metadata: true,
         created_at: true,
         users: { select: { id: true, full_name: true, email: true } },
@@ -183,6 +315,7 @@ export const listPlatformAuditLogs = async (filters: AuditLogFilters = {}) => {
       action: row.action,
       entityType: row.entity_type,
       entityId: row.entity_id,
+      ipAddress: row.ip_address ?? null,
       metadata: sanitizePlatformAuditMetadata(row.metadata),
       createdAt: row.created_at,
     })),

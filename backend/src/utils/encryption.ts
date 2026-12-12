@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import ApiError from './ApiError';
 
 const ALGORITHM = 'aes-256-gcm';
@@ -15,15 +16,45 @@ export class DecryptionError extends Error {
   }
 }
 
+export class EncryptionKeyError extends ApiError {
+  code: 'KEY_MISSING' | 'KEY_INVALID';
+  constructor(message: string, code: 'KEY_MISSING' | 'KEY_INVALID') {
+    super(500, message);
+    this.name = 'EncryptionKeyError';
+    this.code = code;
+  }
+}
+
+const readConfiguredKeyInput = (): string => {
+  const directEnv = (process.env.SETTINGS_ENCRYPTION_KEY ?? '').trim();
+  if (directEnv) {
+    return directEnv;
+  }
+
+  const keyFilePath = (process.env.SETTINGS_ENCRYPTION_KEY_FILE ?? '').trim();
+  if (!keyFilePath) {
+    return '';
+  }
+
+  try {
+    return fs.readFileSync(keyFilePath, 'utf8').trim();
+  } catch {
+    return '';
+  }
+};
+
 /**
  * Validates and resolves the 32-byte (256-bit) encryption key on demand.
  * The application boot does not depend on this key unless an operation
  * explicitly encrypts or decrypts stored platform secrets.
  */
 export const resolveEncryptionKey = (explicitKey?: string): Buffer => {
-  const rawKey = (explicitKey ?? process.env.SETTINGS_ENCRYPTION_KEY ?? '').trim();
+  const rawKey = explicitKey !== undefined ? explicitKey.trim() : readConfiguredKeyInput();
   if (!rawKey) {
-    throw new ApiError(500, 'لم يتم ضبط مفتاح تشفير الإعدادات على الخادم (SETTINGS_ENCRYPTION_KEY is required)');
+    throw new EncryptionKeyError(
+      'لم يتم ضبط مفتاح تشفير الإعدادات على الخادم (SETTINGS_ENCRYPTION_KEY is required)',
+      'KEY_MISSING'
+    );
   }
 
   // 1. Try 64-character hexadecimal representation (32 bytes)
@@ -46,7 +77,10 @@ export const resolveEncryptionKey = (explicitKey?: string): Buffer => {
     // Ignore base64 parse failure, will throw below
   }
 
-  throw new ApiError(500, 'مفتاح تشفير الإعدادات غير صالح: يجب أن يكون 32 بايت (256-bit) بصيغة hex من 64 خانة');
+  throw new EncryptionKeyError(
+    'مفتاح تشفير الإعدادات غير صالح: يجب أن يكون 32 بايت (256-bit) بصيغة hex من 64 خانة',
+    'KEY_INVALID'
+  );
 };
 
 /**

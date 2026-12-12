@@ -32,3 +32,20 @@ export const updateEmailSettingsValidation = [
     .isString()
     .withMessage('كلمة المرور يجب أن تكون نصاً'),
 ];
+
+export const initializeEncryptionKeyValidation = [
+  body().custom((value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error('بيانات طلب تهيئة مفتاح التشفير غير صالحة');
+    }
+    const keys = Object.keys(value);
+    if (keys.some((key) => key !== 'confirmInitialize')) {
+      throw new Error('لا يُسمح بإرسال مفاتيح أو حقول إضافية في طلب تهيئة مفتاح التشفير');
+    }
+    return true;
+  }),
+  body('confirmInitialize')
+    .isBoolean({ strict: true })
+    .custom((value) => value === true)
+    .withMessage('يجب تأكيد فهم مخاطر تهيئة مفتاح التشفير للمتابعة'),
+];

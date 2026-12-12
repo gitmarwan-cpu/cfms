@@ -48,6 +48,14 @@ const testEmailRateLimiter = rateLimit({
   message: { success: false, message: 'محاولات إرسال بريد تجريبي كثيرة جداً، الرجاء المحاولة لاحقاً بعد 15 دقيقة' },
 });
 
+const encryptionKeyRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'محاولات تهيئة مفتاح التشفير كثيرة جداً، الرجاء المحاولة لاحقاً بعد 15 دقيقة' },
+});
+
 export {
   loginRateLimiter,
   forgotPasswordRateLimiter,
@@ -55,4 +63,5 @@ export {
   trackComplaintRateLimiter,
   submitComplaintRateLimiter,
   testEmailRateLimiter,
+  encryptionKeyRateLimiter,
 };

@@ -1,10 +1,10 @@
 'use strict';
 
 const { Prisma } = require('@prisma/client');
-const { parseTestDatabaseUrl } = require('../src/config/testDatabaseUrl');
+const { parseTestDatabaseUrl, getRequiredTestDatabaseTarget } = require('../src/config/testDatabaseUrl');
 
-// Explicit allowlist from the reviewed PostgreSQL baseline. This module only
-// verifies an injected application client; it does not own cleanup clients.
+// Explicit allowlist from the reviewed active PostgreSQL schema. This module only
+// verifies an injected client; it never resets or mutates databases.
 const TEST_TABLES = [
   'audit_logs',
   'notifications',
@@ -22,7 +22,10 @@ const TEST_TABLES = [
   'permissions',
   'role_permissions',
   'user_roles',
+  'user_permission_overrides',
+  'user_sessions',
   'user_platform_roles',
+  'platform_settings',
   'password_reset_tokens',
   'user_organizations',
   'workflow_definitions',
@@ -36,9 +39,11 @@ const TEST_TABLES = [
   'sla_rules',
   'complaint_escalation_events',
   'complaint_sla_history',
+  'approval_requests',
+  'impersonation_sessions',
 ];
 
-const getTestDatabase = () => parseTestDatabaseUrl();
+const getTestDatabase = () => getRequiredTestDatabaseTarget(process.env);
 
 const assertTestMode = () => {
   if (process.env.NODE_ENV !== 'test') {
@@ -55,17 +60,30 @@ const requireClient = (client) => {
 
 const verifyCurrentDatabase = async (client) => {
   assertTestMode();
+  const isolatedCloneMode = process.env.CFMS_TEST_ISOLATED_CLONE === 'true';
+  if (process.env.CFMS_TEST_INTEGRATION === 'true' && !isolatedCloneMode) {
+    throw new Error('PostgreSQL integration tests must run through the isolated clone runner');
+  }
+  const target = isolatedCloneMode
+    ? getRequiredTestDatabaseTarget(process.env)
+    : parseTestDatabaseUrl();
   const testClient = requireClient(client);
-  const target = getTestDatabase();
   const { databaseName } = target;
-  if (databaseName !== 'cfms_test') {
+  if (process.env.CFMS_TEST_ISOLATED_CLONE !== 'true' && databaseName !== 'cfms_test') {
     throw new Error('Jest requires the dedicated PostgreSQL database cfms_test');
   }
 
   const [row] = await testClient.$queryRaw`SELECT current_database() AS database_name, inet_server_port() AS server_port`;
 
-  if (!row || row.database_name !== databaseName || Number(row.server_port) !== target.port) {
+  if (!row || row.database_name !== databaseName) {
     throw new Error('Connected PostgreSQL database does not match CFMS_TEST_DATABASE_URL');
+  }
+  // Note: Inside containerized port-forwarded setups (host 55432 -> container 5432),
+  // inet_server_port() reports the container-internal PostgreSQL port (5432), whereas
+  // shared local PostgreSQL runs directly on target.port. In isolated clone mode we
+  // also verify the isolated container marker explicitly.
+  if (process.env.CFMS_TEST_ISOLATED_CLONE !== 'true' && Number(row.server_port) !== target.port) {
+    throw new Error('Connected PostgreSQL server port does not match CFMS_TEST_DATABASE_URL');
   }
 
   return row.database_name;
@@ -73,7 +91,7 @@ const verifyCurrentDatabase = async (client) => {
 
 const verifyTestSchema = async (client) => {
   const testClient = requireClient(client);
-  await verifyCurrentDatabase(testClient);
+  const databaseName = await verifyCurrentDatabase(testClient);
 
   const tables = await testClient.$queryRaw`
     SELECT table_name
@@ -97,11 +115,11 @@ const verifyTestSchema = async (client) => {
     if (columns.length !== 1) missing.push('complainants.relationship_item_id');
     throw new Error(
       `Test database schema is not prepared. Missing: ${missing.join(', ')}. `
-      + 'Prepare cfms_test separately; Jest will not run Prisma migrations automatically.'
+      + 'Prepare cfms_test or an isolated template separately; Jest will not run Prisma migrations automatically.'
     );
   }
 
-  return { databaseName: 'cfms_test', tables: TEST_TABLES };
+  return { databaseName, tables: TEST_TABLES };
 };
 
 const closeTestDatabase = async (client) => {

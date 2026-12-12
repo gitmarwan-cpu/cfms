@@ -78,7 +78,15 @@ export default function PlatformEmailSettingsPage() {
       const updated = await updateEmailSettings(payload);
       setSettings(updated);
       setPassword('');
-      setSaveSuccess('تم حفظ إعدادات البريد الإلكتروني بنجاح وتحديث خادم الإرسال.');
+      if (updated.status === 'error') {
+        setSaveError(
+          updated.errorDetail === 'key_missing'
+            ? 'تم حفظ البيانات العامة، لكن تعذر فك تشفير كلمة المرور لأن مفتاح التشفير (SETTINGS_ENCRYPTION_KEY) غير مضبوط على الخادم الخلفي.'
+            : 'تم حفظ البيانات العامة، لكن كلمة المرور المحفوظة لا تزال غير قابلة لفك التشفير. يرجى إعادة إدخال كلمة المرور وحفظها.'
+        );
+      } else {
+        setSaveSuccess('تم حفظ إعدادات البريد الإلكتروني بنجاح وتحديث خادم الإرسال.');
+      }
     } catch (err) {
       const apiErr = err as ApiClientError;
       setSaveError(apiErr.message || 'فشل حفظ الإعدادات، يرجى التحقق من الحقول والمحاولة مجدداً.');
@@ -161,6 +169,11 @@ export default function PlatformEmailSettingsPage() {
                 </div>
               </div>
               <div className="card__body">
+                {settings.errorDetail === 'key_missing' && (
+                  <div className="alert alert-danger" style={{ marginBottom: '16px' }}>
+                    <strong>تنبيه إعدادي:</strong> مفتاح تشفير الإعدادات (<code>SETTINGS_ENCRYPTION_KEY</code>) غير مضبوط أو غير صالح على الخادم الخلفي (Backend). يجب تهيئة مفتاح التشفير في إعدادات البيئة الخاصة بالخادم قبل التمكن من فك تشفير كلمة المرور المحفوظة أو حفظ كلمة مرور جديدة.
+                  </div>
+                )}
                 {settings.errorDetail === 'decryption_failed' && (
                   <div className="alert alert-danger" style={{ marginBottom: '16px' }}>
                     <strong>تنبيه أمني:</strong> فشل فك تشفير كلمة المرور المحفوظة في قاعدة البيانات (اختلاف مفتاح التشفير أو تلف السر). لا يتم التراجع عن هذا الخطأ بالعودة إلى المتغيرات البيئية؛ يرجى إعادة إدخال كلمة المرور وحفظها.
@@ -349,7 +362,7 @@ export default function PlatformEmailSettingsPage() {
                   type="button"
                   className="btn btn-outline"
                   onClick={handleSendTest}
-                  disabled={testing || saving || !settings.hasPassword}
+                  disabled={testing || saving || !settings.hasPassword || settings.status === 'error'}
                   style={{ display: 'flex', alignItems: 'center', gap: '8px' }}
                 >
                   <Send size={16} />

@@ -1,12 +1,13 @@
 import { Prisma, enum_organizations_lifecycle_status } from '@prisma/client';
 import prisma from '../prisma/client';
-import { withExplicitRlsTransaction } from '../prisma/rlsTransaction';
+import { withExplicitRlsTransaction, type TransactionClient } from '../prisma/rlsTransaction';
 import { getRlsContext, isInsideRlsTransaction } from '../utils/rlsContext';
 import ApiError from '../utils/ApiError';
 import { getEffectivePlatformPermissions } from './rbacService';
 import { recordAuditEvent } from './auditService';
 import { consumeApprovedRequest } from './approvalService';
 import { lockTenantOrganization } from './membershipService';
+import { PostgresEmailOutboxRepository } from './postgresEmailOutboxRepository';
 
 export type OrganizationId = string | number;
 export type LifecycleStatus = enum_organizations_lifecycle_status;
@@ -159,6 +160,21 @@ export const transitionTenantLifecycle = async (
         reason: normalizedReason,
       },
     });
+
+    if (
+      (nextStatus === 'deactivated' || nextStatus === 'archived') &&
+      typeof (tx as any).$queryRaw === 'function' &&
+      isInsideRlsTransaction() &&
+      getRlsContext()?.mode === 'platform_admin'
+    ) {
+      const outboxRepo = new PostgresEmailOutboxRepository(tx as TransactionClient);
+      await outboxRepo.offboardOrganizationEmailData({
+        organizationId: organization.id,
+        mode: nextStatus === 'archived' ? 'cancel_and_purge_pii' : 'cancel_only',
+        actorUserId: parsedActorUserId,
+        now: changedAt,
+      });
+    }
 
     return updated;
   };

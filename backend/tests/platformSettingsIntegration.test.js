@@ -145,6 +145,7 @@ describe('Platform Email Settings HTTP Integration Tests (Isolated Express Pipel
 
   beforeEach(() => {
     jest.clearAllMocks();
+    process.env.SETTINGS_ENCRYPTION_KEY = TEST_HEX_KEY;
 
     consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
     consoleWarnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
@@ -857,6 +858,134 @@ describe('Platform Email Settings HTTP Integration Tests (Isolated Express Pipel
 
       expect(res403.status).toBe(403);
       expect(res403.text).not.toContain('SecretInForbiddenRequest_ShouldNotLeak!');
+    });
+  });
+
+  // =========================================================================
+  // Scenario 8: Missing key & decryption failure API contract
+  // =========================================================================
+  describe('Scenario 8 — Encryption Key & Decryption Error Handling Contract', () => {
+    beforeEach(() => {
+      if (typeof testEmailRateLimiter.resetKey === 'function') {
+        testEmailRateLimiter.resetKey('::ffff:127.0.0.1');
+        testEmailRateLimiter.resetKey('127.0.0.1');
+        testEmailRateLimiter.resetKey('::1');
+      }
+    });
+
+    it('returns errorDetail="key_missing" on GET and HTTP 500 on POST /test when SETTINGS_ENCRYPTION_KEY is missing', async () => {
+      const secret = 'StoredSmtpPassword_ShouldNeverLeak!';
+      const encrypted = encryptSecret(secret);
+      storedDbRow = {
+        id: 501,
+        category: 'email',
+        settings: {
+          host: 'smtp.example.com',
+          port: 587,
+          secure: false,
+          username: 'admin@example.com',
+          senderEmail: 'admin@example.com',
+          senderName: 'CFMS',
+        },
+        encrypted_secrets: encrypted,
+        created_at: new Date(),
+        updated_at: new Date(),
+      };
+
+      delete process.env.SETTINGS_ENCRYPTION_KEY;
+
+      const getRes = await request(app)
+        .get('/api/platform/settings/email')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(getRes.status).toBe(200);
+      expect(getRes.body.data).toMatchObject({
+        source: 'database',
+        status: 'error',
+        errorDetail: 'key_missing',
+        hasPassword: true,
+      });
+      expect(getRes.text).not.toContain(secret);
+      expect(getRes.text).not.toContain(encrypted);
+
+      const testRes = await request(app)
+        .post('/api/platform/settings/email/test')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(testRes.status).toBe(500);
+      expect(testRes.body.success).toBe(false);
+      expect(testRes.body.message).toContain('SETTINGS_ENCRYPTION_KEY');
+      expect(testRes.text).not.toContain(secret);
+      expect(testRes.text).not.toContain(encrypted);
+      expect(mockSendMail).not.toHaveBeenCalled();
+    });
+
+    it('returns errorDetail="decryption_failed" on GET and HTTP 503 on POST /test when encrypted with a different valid key', async () => {
+      const secret = 'StoredSmtpPassword_WrongKeyTest!';
+      const encrypted = encryptSecret(secret);
+      storedDbRow = {
+        id: 502,
+        category: 'email',
+        settings: {
+          host: 'smtp.example.com',
+          port: 587,
+          secure: false,
+          username: 'admin@example.com',
+          senderEmail: 'admin@example.com',
+          senderName: 'CFMS',
+        },
+        encrypted_secrets: encrypted,
+        created_at: new Date(),
+        updated_at: new Date(),
+      };
+
+      const wrongKey = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
+      process.env.SETTINGS_ENCRYPTION_KEY = wrongKey;
+
+      const getRes = await request(app)
+        .get('/api/platform/settings/email')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(getRes.status).toBe(200);
+      expect(getRes.body.data).toMatchObject({
+        source: 'database',
+        status: 'error',
+        errorDetail: 'decryption_failed',
+        hasPassword: true,
+      });
+      expect(getRes.text).not.toContain(secret);
+      expect(getRes.text).not.toContain(wrongKey);
+
+      const putRes = await request(app)
+        .put('/api/platform/settings/email')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({
+          host: 'smtp.updated.com',
+          port: 587,
+          secure: false,
+          username: 'admin@example.com',
+          senderEmail: 'admin@example.com',
+          password: '',
+        });
+
+      expect(putRes.status).toBe(200);
+      expect(putRes.body.data).toMatchObject({
+        status: 'error',
+        errorDetail: 'decryption_failed',
+        hasPassword: true,
+      });
+
+      const testRes = await request(app)
+        .post('/api/platform/settings/email/test')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(testRes.status).toBe(503);
+      expect(testRes.body.success).toBe(false);
+      expect(testRes.body.message).toContain('فشل فك تشفير البيانات المحفوظة');
+      expect(testRes.text).not.toContain(secret);
+      expect(testRes.text).not.toContain(encrypted);
+      expect(testRes.text).not.toContain(wrongKey);
+      expect(mockSendMail).not.toHaveBeenCalled();
     });
   });
 });

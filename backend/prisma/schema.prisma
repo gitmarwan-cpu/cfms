@@ -585,6 +585,8 @@ model organizations {
   complaint_escalation_events_assigned complaint_escalation_events[] @relation("EscalationAssignedOrganization")
   complaint_sla_history                complaint_sla_history[]
   notification_outbox                 notification_outbox[]
+  email_outbox                        email_outbox[]
+  email_suppressions                  email_suppressions[]
   complaint_feedback                  complaint_feedback[]
   complaint_communication_outcomes    complaint_communication_outcomes[]
 
@@ -919,6 +921,7 @@ model users {
   audit_logs                                       audit_logs[]
   notifications                                    notifications[]
   notification_outbox                              notification_outbox[]
+  email_outbox                                     email_outbox[]
   complaint_escalation_events                      complaint_escalation_events[]
   complaint_escalation_events_assigned             complaint_escalation_events[] @relation("EscalationAssignedUser")
   complaint_sla_history                             complaint_sla_history[] @relation("ComplaintSlaHistoryActor")
@@ -997,6 +1000,97 @@ model workflow_transitions {
 
   @@unique([workflow_definition_id, code], map: "workflow_transitions_definition_code_unique")
   @@index([workflow_definition_id], map: "workflow_transitions_workflow_definition_id")
+}
+
+/// Phase 3A PostgreSQL Email Outbox (separate from internal `notification_outbox`).
+/// Intentional raw-SQL-only DB objects managed by forward migrations:
+/// - `scope_org_key` STORED generated column + `email_outbox_idempotency_uq`
+/// - `CHECK` constraints (scope/org, tenant category, lease invariant, forbidden payload keys)
+/// - Partial indexes (`email_outbox_claim_idx`, `email_outbox_lease_idx`, `email_outbox_purge_idx`)
+/// - Lifecycle/immutability trigger `cfms_guard_email_outbox_lifecycle`
+/// - `email_outbox_masked` view (`security_invoker = true`) and RLS policies
+model email_outbox {
+  id                  String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  scope               String    @db.VarChar(20)
+  message_class       String    @db.VarChar(20)
+  organization_id     Int?
+  category            String?   @db.VarChar(60)
+  recipient_type      String    @default("user") @db.VarChar(20)
+  recipient_user_id   Int?
+  recipient_email     String?   @db.VarChar(254)
+  recipient_domain    String?   @db.VarChar(253)
+  recipient_email_hash String   @db.Char(64)
+  hash_key_version    Int       @default(1)
+  event_type          String    @db.VarChar(100)
+  entity_id           String?   @db.VarChar(64)
+  idempotency_key     String    @db.VarChar(200)
+  payload_fingerprint String    @db.Char(64)
+  template_key        String    @db.VarChar(100)
+  payload_variables   Json      @default("{}")
+  language            String?   @db.VarChar(5)
+  timezone            String?   @db.VarChar(64)
+  status              String    @default("pending") @db.VarChar(30)
+  attempts            Int       @default(0)
+  max_attempts        Int       @default(5)
+  next_attempt_at     DateTime  @default(now()) @db.Timestamptz(6)
+  expires_at          DateTime  @db.Timestamptz(6)
+  lease_owner         String?   @db.Uuid
+  worker_id           String?   @db.VarChar(128)
+  lease_expires_at    DateTime? @db.Timestamptz(6)
+  last_error_code     String?   @db.VarChar(64)
+  reason_code         String?   @db.VarChar(64)
+  provider_message_id String?   @db.VarChar(255)
+  admin_alert         Boolean   @default(false)
+  pii_purged_at       DateTime? @db.Timestamptz(6)
+  created_at          DateTime  @default(now()) @db.Timestamptz(6)
+  updated_at          DateTime  @default(now()) @db.Timestamptz(6)
+
+  organizations       organizations?        @relation(fields: [organization_id], references: [id], onDelete: Restrict)
+  recipient_user      users?                @relation(fields: [recipient_user_id], references: [id], onDelete: SetNull)
+  suppressions        email_suppressions[]
+  bounce_event        email_bounce_events?
+
+  @@index([organization_id, status, created_at], map: "email_outbox_org_status_idx")
+}
+
+/// Persistent email suppressions (platform-scoped hard bounces / tenant-scoped opt-outs).
+/// Intentional raw-SQL-only objects: `scope_org_key` generated column, partial unique index, RLS.
+model email_suppressions {
+  id                   String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  scope                String        @db.VarChar(20)
+  organization_id      Int?
+  recipient_email_hash String        @db.Char(64)
+  hash_key_version     Int           @default(1)
+  message_class        String        @default("notification") @db.VarChar(20)
+  suppression_type     String        @db.VarChar(30)
+  reason_code          String        @db.VarChar(64)
+  admin_alert          Boolean       @default(false)
+  source_outbox_id     String?       @db.Uuid
+  active                 Boolean       @default(true)
+  logical_suppression_id String?       @db.Uuid
+  expires_at             DateTime?     @db.Timestamptz(6)
+  created_at           DateTime      @default(now()) @db.Timestamptz(6)
+  updated_at           DateTime      @default(now()) @db.Timestamptz(6)
+
+  organizations        organizations? @relation(fields: [organization_id], references: [id], onDelete: Restrict)
+  source_outbox        email_outbox?  @relation(fields: [source_outbox_id], references: [id], onDelete: SetNull)
+
+  @@index([recipient_email_hash, hash_key_version, active], map: "email_suppressions_hash_idx")
+}
+
+/// Confirmed permanent bounce evidence deduped strictly 1:1 per source_outbox_id.
+model email_bounce_events {
+  id                   String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  source_outbox_id     String       @unique @db.Uuid
+  recipient_email_hash String       @db.Char(64)
+  hash_key_version     Int          @default(1)
+  smtp_code            String       @db.VarChar(16)
+  reason_code          String       @db.VarChar(64)
+  occurred_at          DateTime     @default(now()) @db.Timestamptz(6)
+
+  source_outbox        email_outbox @relation(fields: [source_outbox_id], references: [id], onDelete: Cascade)
+
+  @@index([recipient_email_hash, occurred_at], map: "email_bounce_events_hash_time_idx")
 }
 
 /// Legacy/stale enum used only by the ignored PascalCase `Complaint` artifact.

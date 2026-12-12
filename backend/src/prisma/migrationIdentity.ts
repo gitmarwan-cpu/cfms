@@ -1,11 +1,16 @@
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { Prisma, PrismaClient } from '@prisma/client';
+import { ISOLATED_TEST_RUN_DB_PATTERN } from '../config/testDatabaseUrl';
 
 export const MIGRATION_ROLE = 'cfms_schema_owner';
 export const MIGRATION_DATABASE = 'cfms_db';
 export const TEST_MIGRATION_DATABASE = 'cfms_test';
 export const TEST_MIGRATION_DATABASE_ENV = 'CFMS_TEST_MIGRATION_DATABASE_URL';
+export const ISOLATED_TEMPLATE_MIGRATION_DATABASE_ENV = 'CFMS_TEST_TEMPLATE_MIGRATION_DATABASE_URL';
+export const ISOLATED_CLONE_MIGRATION_DATABASE_ENV = 'CFMS_TEST_CLONE_MIGRATION_DATABASE_URL';
+export const ISOLATED_TEMPLATE_DATABASE_PATTERN = /^cfms_test_template_[a-z0-9_]{8,40}$/;
 export const TEST_MIGRATION_PORT = 5432;
+export const DEFAULT_ISOLATED_MIGRATION_PORT = 55432;
 
 const TEST_MIGRATION_HOSTS = new Set(['localhost', '127.0.0.1', '::1']);
 
@@ -224,18 +229,26 @@ export type RunMigrationsOptions = {
   environment?: Environment;
   verifyIdentity?: (databaseUrl: string) => Promise<void>;
   runCommand?: MigrationRunner;
+  configPath?: string;
+  expectedDatabaseName?: string;
 };
 
 const runPrismaMigrations = ({
   databaseUrl,
   environment,
   runCommand,
+  configPath,
 }: {
   databaseUrl: string;
   environment: Environment;
   runCommand: MigrationRunner;
+  configPath?: string;
 }): void => {
-  const result = runCommand(process.execPath, [PRISMA_CLI_ENTRY, 'migrate', 'deploy'], {
+  const args = [PRISMA_CLI_ENTRY, 'migrate', 'deploy'];
+  if (configPath) {
+    args.push('--config', configPath);
+  }
+  const result = runCommand(process.execPath, args, {
     env: { ...environment, DATABASE_URL: databaseUrl },
     stdio: 'inherit',
   });
@@ -273,4 +286,258 @@ export const runTestMigrationsWithIdentity = async ({
   await verifyIdentity(migrationUrl);
 
   runPrismaMigrations({ databaseUrl: migrationUrl, environment, runCommand });
+};
+
+export type IsolatedClusterSafetyRow = {
+  shared_db_exists: boolean;
+  odoo_role_exists: boolean;
+};
+
+const getRequiredIsolatedMigrationDatabaseUrl = ({
+  envVarName,
+  pattern,
+  targetPatternHint,
+  kindLabel,
+  environment = process.env,
+}: {
+  envVarName: string;
+  pattern: RegExp;
+  targetPatternHint: string;
+  kindLabel: string;
+  environment?: Environment;
+}): string => {
+  const migrationUrl = environment[envVarName]?.trim();
+  if (!migrationUrl) {
+    throw new Error(`${envVarName} is required for isolated ${kindLabel} migrations`);
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(migrationUrl);
+  } catch {
+    throw new Error(`${envVarName} must be a valid isolated PostgreSQL URL`);
+  }
+
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const allowedHost = TEST_MIGRATION_HOSTS.has(hostname)
+    || (environment.CI === 'true' && hostname === environment.CFMS_CI_POSTGRES_HOST?.trim().toLowerCase());
+  if (!['postgres:', 'postgresql:'].includes(parsed.protocol) || !allowedHost) {
+    throw new Error(`${envVarName} must target an approved local or CI isolated PostgreSQL host`);
+  }
+
+  const databaseName = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
+  if (!pattern.test(databaseName)) {
+    throw new Error(
+      `${envVarName} must target a ${targetPatternHint} database (never cfms_db or cfms_test)`
+    );
+  }
+
+  const expectedPort = environment.CFMS_TEST_CONTAINER_PORT?.trim()
+    ? Number(environment.CFMS_TEST_CONTAINER_PORT.trim())
+    : DEFAULT_ISOLATED_MIGRATION_PORT;
+  const port = parsed.port ? Number(parsed.port) : 5432;
+  if (!Number.isInteger(expectedPort) || port !== expectedPort) {
+    throw new Error(`${envVarName} must use isolated PostgreSQL port ${expectedPort}`);
+  }
+  if (port === TEST_MIGRATION_PORT && environment.CFMS_ALLOW_ISOLATED_PORT_5432 !== 'true') {
+    throw new Error(`Refusing shared PostgreSQL port ${TEST_MIGRATION_PORT} for isolated ${kindLabel} migration`);
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error(`${envVarName} must not contain connection target overrides`);
+  }
+
+  return migrationUrl;
+};
+
+export const getRequiredIsolatedTemplateMigrationDatabaseUrl = (
+  environment: Environment = process.env
+): string =>
+  getRequiredIsolatedMigrationDatabaseUrl({
+    envVarName: ISOLATED_TEMPLATE_MIGRATION_DATABASE_ENV,
+    pattern: ISOLATED_TEMPLATE_DATABASE_PATTERN,
+    targetPatternHint: 'cfms_test_template_*',
+    kindLabel: 'template',
+    environment,
+  });
+
+export const getRequiredIsolatedCloneMigrationDatabaseUrl = (
+  environment: Environment = process.env
+): string =>
+  getRequiredIsolatedMigrationDatabaseUrl({
+    envVarName: ISOLATED_CLONE_MIGRATION_DATABASE_ENV,
+    pattern: ISOLATED_TEST_RUN_DB_PATTERN,
+    targetPatternHint: 'cfms_test_run_*',
+    kindLabel: 'clone',
+    environment,
+  });
+
+const assertIsolatedDatabaseMigrationIdentity = ({
+  identity,
+  expectedDatabase,
+  pattern,
+  kindLabel,
+  safety,
+}: {
+  identity: MigrationRoleIdentity;
+  expectedDatabase: string;
+  pattern: RegExp;
+  kindLabel: string;
+  safety?: IsolatedClusterSafetyRow;
+}): void => {
+  if (!pattern.test(expectedDatabase)) {
+    throw new Error(`Isolated ${kindLabel} database name is invalid: ${expectedDatabase}`);
+  }
+  assertMigrationDatabaseIdentity(identity, MIGRATION_ROLE, expectedDatabase);
+  if (safety) {
+    if (safety.shared_db_exists !== false) {
+      throw new Error(`Refusing isolated ${kindLabel} migration: shared cfms_db, cfms_test, or Odoo database exists on cluster`);
+    }
+    if (safety.odoo_role_exists !== false) {
+      throw new Error(`Refusing isolated ${kindLabel} migration: Odoo role exists on cluster`);
+    }
+  }
+};
+
+export const assertIsolatedTemplateMigrationIdentity = (
+  identity: MigrationRoleIdentity,
+  expectedDatabase: string,
+  safety?: IsolatedClusterSafetyRow
+): void =>
+  assertIsolatedDatabaseMigrationIdentity({
+    identity,
+    expectedDatabase,
+    pattern: ISOLATED_TEMPLATE_DATABASE_PATTERN,
+    kindLabel: 'template',
+    safety,
+  });
+
+export const assertIsolatedCloneMigrationIdentity = (
+  identity: MigrationRoleIdentity,
+  expectedDatabase: string,
+  safety?: IsolatedClusterSafetyRow
+): void =>
+  assertIsolatedDatabaseMigrationIdentity({
+    identity,
+    expectedDatabase,
+    pattern: ISOLATED_TEST_RUN_DB_PATTERN,
+    kindLabel: 'clone',
+    safety,
+  });
+
+const verifyIsolatedDatabaseMigrationIdentity = async ({
+  databaseUrl,
+  clientFactory = defaultMigrationIdentityClientFactory,
+  expectedDatabaseName,
+  pattern,
+  kindLabel,
+}: {
+  databaseUrl: string;
+  clientFactory?: MigrationIdentityClientFactory;
+  expectedDatabaseName?: string;
+  pattern: RegExp;
+  kindLabel: string;
+}): Promise<void> => {
+  const urlDatabaseName = decodeURIComponent(new URL(databaseUrl).pathname.replace(/^\/+/, ''));
+  const expectedDatabase = expectedDatabaseName ?? urlDatabaseName;
+  if (expectedDatabaseName !== undefined && urlDatabaseName !== expectedDatabaseName) {
+    throw new Error(
+      `Isolated ${kindLabel} database URL targets '${urlDatabaseName}', expected '${expectedDatabaseName}'`
+    );
+  }
+  const client = clientFactory(databaseUrl);
+  try {
+    const rows = await client.$queryRaw<(TestMigrationIdentity & IsolatedClusterSafetyRow)[]>(Prisma.sql`
+      SELECT
+        current_database() AS database_name,
+        session_user AS session_user,
+        current_user AS runtime_user,
+        r.rolsuper AS is_superuser,
+        r.rolcreatedb AS can_create_database,
+        r.rolcreaterole AS can_create_role,
+        r.rolreplication AS is_replication,
+        r.rolbypassrls AS bypasses_rls,
+        r.rolinherit AS inherits_roles,
+        EXISTS (
+          SELECT 1
+          FROM pg_auth_members membership
+          WHERE membership.member = r.oid
+        ) AS has_role_membership,
+        EXISTS (
+          SELECT 1 FROM pg_database d
+          WHERE d.datname IN ('cfms_db', 'cfms_test') OR d.datname LIKE 'odoo%'
+        ) AS shared_db_exists,
+        EXISTS (
+          SELECT 1 FROM pg_roles p
+          WHERE p.rolname LIKE 'odoo%'
+        ) AS odoo_role_exists
+      FROM pg_roles r
+      WHERE r.rolname = current_user
+    `);
+    const identity = rows[0];
+    if (!identity) {
+      throw new Error(`Could not verify the isolated PostgreSQL ${kindLabel} migration connection identity`);
+    }
+    assertIsolatedDatabaseMigrationIdentity({
+      identity,
+      expectedDatabase,
+      pattern,
+      kindLabel,
+      safety: identity,
+    });
+  } finally {
+    await client.$disconnect();
+  }
+};
+
+export const verifyIsolatedTemplateMigrationIdentity = async (
+  databaseUrl: string,
+  clientFactory: MigrationIdentityClientFactory = defaultMigrationIdentityClientFactory,
+  expectedDatabaseName?: string
+): Promise<void> =>
+  verifyIsolatedDatabaseMigrationIdentity({
+    databaseUrl,
+    clientFactory,
+    expectedDatabaseName,
+    pattern: ISOLATED_TEMPLATE_DATABASE_PATTERN,
+    kindLabel: 'template',
+  });
+
+export const verifyIsolatedCloneMigrationIdentity = async (
+  databaseUrl: string,
+  clientFactory: MigrationIdentityClientFactory = defaultMigrationIdentityClientFactory,
+  expectedDatabaseName?: string
+): Promise<void> =>
+  verifyIsolatedDatabaseMigrationIdentity({
+    databaseUrl,
+    clientFactory,
+    expectedDatabaseName,
+    pattern: ISOLATED_TEST_RUN_DB_PATTERN,
+    kindLabel: 'clone',
+  });
+
+export const runIsolatedTemplateMigrationsWithIdentity = async ({
+  environment = process.env,
+  verifyIdentity = verifyIsolatedTemplateMigrationIdentity,
+  runCommand = spawnSync,
+  configPath,
+}: RunMigrationsOptions = {}): Promise<void> => {
+  const migrationUrl = getRequiredIsolatedTemplateMigrationDatabaseUrl(environment);
+  await verifyIdentity(migrationUrl);
+  runPrismaMigrations({ databaseUrl: migrationUrl, environment, runCommand, configPath });
+};
+
+export const runIsolatedCloneMigrationsWithIdentity = async ({
+  environment = process.env,
+  verifyIdentity,
+  runCommand = spawnSync,
+  configPath,
+  expectedDatabaseName,
+}: RunMigrationsOptions = {}): Promise<void> => {
+  const migrationUrl = getRequiredIsolatedCloneMigrationDatabaseUrl(environment);
+  if (verifyIdentity) {
+    await verifyIdentity(migrationUrl);
+  } else {
+    await verifyIsolatedCloneMigrationIdentity(migrationUrl, defaultMigrationIdentityClientFactory, expectedDatabaseName);
+  }
+  runPrismaMigrations({ databaseUrl: migrationUrl, environment, runCommand, configPath });
 };

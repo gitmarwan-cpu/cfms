@@ -1,0 +1,28 @@
+# Isolated PostgreSQL 16 test container for CFMS ephemeral integration testing.
+# Strictly isolated from the local development PostgreSQL service (port 5432),
+# `cfms_db`, static `cfms_test`, and Odoo databases/roles.
+
+services:
+  isolated-postgres:
+    image: postgres:16-alpine
+    container_name: cfms-isolated-test-pg
+    restart: "no"
+    ports:
+      - "127.0.0.1:${CFMS_TEST_CONTAINER_PORT:-55432}:5432"
+    environment:
+      POSTGRES_DB: cfms_test_bootstrap_ctl
+      POSTGRES_USER: cfms_container_init
+      POSTGRES_PASSWORD: ${CFMS_TEST_CONTAINER_INIT_PASSWORD:-cfms_isolated_init_only}
+      CFMS_TEST_SCHEMA_OWNER_PASSWORD: ${CFMS_TEST_SCHEMA_OWNER_PASSWORD:-cfms_isolated_owner_only}
+      CFMS_TEST_APP_PASSWORD: ${CFMS_TEST_APP_PASSWORD:-cfms_isolated_app_only}
+      CFMS_TEST_ADMIN_PASSWORD: ${CFMS_TEST_ADMIN_PASSWORD:-cfms_isolated_admin_only}
+      CFMS_TEST_PROVISIONER_PASSWORD: ${CFMS_TEST_PROVISIONER_PASSWORD:-cfms_isolated_prov_only}
+      CFMS_TEST_ROLE_VERIFIER_PASSWORD: ${CFMS_TEST_ROLE_VERIFIER_PASSWORD:-cfms_isolated_verifier_only}
+      CFMS_TEST_EMAIL_WORKER_PASSWORD: ${CFMS_TEST_EMAIL_WORKER_PASSWORD:-cfms_isolated_email_worker_only}
+    volumes:
+      - ./init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cfms_container_init -d cfms_test_bootstrap_ctl"]
+      interval: 2s
+      timeout: 3s
+      retries: 20

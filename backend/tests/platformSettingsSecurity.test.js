@@ -42,6 +42,7 @@ const {
   encryptSecret,
   decryptSecret,
   DecryptionError,
+  EncryptionKeyError,
 } = require('../src/utils/encryption');
 
 const platformSettingsService = require('../src/services/platformSettingsService');
@@ -367,6 +368,120 @@ describe('Platform Settings & Email Security Hardening (Isolated Unit Tests)', (
 
       // getActiveSmtpCredentials MUST fail-closed with DecryptionError
       await expect(platformSettingsService.getActiveSmtpCredentials()).rejects.toThrow(DecryptionError);
+    });
+
+    it('reports errorDetail="key_missing" in getEmailSettings and throws EncryptionKeyError when SETTINGS_ENCRYPTION_KEY is missing or invalid', async () => {
+      const validCipher = encryptSecret('stored_smtp_password');
+      mockPrisma.platform_settings.findUnique.mockResolvedValue({
+        id: 1,
+        category: 'email',
+        settings: {
+          host: 'smtp.dbhost.com',
+          port: 587,
+          secure: false,
+          username: 'db_user',
+          senderEmail: 'db@example.com',
+          senderName: 'CFMS',
+        },
+        encrypted_secrets: validCipher,
+      });
+
+      delete process.env.SETTINGS_ENCRYPTION_KEY;
+      const missingKeySettings = await platformSettingsService.getEmailSettings();
+      expect(missingKeySettings.status).toBe('error');
+      expect(missingKeySettings.errorDetail).toBe('key_missing');
+      expect(missingKeySettings.hasPassword).toBe(true);
+      await expect(platformSettingsService.getActiveSmtpCredentials()).rejects.toThrow(EncryptionKeyError);
+
+      process.env.SETTINGS_ENCRYPTION_KEY = 'too_short_invalid_key';
+      const invalidKeySettings = await platformSettingsService.getEmailSettings();
+      expect(invalidKeySettings.status).toBe('error');
+      expect(invalidKeySettings.errorDetail).toBe('key_missing');
+      await expect(platformSettingsService.getActiveSmtpCredentials()).rejects.toThrow(EncryptionKeyError);
+    });
+
+    it('reports errorDetail="decryption_failed" when decrypted with a different valid key', async () => {
+      const cipherFromOriginalKey = encryptSecret('stored_smtp_password');
+      mockPrisma.platform_settings.findUnique.mockResolvedValue({
+        id: 1,
+        category: 'email',
+        settings: {
+          host: 'smtp.dbhost.com',
+          port: 587,
+          secure: false,
+          username: 'db_user',
+          senderEmail: 'db@example.com',
+          senderName: 'CFMS',
+        },
+        encrypted_secrets: cipherFromOriginalKey,
+      });
+
+      process.env.SETTINGS_ENCRYPTION_KEY = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
+
+      const settings = await platformSettingsService.getEmailSettings();
+      expect(settings.status).toBe('error');
+      expect(settings.errorDetail).toBe('decryption_failed');
+      expect(settings.hasPassword).toBe(true);
+      await expect(platformSettingsService.getActiveSmtpCredentials()).rejects.toThrow(DecryptionError);
+    });
+
+    it('does not report active status in updateEmailSettings when preserved password cannot be decrypted', async () => {
+      const cipherFromOriginalKey = encryptSecret('stored_smtp_password');
+      const existingRow = {
+        id: 1,
+        category: 'email',
+        settings: {
+          host: 'smtp.old.com',
+          port: 587,
+          secure: false,
+          username: 'db_user',
+          senderEmail: 'db@example.com',
+          senderName: 'CFMS',
+        },
+        encrypted_secrets: cipherFromOriginalKey,
+        updated_at: new Date(),
+      };
+      mockPrisma.platform_settings.findUnique.mockResolvedValue(existingRow);
+      mockPrisma.platform_settings.upsert.mockImplementation(async ({ update }) => ({
+        ...existingRow,
+        settings: update.settings,
+        encrypted_secrets: update.encrypted_secrets,
+        updated_at: new Date(),
+      }));
+
+      // Case 1: Wrong valid key
+      process.env.SETTINGS_ENCRYPTION_KEY = 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
+      const updatedWrongKey = await platformSettingsService.updateEmailSettings(
+        {
+          host: 'smtp.new.com',
+          port: 587,
+          secure: false,
+          username: 'db_user',
+          senderEmail: 'db@example.com',
+          password: '',
+        },
+        1
+      );
+      expect(updatedWrongKey.status).toBe('error');
+      expect(updatedWrongKey.errorDetail).toBe('decryption_failed');
+      expect(updatedWrongKey.hasPassword).toBe(true);
+
+      // Case 2: Missing key
+      delete process.env.SETTINGS_ENCRYPTION_KEY;
+      const updatedMissingKey = await platformSettingsService.updateEmailSettings(
+        {
+          host: 'smtp.new.com',
+          port: 587,
+          secure: false,
+          username: 'db_user',
+          senderEmail: 'db@example.com',
+          password: '',
+        },
+        1
+      );
+      expect(updatedMissingKey.status).toBe('error');
+      expect(updatedMissingKey.errorDetail).toBe('key_missing');
+      expect(updatedMissingKey.hasPassword).toBe(true);
     });
 
     it('handles missing-table error safely in production (reports migration_missing, no crash)', async () => {

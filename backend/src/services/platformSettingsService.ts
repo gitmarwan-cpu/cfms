@@ -1,6 +1,12 @@
 import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
-import { encryptSecret, decryptSecret, DecryptionError } from '../utils/encryption';
+import {
+  encryptSecret,
+  decryptSecret,
+  resolveEncryptionKey,
+  DecryptionError,
+  EncryptionKeyError,
+} from '../utils/encryption';
 import { recordAuditEvent } from './auditService';
 
 export interface SmtpSettings {
@@ -94,6 +100,33 @@ const queryPlatformSettingsCategory = async (category: string): Promise<{ row: a
 };
 
 /**
+ * Evaluates whether a stored encrypted secret can be decrypted with the active server key
+ * without exposing plaintext or ciphertext material.
+ */
+const evaluateStoredSecretState = (
+  encryptedSecrets: string | null | undefined
+): {
+  hasPassword: boolean;
+  status: PublicEmailSettings['status'];
+  errorDetail: PublicEmailSettings['errorDetail'];
+} => {
+  if (!encryptedSecrets) {
+    return { hasPassword: false, status: 'active', errorDetail: null };
+  }
+
+  try {
+    resolveEncryptionKey();
+    decryptSecret(encryptedSecrets);
+    return { hasPassword: true, status: 'active', errorDetail: null };
+  } catch (err) {
+    if (err instanceof EncryptionKeyError) {
+      return { hasPassword: true, status: 'error', errorDetail: 'key_missing' };
+    }
+    return { hasPassword: true, status: 'error', errorDetail: 'decryption_failed' };
+  }
+};
+
+/**
  * Retrieves platform email settings for administration UI.
  * Plaintext passwords and ciphertexts are never returned.
  */
@@ -151,21 +184,7 @@ export const getEmailSettings = async (): Promise<PublicEmailSettings> => {
       ? row.settings
       : (typeof row.settings === 'string' ? JSON.parse(row.settings) : {});
 
-    let hasPassword = false;
-    let errorDetail: PublicEmailSettings['errorDetail'] = null;
-    let status: PublicEmailSettings['status'] = 'active';
-
-    if (row.encrypted_secrets) {
-      try {
-        // Test decryptability without leaking the secret
-        decryptSecret(row.encrypted_secrets);
-        hasPassword = true;
-      } catch (err) {
-        hasPassword = true; // Secret exists, but cannot be decrypted with current key
-        status = 'error';
-        errorDetail = 'decryption_failed';
-      }
-    }
+    const { hasPassword, status, errorDetail } = evaluateStoredSecretState(row.encrypted_secrets);
 
     return {
       source: 'database',
@@ -238,8 +257,13 @@ export const getActiveSmtpCredentials = async (): Promise<InternalSmtpCredential
 
     if (row.encrypted_secrets) {
       try {
+        resolveEncryptionKey();
         password = decryptSecret(row.encrypted_secrets);
       } catch (err: any) {
+        if (err instanceof EncryptionKeyError) {
+          console.error('[PlatformSettings] Critical: Settings encryption key is missing or invalid.');
+          throw err;
+        }
         // STRICT RULE: Never fall back to environment variables when DB secret decryption fails!
         console.error('[PlatformSettings] Critical: Decryption failure for stored SMTP credentials. Key mismatch or corrupted secret.');
         throw new DecryptionError('فشل فك تشفير كلمة مرور خادم البريد: يرجى التحقق من مفتاح التشفير أو إعادة تعيين كلمة المرور من لوحة الإدارة');
@@ -364,12 +388,14 @@ export const updateEmailSettings = async (
     },
   });
 
+  const secretState = evaluateStoredSecretState(newEncryptedSecret);
+
   return {
     source: 'database',
-    status: 'active',
-    errorDetail: null,
+    status: secretState.status,
+    errorDetail: secretState.errorDetail,
     ...settingsPayload,
-    hasPassword: Boolean(newEncryptedSecret),
+    hasPassword: secretState.hasPassword,
     updatedAt: updatedRow?.updated_at ? new Date(updatedRow.updated_at).toISOString() : now.toISOString(),
   };
 };

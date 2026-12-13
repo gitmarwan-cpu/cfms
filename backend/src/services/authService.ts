@@ -7,6 +7,8 @@ import { getEffectivePlatformPermissions, getEffectivePlatformRoleCodes, getEffe
 import { recordAuditEvent } from './auditService';
 import { validatePasswordPolicy } from '../validations/passwordPolicy';
 import { getValidatedJwtSecret } from '../middlewares/auth';
+import { createSession, SESSION_TTL_MS, type SessionContext } from './sessionService';
+import { runWithRlsContext } from '../utils/rlsContext';
 
 export interface RegisterPayload {
   email: string;
@@ -101,22 +103,25 @@ const recordSuccessfulLoginEvent = async (user: { id: number; default_organizati
   }
 };
 
-export const generateToken = async (user: { id: number }): Promise<string> => {
+export const generateToken = async (user: { id: number }, sessionContext: SessionContext = {}): Promise<string> => {
   const secret = getValidatedJwtSecret();
   const roleCodes = await getEffectiveRoleCodes(user.id);
-  return jwt.sign({ sub: user.id, roles: roleCodes }, secret, {
-    expiresIn: '8h',
+  const session = await createSession(user.id, sessionContext);
+  return jwt.sign({ sub: user.id, roles: roleCodes, jti: session.id }, secret, {
+    expiresIn: Math.floor(SESSION_TTL_MS / 1000),
   });
 };
 
-export const login = async (email: string, password: string) => {
+export const login = async (email: string, password: string, sessionContext: SessionContext = {}) => {
   const user = await prisma.users.findUnique({ where: { email }, select: USER_WITH_PASSWORD_SELECT });
   if (!user || !user.is_active) throw new ApiError(401, 'البريد الإلكتروني أو كلمة المرور غير صحيحة');
 
   const isMatch = await bcrypt.compare(password, user.password_hash);
   if (!isMatch) throw new ApiError(401, 'البريد الإلكتروني أو كلمة المرور غير صحيحة');
 
-  const token = await generateToken(user);
+  const token = await runWithRlsContext({ mode: 'auth_user', userId: user.id }, () =>
+    generateToken(user, sessionContext)
+  );
   const [roleCodes, platformRoleCodes, platformPermissions] = await Promise.all([
     getEffectiveRoleCodes(user.id),
     getEffectivePlatformRoleCodes(user.id),

@@ -7,6 +7,8 @@ import {
   getEffectivePlatformRoleCodes,
   getEffectiveRoleCodes,
 } from '../services/rbacService';
+import { validateSession } from '../services/sessionService';
+import { runWithRlsContext } from '../utils/rlsContext';
 
 const INVALID_SESSION_MESSAGE = 'الجلسة غير صالحة أو منتهية، الرجاء تسجيل الدخول مجدداً';
 const MIN_RUNTIME_JWT_SECRET_LENGTH = 32;
@@ -53,8 +55,8 @@ const mapUser = (user: {
   defaultOrganizationId: user.default_organization_id,
 });
 
-const getJwtPayload = (token: string): { sub?: unknown } => {
-  return jwt.verify(token, getValidatedJwtSecret()) as { sub?: unknown };
+const getJwtPayload = (token: string): { sub?: unknown; jti?: unknown } => {
+  return jwt.verify(token, getValidatedJwtSecret()) as { sub?: unknown; jti?: unknown };
 };
 
 export const authenticate = async (req: any, res: any, next: (error?: unknown) => void): Promise<void> => {
@@ -67,6 +69,11 @@ export const authenticate = async (req: any, res: any, next: (error?: unknown) =
     const token = authHeader.split(' ')[1];
     const payload = getJwtPayload(token);
     const userId = Number(payload.sub);
+
+    if (!Number.isSafeInteger(userId) || userId <= 0) {
+      throw new ApiError(401, 'الجلسة غير صالحة أو منتهية، الرجاء تسجيل الدخول مجدداً');
+    }
+    await runWithRlsContext({ mode: 'auth_user', userId }, () => validateSession(payload.jti, userId));
 
     const user = Number.isSafeInteger(userId) && userId > 0
       ? await prisma.users.findUnique({
@@ -97,6 +104,7 @@ export const authenticate = async (req: any, res: any, next: (error?: unknown) =
       getEffectivePlatformPermissions(user.id),
     ]);
 
+    req.sessionId = payload.jti as string;
     req.user = {
       ...mapUser(user),
       roleCodes,
@@ -104,7 +112,7 @@ export const authenticate = async (req: any, res: any, next: (error?: unknown) =
       platformRoleCodes,
       platformPermissions: platformPermissions.map(({ code }) => code),
     };
-    next();
+    runWithRlsContext({ mode: 'auth_user', userId: user.id }, () => next());
   } catch (error: any) {
     if (error?.name === 'JsonWebTokenError' || error?.name === 'TokenExpiredError') {
       next(new ApiError(401, INVALID_SESSION_MESSAGE));

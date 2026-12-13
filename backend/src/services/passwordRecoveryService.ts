@@ -4,6 +4,7 @@ import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
 import { validatePasswordPolicy } from '../validations/passwordPolicy';
 import { recordAuditEvent } from './auditService';
+import { revokeAllSessionsForUser } from './sessionService';
 
 const PASSWORD_SALT_ROUNDS = 10;
 const RESET_TOKEN_BYTES = 32;
@@ -90,6 +91,7 @@ export const resetPasswordWithToken = async (token: string, newPassword: string)
       data: { password_hash: passwordHash, write_date: now },
       select: { id: true },
     });
+    await revokeAllSessionsForUser(tx, resetToken.user_id, resetToken.user_id, 'password_reset');
 
     await recordAuditEvent(tx, {
       organizationId: null,

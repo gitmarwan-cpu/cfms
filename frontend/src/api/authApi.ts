@@ -34,6 +34,10 @@ export const login = async (email: string, password: string): Promise<LoginRespo
   return res.data.data;
 };
 
+export const logoutSession = async (): Promise<void> => {
+  await axiosClient.post('/auth/logout');
+};
+
 export const getMe = async (): Promise<AuthUser> => {
   const res = await axiosClient.get<{ data: AuthUser }>('/auth/me');
   return res.data.data;

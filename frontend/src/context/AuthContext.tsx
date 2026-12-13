@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
-import { getMe, type AuthUser, type MembershipOrganization } from '../api/authApi';
+import { getMe, logoutSession, type AuthUser, type MembershipOrganization } from '../api/authApi';
 import { ORGANIZATION_STORAGE_KEY } from '../api/axiosClient';
 
 interface AuthContextValue {
@@ -65,9 +65,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [currentOrganizationId, setCurrentOrganizationId] = useState<number | null>(null);
   const [isSwitching, setIsSwitching] = useState(false);
 
+  const clearLocalAuth = () => {
+    localStorage.removeItem('cfms_token');
+    sessionStorage.removeItem(ORGANIZATION_STORAGE_KEY);
+    setToken(null);
+    setUser(null);
+    setOrganizations([]);
+    setCurrentOrganizationId(null);
+  };
+
   useEffect(() => {
     const handleUnauthorized = () => {
-      logout();
+      clearLocalAuth();
     };
     window.addEventListener('cfms_unauthorized', handleUnauthorized);
     return () => window.removeEventListener('cfms_unauthorized', handleUnauthorized);
@@ -89,7 +98,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         })
         .catch(() => {
           if (isMounted) {
-            logout();
+            clearLocalAuth();
             setLoading(false);
           }
         });
@@ -107,13 +116,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(newUser);
   };
 
-  const logout = () => {
-    localStorage.removeItem('cfms_token');
-    sessionStorage.removeItem(ORGANIZATION_STORAGE_KEY);
-    setToken(null);
-    setUser(null);
-    setOrganizations([]);
-    setCurrentOrganizationId(null);
+  const logout = async () => {
+    const currentToken = localStorage.getItem('cfms_token');
+    try {
+      if (currentToken) await logoutSession();
+    } catch {
+      // Local logout must still complete safely if the server is unreachable.
+    } finally {
+      clearLocalAuth();
+    }
   };
 
   const refreshMe = async () => {
@@ -124,8 +135,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setOrganizations(memberships);
       setCurrentOrganizationId(resolveCurrentOrganizationId(userData, memberships));
     } catch {
-      // Session no longer valid — let the existing unauthorized handler/flow run.
-      logout();
+      // Session no longer valid — clear local credentials without retrying logout.
+      clearLocalAuth();
     }
   };
 

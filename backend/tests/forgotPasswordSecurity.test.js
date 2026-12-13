@@ -1,5 +1,10 @@
 'use strict';
 
+jest.mock('../src/prisma/client', () => ({
+  __esModule: true,
+  default: {},
+}));
+
 const passwordRecoveryService = require('../src/services/passwordRecoveryService');
 const emailService = require('../src/services/emailService');
 const {

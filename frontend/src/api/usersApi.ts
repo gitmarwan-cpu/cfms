@@ -97,6 +97,24 @@ export interface UserRoleAssignment {
 }
 
 /** A tenant-membership row (user_organizations) as returned by the backend. */
+export interface UserSession {
+  id: string;
+  deviceId: string | null;
+  userAgent: string | null;
+  ipAddress: string | null;
+  createdAt: string;
+  lastActivityAt: string;
+  expiresAt: string;
+  revokedAt: string | null;
+  revocationReason: string | null;
+  status?: 'active' | 'revoked' | 'expired';
+}
+
+export interface UserSessionListResponse {
+  data: UserSession[];
+  pagination: { total: number; page: number; limit: number; totalPages: number };
+}
+
 export interface Membership {
   id: number;
   userId: number;
@@ -197,3 +215,20 @@ export const setPrimaryMembership = (membershipId: number): Promise<Membership> 
 export const resetUserPassword = async (userId: number, newPassword: string): Promise<void> => {
   await axiosClient.post(`/users/${userId}/reset-password`, { newPassword });
 };
+
+export const fetchUserSessions = async (
+  userId: number,
+  params: { page?: number; limit?: number } = {}
+): Promise<UserSessionListResponse> => {
+  const res = await axiosClient.get<{ success: boolean; data: UserSession[]; pagination: UserSessionListResponse['pagination'] }>(
+    `/users/${userId}/sessions`,
+    { params }
+  );
+  return { data: res.data.data, pagination: res.data.pagination };
+};
+
+export const revokeUserSession = (userId: number, sessionId: string): Promise<void> =>
+  axiosClient.delete(`/users/${userId}/sessions/${sessionId}`).then(() => undefined);
+
+export const revokeAllUserSessions = (userId: number): Promise<{ revokedCount: number }> =>
+  unwrap<{ revokedCount: number }>(axiosClient.delete(`/users/${userId}/sessions`));

@@ -3,6 +3,7 @@ import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
 import { validatePasswordPolicy } from '../validations/passwordPolicy';
 import { recordAuditEvent } from './auditService';
+import { revokeAllSessionsForUser } from './sessionService';
 
 /**
  * Password lifecycle service (Phase 3).
@@ -68,6 +69,7 @@ export const changeOwnPassword = async (
       data: { password_hash: passwordHash, write_date: new Date() },
       select: { id: true },
     });
+    await revokeAllSessionsForUser(tx, user.id, user.id, 'password_changed');
 
     await recordAuditEvent(tx, {
       organizationId: organizationId ?? user.default_organization_id,
@@ -87,11 +89,8 @@ export const changeOwnPassword = async (
  * other user (including one existing only in another tenant) yields 404 so
  * cross-tenant account existence is never leaked.
  *
- * NOTE (accepted design decision, Phase 3 audit): existing sessions/tokens are
- * NOT invalidated after a reset — the project uses stateless 8h JWTs without a
- * token_version column, so a reset takes effect for new logins immediately and
- * old tokens simply expire within the accepted 8h window. This is deliberate,
- * not an oversight. Do not "fix" it without an architectural decision.
+ * Sessions are validated against the server-side registry and are revoked in the
+ * same transaction as a password reset.
  */
 export const adminResetUserPassword = async (
   organizationId: unknown,
@@ -139,6 +138,7 @@ export const adminResetUserPassword = async (
       data: { password_hash: passwordHash, write_date: new Date() },
       select: { id: true },
     });
+    await revokeAllSessionsForUser(tx, target.id, actorUserId ?? null, 'password_reset');
 
     await recordAuditEvent(tx, {
       organizationId: parsedOrganizationId,

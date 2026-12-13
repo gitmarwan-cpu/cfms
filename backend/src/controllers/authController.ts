@@ -5,10 +5,28 @@ import * as authService from '../services/authService';
 import * as passwordService from '../services/passwordService';
 import * as passwordRecoveryService from '../services/passwordRecoveryService';
 import * as emailService from '../services/emailService';
+import * as sessionService from '../services/sessionService';
+import * as mfaService from '../services/mfaService';
+import prisma from '../prisma/client';
+import { extractClientIp } from '../utils/requestIp';
 const login = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const { email, password } = req.body;
-  const result = await authService.login(email, password);
+  const result = await authService.login(email, password, {
+    deviceId: typeof req.headers['x-device-id'] === 'string' ? req.headers['x-device-id'] : null,
+    userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+    ipAddress: extractClientIp(req),
+  });
   res.status(200).json({ success: true, data: result });
+});
+
+const logout = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  await sessionService.revokeCurrentSession(
+    req.sessionId,
+    req.user!.id,
+    req.user?.defaultOrganizationId ?? null,
+    extractClientIp(req)
+  );
+  res.status(200).json({ success: true, message: 'تم تسجيل الخروج بنجاح' });
 });
 
 const register = catchAsync(async (req: AppRequest, res: AppResponse) => {
@@ -200,13 +218,65 @@ const resetPassword = catchAsync(async (req: AppRequest, res: AppResponse) => {
   res.status(200).json({ success: true, message: 'تم إعادة تعيين كلمة المرور بنجاح' });
 });
 
+const getMfaStatus = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const user = await prisma.users.findUnique({
+    where: { id: req.user!.id },
+    select: { mfa_enabled: true, mfa_enrolled_at: true },
+  });
+  const session = req.sessionId
+    ? await prisma.user_sessions.findFirst({
+        where: { id: req.sessionId, user_id: req.user!.id, revoked_at: null },
+        select: { mfa_verified_at: true },
+      })
+    : null;
+  res.status(200).json({
+    success: true,
+    data: {
+      mfaEnabled: Boolean(user?.mfa_enabled),
+      mfaEnrolledAt: user?.mfa_enrolled_at ?? null,
+      sessionMfaVerifiedAt: session?.mfa_verified_at ?? null,
+    },
+  });
+});
+
+const beginMfaEnrollment = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const data = await mfaService.beginTotpEnrollment(req.user!.id);
+  res.status(200).json({ success: true, data });
+});
+
+const confirmMfaEnrollment = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const data = await mfaService.confirmTotpEnrollment(req.user!.id, req.body?.code, req.sessionId);
+  res.status(200).json({ success: true, message: 'تم تفعيل المصادقة متعددة العوامل بنجاح', data });
+});
+
+const verifyMfaStepUp = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  if (!req.sessionId) {
+    res.status(401).json({ success: false, message: 'الجلسة غير صالحة' });
+    return;
+  }
+  const data = await mfaService.verifySessionStepUpMfa(req.user!.id, req.sessionId, req.body?.code);
+  res.status(200).json({ success: true, message: 'تم التحقق الأمني للجلسة بنجاح', data });
+});
+
+const disableMfa = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  await mfaService.disableTotp(req.user!.id, req.body?.currentPassword ?? '', req.body?.code);
+  res.status(200).json({ success: true, message: 'تم تعطيل المصادقة متعددة العوامل' });
+});
+
+
 export {
   login,
+  logout,
   register,
   me,
   changePassword,
   forgotPassword,
   resetPassword,
+  getMfaStatus,
+  beginMfaEnrollment,
+  confirmMfaEnrollment,
+  verifyMfaStepUp,
+  disableMfa,
   DEFAULT_FORGOT_PASSWORD_DELAY_MS,
   MAX_FORGOT_PASSWORD_DELAY_MS,
 };

@@ -633,3 +633,26 @@ export const updatePlatformRole = (id: number, input: UpdatePlatformRoleInput): 
 
 export const fetchPlatformPermissions = (): Promise<PlatformPermission[]> =>
   unwrap<PlatformPermission[]>(axiosClient.get('/platform/roles/permissions'));
+
+// ── Self-Service MFA ──────────────────────────────────────────────────────────
+
+export interface MfaStatus {
+  mfaEnabled: boolean;
+  mfaEnrolledAt: string | null;
+  sessionMfaVerifiedAt: string | null;
+}
+
+export const fetchMfaStatus = (): Promise<MfaStatus> =>
+  unwrap<MfaStatus>(axiosClient.get('/auth/mfa/status'));
+
+export const beginMfaEnrollment = (): Promise<{ secret: string; otpauthUri: string; qrRenderingSupported: boolean }> =>
+  unwrap<{ secret: string; otpauthUri: string; qrRenderingSupported: boolean }>(axiosClient.post('/auth/mfa/enroll'));
+
+export const confirmMfaEnrollment = (code: string): Promise<{ mfaEnabled: boolean; recoveryCodes: string[] }> =>
+  unwrap<{ mfaEnabled: boolean; recoveryCodes: string[] }>(axiosClient.post('/auth/mfa/confirm', { code }));
+
+export const verifyMfaStepUp = (code: string): Promise<{ mfaVerifiedAt: string; method: 'totp' | 'recovery' }> =>
+  unwrap<{ mfaVerifiedAt: string; method: 'totp' | 'recovery' }>(axiosClient.post('/auth/mfa/step-up', { code }));
+
+export const disableMfa = (currentPassword: string, code: string): Promise<void> =>
+  axiosClient.post('/auth/mfa/disable', { currentPassword, code }).then(() => undefined);

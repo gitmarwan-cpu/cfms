@@ -2,10 +2,11 @@ import express from 'express';
 import * as userRoleController from '../controllers/userRoleController';
 import * as userAdminController from '../controllers/userAdminController';
 import * as membershipController from '../controllers/membershipController';
+import * as sessionController from '../controllers/sessionController';
 import validate from '../middlewares/validate';
 import { authenticate, authorizePermission } from '../middlewares/auth';
 import { resolveAuthenticatedTenant } from '../middlewares/tenant';
-import { userIdParamValidation, userRoleIdParamValidation, assignRoleValidation } from '../validations/userRoleValidation';
+import { userIdParamValidation, userRoleIdParamValidation, assignRoleValidation, sessionIdParamValidation, listSessionsValidation } from '../validations/userRoleValidation';
 import { listUsersValidation, userAdminIdParamValidation, updateUserValidation } from '../validations/userAdminValidation';
 import { membershipIdParamValidation, addMembershipValidation, resetPasswordValidation } from '../validations/userMembershipValidation';
 
@@ -20,6 +21,9 @@ router.get('/', authorizePermission('users.view'), validate(listUsersValidation)
 // Express matches /roles/:id, /memberships/:id and /:userId/reset-password
 // before falling through to /:userId.
 router.get('/:userId/roles', authorizePermission('users.view'), validate(userIdParamValidation), userRoleController.listUserRoles);
+router.get('/:userId/sessions', authorizePermission('users.view'), validate(listSessionsValidation), sessionController.list);
+router.delete('/:userId/sessions/:sessionId', authorizePermission('users.manage'), validate([...userIdParamValidation, ...sessionIdParamValidation]), sessionController.revoke);
+router.delete('/:userId/sessions', authorizePermission('users.manage'), validate(userIdParamValidation), sessionController.revokeAll);
 router.post('/:userId/roles', authorizePermission('users.manage'), validate(assignRoleValidation), userRoleController.assignRole);
 router.delete('/roles/:userRoleId', authorizePermission('users.manage'), validate(userRoleIdParamValidation), userRoleController.revokeRole);
 

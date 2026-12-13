@@ -1,6 +1,7 @@
 'use strict';
 
 const { createOrganization, createUserWithRole, prisma } = require('./setup');
+const { runWithRlsContext } = require('../src/utils/rlsContext.ts');
 const request = require('supertest');
 const { default: app } = require('../src/app');
 
@@ -21,11 +22,25 @@ describe('Auth API', () => {
     expect(res.body.data).toHaveProperty('token');
     expect(res.body.data.user.email).toBe('test.admin@cfms.local');
     expect(res.body.data.user).not.toHaveProperty('passwordHash');
-    const audit = await prisma.audit_logs.findFirst({
-      where: { actor_user_id: res.body.data.user.id, action: 'auth.login.succeeded' },
-      orderBy: { created_at: 'desc' },
+    const organizationId = res.body.data.user.defaultOrganizationId;
+    expect(Number.isSafeInteger(organizationId) && organizationId > 0).toBe(true);
+    const audit = await runWithRlsContext({ mode: 'tenant', organizationId }, () =>
+      prisma.audit_logs.findFirst({
+        where: {
+          organization_id: organizationId,
+          actor_user_id: res.body.data.user.id,
+          action: 'auth.login.succeeded',
+        },
+        orderBy: { created_at: 'desc' },
+      })
+    );
+    expect(audit).toMatchObject({
+      organization_id: organizationId,
+      actor_user_id: res.body.data.user.id,
+      action: 'auth.login.succeeded',
+      entity_type: 'user',
+      entity_id: res.body.data.user.id,
     });
-    expect(audit).toMatchObject({ entity_type: 'user', entity_id: res.body.data.user.id });
   });
 
   it('يرفض تسجيل الدخول بكلمة مرور خاطئة', async () => {
@@ -59,19 +74,23 @@ describe('Auth API', () => {
 
     // عضوية ثانية نشطة → تظهر في القائمة (قابلة للتبديل)
     const secondOrg = await createOrganization({ legalName: 'مؤسسة عضوية ثانية', slug: `me-second-${Date.now()}` });
-    await prisma.user_organizations.create({
-      data: { user_id: userId, organization_id: secondOrg.id, is_active: true, create_date: new Date(), write_date: new Date() },
-    });
+    await runWithRlsContext({ mode: 'tenant', organizationId: secondOrg.id }, () =>
+      prisma.user_organizations.create({
+        data: { user_id: userId, organization_id: secondOrg.id, is_active: true, create_date: new Date(), write_date: new Date() },
+      })
+    );
     const second = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${token}`);
     expect(second.status).toBe(200);
     expect(second.body.data.organizations).toHaveLength(2);
     expect(second.body.data.organizations.map((org) => org.id)).toContain(secondOrg.id);
 
     // تعطيل العضوية → تختفي (لا يمكن اختيار مؤسسة غير مصرّح بها)
-    await prisma.user_organizations.updateMany({
-      where: { user_id: userId, organization_id: secondOrg.id },
-      data: { is_active: false },
-    });
+    await runWithRlsContext({ mode: 'tenant', organizationId: secondOrg.id }, () =>
+      prisma.user_organizations.updateMany({
+        where: { user_id: userId, organization_id: secondOrg.id },
+        data: { is_active: false },
+      })
+    );
     const third = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${token}`);
     expect(third.status).toBe(200);
     expect(third.body.data.organizations).toHaveLength(1);

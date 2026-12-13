@@ -10,8 +10,11 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
     "migrate": "tsx scripts/migrateWithIdentity.ts",
+    "migrate:test": "tsx scripts/migrateTestWithIdentity.ts",
     "seed": "prisma db seed",
     "test": "cross-env NODE_ENV=test jest --runInBand --detectOpenHandles",
+    "test:integration": "cross-env NODE_ENV=test jest --config jest.postgres.integration.config.js --runInBand --detectOpenHandles",
+    "test:role-verification": "cross-env NODE_ENV=test jest --runInBand --detectOpenHandles --testMatch \"**/*.test.js\" --runTestsByPath tests/runtimeRoleVerification.test.js tests/complaintReclassification.test.js tests/slaHistoryPrivileges.test.js",
     "bootstrap:test": "tsx prisma/bootstrapTestDb.ts"
   },
   "dependencies": {

@@ -115,4 +115,39 @@ describe('notification outbox unit contracts', () => {
     mockPrisma.notification_outbox.count.mockReset();
     mockPrisma.notification_outbox.groupBy.mockReset();
   });
+
+  it('uses createMany (no RETURNING) under platform_admin RLS context to respect write-only membership notification policy', async () => {
+    const { runWithRlsContext } = require('../src/utils/rlsContext.ts');
+    const client = {
+      notifications: {
+        createMany: jest.fn().mockResolvedValue({ count: 1 }),
+        create: jest.fn(),
+        upsert: jest.fn(),
+      },
+    };
+
+    await runWithRlsContext({ mode: 'platform_admin' }, () =>
+      createNotification(client, {
+        organizationId: 7,
+        userId: 11,
+        notificationType: 'membership.granted',
+        title: 'إضافة عضوية',
+        message: 'تمت إضافتك كعضو',
+        entityType: 'user_organization',
+        entityId: 99,
+      })
+    );
+
+    expect(client.notifications.createMany).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          organization_id: 7,
+          user_id: 11,
+          notification_type: 'membership.granted',
+        }),
+      ],
+    });
+    expect(client.notifications.create).not.toHaveBeenCalled();
+    expect(client.notifications.upsert).not.toHaveBeenCalled();
+  });
 });

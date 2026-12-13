@@ -7,6 +7,7 @@ jest.mock('../src/prisma/client', () => ({ __esModule: true, default: mockPrisma
 
 const {
   runWithRlsContext,
+  runInsideRlsTransaction,
   getRlsContext,
   isInsideRlsTransaction,
   toRlsGucParameters,
@@ -17,6 +18,17 @@ const {
   withRlsTransaction,
   withExplicitRlsTransaction,
 } = require('../src/prisma/rlsTransaction.ts');
+const {
+  authenticate,
+  authorizePlatformPermission,
+  authorizeAnyPlatformPermission,
+  authorizeSuperAdmin,
+} = require('../src/middlewares/auth.ts');
+const {
+  resolvePublicTenant,
+  resolveAuthenticatedTenant,
+} = require('../src/middlewares/tenant.ts');
+
 describe('RBAC-RLS-01 Context, GUC Injection & Middleware Wiring', () => {
   describe('rlsContext & toRlsGucParameters', () => {
     it('maps null/unset context to fail-closed empty strings', () => {
@@ -224,5 +236,167 @@ describe('RBAC-RLS-01 Context, GUC Injection & Middleware Wiring', () => {
     });
   });
 
+  describe('Middleware & multipart upload RLS context propagation', () => {
+    it('authorizePlatformPermission, authorizeAnyPlatformPermission, and authorizeSuperAdmin enter platform_admin mode', () => {
+      const req = {
+        user: {
+          id: 1,
+          isActive: true,
+          isSuperAdmin: true,
+          platformPermissions: ['platform.roles.manage', 'platform.audit.view'],
+        },
+      };
 
+      let observedMode1 = null;
+      authorizePlatformPermission('platform.roles.manage')(req, {}, (err) => {
+        expect(err).toBeUndefined();
+        observedMode1 = getRlsContext();
+      });
+      expect(observedMode1).toEqual({ mode: 'platform_admin' });
+
+      let observedMode2 = null;
+      authorizeAnyPlatformPermission('platform.audit.view')(req, {}, (err) => {
+        expect(err).toBeUndefined();
+        observedMode2 = getRlsContext();
+      });
+      expect(observedMode2).toEqual({ mode: 'platform_admin' });
+
+      let observedMode3 = null;
+      authorizeSuperAdmin(req, {}, (err) => {
+        expect(err).toBeUndefined();
+        observedMode3 = getRlsContext();
+      });
+      expect(observedMode3).toEqual({ mode: 'platform_admin' });
+    });
+
+    it('refuses platform_admin RLS context when authorization fails', () => {
+      const req = {
+        user: {
+          id: 2,
+          isActive: true,
+          isSuperAdmin: false,
+          platformPermissions: [],
+        },
+      };
+      let observedContext = 'not-called';
+      let capturedError = null;
+      authorizePlatformPermission('platform.roles.manage')(req, {}, (err) => {
+        capturedError = err;
+        observedContext = getRlsContext();
+      });
+      expect(capturedError).toBeTruthy();
+      expect(capturedError.statusCode).toBe(403);
+      expect(observedContext).toBeNull();
+    });
+
+    it('exports authenticate, resolvePublicTenant, and resolveAuthenticatedTenant', () => {
+      expect(typeof authenticate).toBe('function');
+      expect(typeof resolvePublicTenant).toBe('function');
+      expect(typeof resolveAuthenticatedTenant).toBe('function');
+      expect(typeof runInsideRlsTransaction).toBe('function');
+    });
+
+    it('preserves tenant RlsContext across real multer upload.array and validateUploadedFileSignatures stream parsing', async () => {
+      const fs = require('node:fs');
+      const os = require('node:os');
+      const path = require('node:path');
+      const express = require('express');
+      const request = require('supertest');
+
+      const tempUploadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfms-rls-upload-'));
+      const previousUploadDir = process.env.CFMS_UPLOAD_DIR;
+      process.env.CFMS_UPLOAD_DIR = tempUploadDir;
+
+      try {
+        let uploadModule;
+        jest.isolateModules(() => {
+          uploadModule = require('../src/middlewares/upload.ts');
+        });
+        const uploadMiddleware = uploadModule.default;
+        const { validateUploadedFileSignatures, cleanupUploadedFiles } = uploadModule;
+
+        const app = express();
+        app.post(
+          '/test-upload/:orgId',
+          (req, _res, next) => {
+            const organizationId = Number(req.params.orgId);
+            runWithRlsContext({ mode: 'tenant', organizationId }, () => next());
+          },
+          uploadMiddleware.array('attachments', 3),
+          validateUploadedFileSignatures,
+          async (req, res) => {
+            const contextAtController = getRlsContext();
+            const fileCount = Array.isArray(req.files) ? req.files.length : 0;
+            await cleanupUploadedFiles(req.files);
+            res.status(200).json({ context: contextAtController, fileCount });
+          }
+        );
+
+        const pdfPayload = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n');
+        const [respA, respB] = await Promise.all([
+          request(app)
+            .post('/test-upload/303')
+            .attach('attachments', pdfPayload, { filename: 'a.pdf', contentType: 'application/pdf' }),
+          request(app)
+            .post('/test-upload/404')
+            .attach('attachments', pdfPayload, { filename: 'b.pdf', contentType: 'application/pdf' }),
+        ]);
+
+        expect(respA.status).toBe(200);
+        expect(respA.body).toEqual({
+          context: { mode: 'tenant', organizationId: 303 },
+          fileCount: 1,
+        });
+        expect(respB.status).toBe(200);
+        expect(respB.body).toEqual({
+          context: { mode: 'tenant', organizationId: 404 },
+          fileCount: 1,
+        });
+        expect(getRlsContext()).toBeNull();
+      } finally {
+        if (previousUploadDir === undefined) {
+          delete process.env.CFMS_UPLOAD_DIR;
+        } else {
+          process.env.CFMS_UPLOAD_DIR = previousUploadDir;
+        }
+        fs.rmSync(tempUploadDir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  describe('Service background access-path RLS contexts', () => {
+    it('sets worker_outbox mode inside notificationService.processNextNotificationOutbox', async () => {
+      let observedContext = null;
+      mockPrisma.$transaction.mockImplementationOnce(async (cb) => cb({
+        notification_outbox: {
+          findFirst: jest.fn(async () => {
+            observedContext = getRlsContext();
+            return null;
+          }),
+        },
+      }));
+      const notificationService = require('../src/services/notificationService.ts');
+      const result = await notificationService.processNextNotificationOutbox();
+      expect(result).toBe('idle');
+      expect(observedContext).toEqual({ mode: 'worker_outbox' });
+      expect(getRlsContext()).toBeNull();
+    });
+
+    it('sets tenant mode inside slaService.evaluateOrganizationSla', async () => {
+      let observedContext = null;
+      mockPrisma.$transaction.mockImplementationOnce(async (cb) => cb({
+        complaints: {
+          findMany: jest.fn(async () => {
+            observedContext = getRlsContext();
+            return [];
+          }),
+        },
+      }));
+      const slaService = require('../src/services/slaService.ts');
+      const result = await slaService.evaluateOrganizationSla(515);
+      expect(result).toEqual({ evaluated: 0, overdue: 0, escalated: 0, complaints: [] });
+      expect(observedContext).toEqual({ mode: 'tenant', organizationId: 515 });
+      expect(getRlsContext()).toBeNull();
+    });
+  });
 });

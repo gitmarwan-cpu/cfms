@@ -175,11 +175,11 @@ const main = async (): Promise<void> => {
     // 1. Reference Data
     await ensureReferenceList(prisma, 'gender', 'الجنس', 'Gender', [{ code: 'male', labelAr: 'ذكر', labelEn: 'Male' }, { code: 'female', labelAr: 'أنثى', labelEn: 'Female' }]);
     await ensureReferenceList(prisma, 'age_group', 'الفئة العمرية', 'Age Group', [{ code: '18_30', labelAr: '18 - 30', labelEn: '18 - 30' }]);
-    await ensureReferenceList(prisma, 'complaint_category', 'تصنيف الشكوى', 'Category', [{ code: 'service_quality', labelAr: 'جودة الخدمة', labelEn: 'Service Quality' }]);
-    await ensureReferenceList(prisma, 'channel', 'قناة الاستلام', 'Channel', [{ code: 'website', labelAr: 'الموقع الإلكتروني', labelEn: 'Website' }]);
-    await ensureReferenceList(prisma, 'complaint_type', 'نوع الطلب', 'Type', [{ code: 'complaint', labelAr: 'شكوى', labelEn: 'Complaint' }]);
+    await ensureReferenceList(prisma, 'complaint_category', 'تصنيف الشكوى', 'Complaint Category', [{ code: 'service_quality', labelAr: 'جودة الخدمة', labelEn: 'Service Quality' }]);
+    await ensureReferenceList(prisma, 'channel', 'قناة الاستلام', 'Reception Channel', [{ code: 'website', labelAr: 'الموقع الإلكتروني', labelEn: 'Website' }]);
+    await ensureReferenceList(prisma, 'complaint_type', 'نوع الطلب', 'Request Type', [{ code: 'complaint', labelAr: 'شكوى', labelEn: 'Complaint' }]);
     await ensureReferenceList(prisma, 'priority', 'الأولوية', 'Priority', [{ code: 'normal', labelAr: 'عادية', labelEn: 'Normal' }]);
-    await ensureReferenceList(prisma, 'complainant_relationship', 'علاقة مقدم الطلب', 'Relationship', [{ code: 'beneficiary', labelAr: 'مستفيد', labelEn: 'Beneficiary' }]);
+    await ensureReferenceList(prisma, 'complainant_relationship', 'علاقة مقدّم الطلب بالمؤسسة', 'Complainant Relationship', [{ code: 'beneficiary', labelAr: 'مستفيد', labelEn: 'Beneficiary' }]);
 
     // 2. Geography
     let country = await prisma.countries.findUnique({ where: { iso2: 'YE' } });
@@ -225,33 +225,36 @@ const main = async (): Promise<void> => {
       if (!p) p = await prisma.permissions.create({ data: { code, module: 'complaints', description_ar: code, create_date: now, write_date: now } });
     }
 
-    let adminRole = await prisma.roles.findFirst({ where: { code: 'admin', organization_id: null } });
-    if (!adminRole) {
-      adminRole = await prisma.roles.create({
-        data: { code: 'admin', name_ar: 'مدير', name_en: 'Admin', description: 'Admin role', is_system: true, is_active: true, create_date: now, write_date: now }
-      });
-    }
-    const allPerms = await prisma.permissions.findMany();
-    for (const p of allPerms) {
-      const rp = await prisma.role_permissions.findFirst({ where: { role_id: adminRole.id, permission_id: p.id } });
-      if (!rp) {
-        await prisma.role_permissions.create({ data: { roles: { connect: { id: adminRole.id } }, permissions: { connect: { id: p.id } }, created_at: now } });
+    const { adminRole, staffRole } = await runWithRlsContext({ mode: 'platform_admin' }, async () => {
+      let resolvedAdminRole = await prisma.roles.findFirst({ where: { code: 'admin', organization_id: null } });
+      if (!resolvedAdminRole) {
+        resolvedAdminRole = await prisma.roles.create({
+          data: { code: 'admin', name_ar: 'مدير', name_en: 'Admin', description: 'Admin role', scope: 'tenant' as const, organization_id: null, is_system: true, is_active: true, create_date: now, write_date: now }
+        });
       }
-    }
+      const allPerms = await prisma.permissions.findMany();
+      for (const p of allPerms) {
+        const rp = await prisma.role_permissions.findFirst({ where: { role_id: resolvedAdminRole.id, permission_id: p.id } });
+        if (!rp) {
+          await prisma.role_permissions.create({ data: { roles: { connect: { id: resolvedAdminRole.id } }, permissions: { connect: { id: p.id } }, created_at: now } });
+        }
+      }
 
-    let staffRole = await prisma.roles.findFirst({ where: { code: 'staff', organization_id: null } });
-    if (!staffRole) {
-      staffRole = await prisma.roles.create({
-        data: { code: 'staff', name_ar: 'موظف', name_en: 'Staff', description: 'Staff role', is_system: true, is_active: true, create_date: now, write_date: now }
-      });
-    }
+      let resolvedStaffRole = await prisma.roles.findFirst({ where: { code: 'staff', organization_id: null } });
+      if (!resolvedStaffRole) {
+        resolvedStaffRole = await prisma.roles.create({
+          data: { code: 'staff', name_ar: 'موظف', name_en: 'Staff', description: 'Staff role', scope: 'tenant' as const, organization_id: null, is_system: true, is_active: true, create_date: now, write_date: now }
+        });
+      }
+      return { adminRole: resolvedAdminRole, staffRole: resolvedStaffRole };
+    });
 
     await runWithRlsContext({ mode: 'tenant', organizationId: org.id }, async () => {
     // 5. Org Unit Type & Org Unit
-    let orgUnitType = await prisma.org_unit_types.findFirst({ where: { organization_id: org.id, code: 'branch' } });
+    let orgUnitType = await prisma.org_unit_types.findFirst({ where: { organization_id: org.id, code: 'branch_sector' } });
     if (!orgUnitType) {
       orgUnitType = await prisma.org_unit_types.create({
-        data: { organization_id: org.id, code: 'branch', name_ar: 'فرع', name_en: 'Branch', hierarchy_level: 1, is_active: true, create_date: now, write_date: now }
+        data: { organization_id: org.id, code: 'branch_sector', name_ar: 'فرع / قطاع', name_en: 'Branch / Sector', hierarchy_level: 1, is_active: true, create_date: now, write_date: now }
       });
     }
 
@@ -311,10 +314,10 @@ const main = async (): Promise<void> => {
     }
 
     // 9. Workflow
-    let workflow = await prisma.workflow_definitions.findFirst({ where: { entity_type: 'complaint' } });
+    let workflow = await prisma.workflow_definitions.findFirst({ where: { code: 'complaint_default', organization_id: null } });
     if (!workflow) {
       workflow = await prisma.workflow_definitions.create({
-        data: { code: 'test_workflow', name_ar: 'مسار تجريبي', name_en: 'Test Workflow', entity_type: 'complaint', is_active: true, create_date: now, write_date: now }
+        data: { code: 'complaint_default', name_ar: 'سير عمل الشكاوى الافتراضي', name_en: 'Default Complaint Workflow', entity_type: 'complaint', is_active: true, create_date: now, write_date: now }
       });
       await prisma.workflow_states.createMany({
         data: [
@@ -332,7 +335,7 @@ const main = async (): Promise<void> => {
     const genderItem = await prisma.reference_list_items.findFirst({ where: { code: 'male' } });
 
     if (!categoryItem || !channelItem || !priorityItem || !relationshipItem || !genderItem) {
-      fail('Missing required reference list items for complaints.');
+      return fail('Missing required reference list items for complaints.');
     }
 
     let complainant1 = await prisma.complainants.findFirst({ where: { phone: '777000111' } });
@@ -427,7 +430,6 @@ const main = async (): Promise<void> => {
         }
       });
     }
-
     });
 
     console.log('[Bootstrap] Data seeded successfully.');

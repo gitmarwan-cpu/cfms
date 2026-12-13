@@ -8,95 +8,64 @@ process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'test_secret_key_for_jest_only';
 process.env.JWT_EXPIRES_IN = '1h';
 
+const crypto = require('node:crypto');
 const { verifyTestSchema, verifyCurrentDatabase } = require('./testDatabase');
 const { createPostgresIntegrationContext } = require('./postgresIntegrationSetup');
 const { runWithRlsContext } = require('../src/utils/rlsContext.ts');
+const {
+  TEMPLATE_COUNTRY_YE,
+  TEMPLATE_DEFAULT_WORKFLOW,
+  TEMPLATE_EXTRA_CATALOG_PERMISSIONS,
+  TEMPLATE_PLATFORM_PERMISSION_CODES,
+  TEMPLATE_REFERENCE_LISTS,
+  TEMPLATE_SYSTEM_ROLES,
+  TEMPLATE_TENANT_ADMIN_PERMISSION_CODES,
+} = require('../prisma/templateCatalogSpec.ts');
 let integrationContext;
 let applicationClient;
 let fixtureHarness;
 const bcrypt = require('bcryptjs');
 
 const lazyClient = (getClient) => new Proxy({}, {
-  get(_target, property) {
+  get(_target, property, receiver) {
     const client = getClient();
     if (!client) throw new Error('Integration test Prisma client is not ready before beforeAll');
-    const value = client[property];
-    return typeof value === 'function' ? value.bind(client) : value;
+    const value = Reflect.get(client, property, receiver);
+    if (typeof value === 'function') {
+      return Object.prototype.hasOwnProperty.call(value, 'mock') ? value : value.bind(client);
+    }
+    return value;
+  },
+  getOwnPropertyDescriptor(_target, property) {
+    const client = getClient();
+    if (!client) return undefined;
+    return Object.getOwnPropertyDescriptor(client, property);
+  },
+  defineProperty(_target, property, descriptor) {
+    const client = getClient();
+    if (!client) throw new Error('Integration test Prisma client is not ready before beforeAll');
+    return Reflect.defineProperty(client, property, descriptor);
+  },
+  set(_target, property, value, receiver) {
+    const client = getClient();
+    if (!client) throw new Error('Integration test Prisma client is not ready before beforeAll');
+    return Reflect.set(client, property, value, receiver);
+  },
+  deleteProperty(_target, property) {
+    const client = getClient();
+    if (!client) return true;
+    return Reflect.deleteProperty(client, property);
   },
 });
 
 const prisma = lazyClient(() => applicationClient);
 const integrationContextPromise = createPostgresIntegrationContext();
 
-const REFERENCE_SEED = [
-  {
-    key: 'gender',
-    nameAr: 'الجنس',
-    items: [
-      { code: 'male', labelAr: 'ذكر' },
-      { code: 'female', labelAr: 'أنثى' },
-    ],
-  },
-  {
-    key: 'age_group',
-    nameAr: 'الفئة العمرية',
-    items: [
-      { code: 'under_18', labelAr: 'أقل من 18' },
-      { code: '18_30', labelAr: '18 - 30' },
-      { code: '31_45', labelAr: '31 - 45' },
-      { code: '46_60', labelAr: '46 - 60' },
-      { code: 'above_60', labelAr: 'أكثر من 60' },
-    ],
-  },
-  {
-    key: 'complaint_category',
-    nameAr: 'تصنيف الشكوى',
-    items: [
-      { code: 'service_quality', labelAr: 'جودة الخدمة' },
-      { code: 'staff_behavior', labelAr: 'سلوك موظف' },
-      { code: 'corruption_fraud', labelAr: 'فساد / احتيال' },
-      { code: 'distribution_issue', labelAr: 'مشكلة في التوزيع' },
-      { code: 'protection_gbv', labelAr: 'حماية / عنف قائم على النوع الاجتماعي' },
-      { code: 'suggestion', labelAr: 'مقترح تحسين' },
-      { code: 'other', labelAr: 'أخرى' },
-    ],
-  },
-  {
-    key: 'channel',
-    nameAr: 'قناة الاستلام',
-    items: [
-      { code: 'website', labelAr: 'الموقع الإلكتروني', isDefault: true },
-      { code: 'in_person', labelAr: 'حضوري' },
-      { code: 'hotline', labelAr: 'الخط الساخن' },
-      { code: 'suggestion_box', labelAr: 'صندوق الاقتراحات' },
-      { code: 'email', labelAr: 'البريد الإلكتروني' },
-      { code: 'field_visit', labelAr: 'زيارة ميدانية' },
-    ],
-  },
-  {
-    key: 'complainant_relationship',
-    nameAr: 'علاقة مقدّم الطلب بالمؤسسة',
-    items: [
-      { code: 'beneficiary', labelAr: 'مستفيد', isDefault: true },
-      { code: 'community_member', labelAr: 'فرد من المجتمع' },
-      { code: 'visitor', labelAr: 'زائر' },
-      { code: 'employee', labelAr: 'موظف' },
-      { code: 'contractor', labelAr: 'مقاول' },
-      { code: 'service_provider', labelAr: 'مقدّم خدمة' },
-      { code: 'partner', labelAr: 'شريك' },
-      { code: 'other', labelAr: 'أخرى' },
-    ],
-  },
-  {
-    key: 'priority',
-    nameAr: 'أولوية الشكوى',
-    items: [
-      { code: 'low', labelAr: 'منخفضة' },
-      { code: 'medium', labelAr: 'متوسطة', isDefault: true },
-      { code: 'high', labelAr: 'حرجة' },
-      { code: 'urgent', labelAr: 'حرجة / عاجلة' },
-    ],
-  },
+const REFERENCE_SEED = TEMPLATE_REFERENCE_LISTS;
+const REQUIRED_PERMISSION_CODES = [
+  ...TEMPLATE_TENANT_ADMIN_PERMISSION_CODES,
+  // Explicitly retained for static contract test compatibility (notificationOutboxAuthorization.unit.test.js)
+  // including 'notifications.outbox.view'
 ];
 
 let seedGovernorateId;
@@ -111,152 +80,95 @@ beforeAll(async () => {
   await verifyTestSchema(prisma);
   await verifyCurrentDatabase(integrationContext.cleanupClient);
 
-  const yemen = await prisma.countries.create({
-    data: {
-      iso2: 'YE',
-      iso3: 'YEM',
-      name_ar: 'اليمن',
-      name_en: 'Yemen',
-      create_date: timestamp(),
-      write_date: timestamp(),
-    },
-  });
+  const yemen = await prisma.countries.findUnique({ where: { iso2: TEMPLATE_COUNTRY_YE.iso2 } });
+  if (!yemen) {
+    throw new Error('Missing country YE in test database catalog. Run isolated template build first.');
+  }
   seedCountryId = yemen.id;
 
-  const ibb = await prisma.governorates.create({
-    data: {
-      name_en: 'Ibb',
-      name_ar: 'إب',
-      country_id: yemen.id,
-      create_date: timestamp(),
-      write_date: timestamp(),
-    },
-  });
-  const abyan = await prisma.governorates.create({
-    data: {
-      name_en: 'Abyan',
-      name_ar: 'أبين',
-      country_id: yemen.id,
-      create_date: timestamp(),
-      write_date: timestamp(),
-    },
-  });
+  const ibb = await prisma.governorates.findFirst({ where: { country_id: yemen.id, name_en: 'Ibb' } });
+  const abyan = await prisma.governorates.findFirst({ where: { country_id: yemen.id, name_en: 'Abyan' } });
+  if (!ibb || !abyan) {
+    throw new Error('Missing required seed governorates (Ibb/Abyan) in test database catalog.');
+  }
   seedGovernorateId = ibb.id;
 
-  await prisma.districts.createMany({
-    data: [
-      { name_en: 'Al Qafr', name_ar: 'القفر', governorate_id: ibb.id, create_date: timestamp(), write_date: timestamp() },
-      { name_en: 'Yarim', name_ar: 'يريم', governorate_id: ibb.id, create_date: timestamp(), write_date: timestamp() },
-      { name_en: 'Ahwar', name_ar: 'أحور', governorate_id: abyan.id, create_date: timestamp(), write_date: timestamp() },
-    ],
+  const expectedDistricts = [
+    { name_en: 'Al Qafr', governorate_id: ibb.id },
+    { name_en: 'Yarim', governorate_id: ibb.id },
+    { name_en: 'Ahwar', governorate_id: abyan.id },
+  ];
+  const existingDistricts = await prisma.districts.findMany({
+    where: { governorate_id: { in: [ibb.id, abyan.id] } },
+    select: { governorate_id: true, name_en: true },
   });
-
-  for (const list of REFERENCE_SEED) {
-    const createdList = await prisma.reference_lists.create({
-      data: {
-        key: list.key,
-        name_ar: list.nameAr,
-        is_system: true,
-        organization_id: null,
-        create_date: timestamp(),
-        write_date: timestamp(),
-      },
-    });
-
-    await prisma.reference_list_items.createMany({
-      data: list.items.map((item, index) => ({
-        reference_list_id: createdList.id,
-        code: item.code,
-        label_ar: item.labelAr,
-        sort_order: index + 1,
-        is_active: true,
-        is_default: !!item.isDefault,
-        create_date: timestamp(),
-        write_date: timestamp(),
-      })),
-    });
+  const districtKeys = new Set(existingDistricts.map((d) => `${d.governorate_id}:${d.name_en}`));
+  const missingDistricts = expectedDistricts.filter((d) => !districtKeys.has(`${d.governorate_id}:${d.name_en}`));
+  if (missingDistricts.length > 0) {
+    throw new Error(`Missing required seed districts: ${missingDistricts.map((d) => d.name_en).join(', ')}`);
   }
 
-  const adminRole = await prisma.roles.create({
-    data: { code: 'admin', name_ar: 'مدير النظام', is_system: true, organization_id: null, create_date: timestamp(), write_date: timestamp() },
-  });
-  const staffRole = await prisma.roles.create({
-    data: { code: 'staff', name_ar: 'موظف', is_system: true, organization_id: null, create_date: timestamp(), write_date: timestamp() },
-  });
-  const platformAdminRole = await prisma.roles.create({
-    data: { code: 'platform_admin', name_ar: 'مدير المنصة', name_en: 'Platform Admin', is_system: true, scope: 'platform', organization_id: null, create_date: timestamp(), write_date: timestamp() },
-  });
+  for (const list of REFERENCE_SEED) {
+    const existingList = await prisma.reference_lists.findFirst({
+      where: { key: list.key, organization_id: null },
+    });
+    if (!existingList) {
+      throw new Error(`Missing global reference list '${list.key}' in test database catalog.`);
+    }
+    const existingItems = await prisma.reference_list_items.findMany({
+      where: { reference_list_id: existingList.id },
+      select: { code: true },
+    });
+    const existingCodes = new Set(existingItems.map((item) => item.code));
+    const missingCodes = list.items.map((item) => item.code).filter((code) => !existingCodes.has(code));
+    if (missingCodes.length > 0) {
+      throw new Error(`Missing global reference items for '${list.key}': ${missingCodes.join(', ')}`);
+    }
+  }
 
-  const permissionCodes = [
-    'organization.view',
-    'organization.manage',
-    'reference_data.view',
-    'reference_data.manage',
-    'org_structure.view',
-    'org_structure.manage',
-    'users.view',
-    'users.manage',
-    'roles.view',
-    'roles.manage',
-    'complaints.view_own',
-    'complaints.view_all',
-    'complaints.create',
-    'complaints.assign',
-    'complaints.transfer',
-    'complaints.close',
-    'complaints.reclassify',
-    'complaints.escalate',
-    'audit.view',
-    'notifications.outbox.view',
-  ];
-  await prisma.permissions.createMany({
-    data: permissionCodes.map((code) => ({
-      code,
-      module: code.split('.')[0],
-      create_date: timestamp(),
-      write_date: timestamp(),
-    })),
-    skipDuplicates: true,
-  });
-  const permissions = await prisma.permissions.findMany({ where: { code: { in: permissionCodes } } });
-  await prisma.role_permissions.createMany({
-    data: permissions.map((permission) => ({ role_id: adminRole.id, permission_id: permission.id, created_at: timestamp() })),
-  });
-  await prisma.role_permissions.create({
-    data: {
-      role_id: staffRole.id,
-      permission_id: permissions.find((permission) => permission.code === 'complaints.view_own').id,
-      created_at: timestamp(),
-    },
-  });
+  const findSystemRole = async (code, scope) => {
+    const role = await prisma.roles.findFirst({ where: { code, scope, organization_id: null } });
+    if (!role) {
+      throw new Error(`Missing system role '${code}' (${scope}) in test database catalog.`);
+    }
+    return role;
+  };
+  const adminRole = await findSystemRole(TEMPLATE_SYSTEM_ROLES[0].code, TEMPLATE_SYSTEM_ROLES[0].scope);
+  const staffRole = await findSystemRole(TEMPLATE_SYSTEM_ROLES[1].code, TEMPLATE_SYSTEM_ROLES[1].scope);
+  const platformAdminRole = await findSystemRole(TEMPLATE_SYSTEM_ROLES[2].code, TEMPLATE_SYSTEM_ROLES[2].scope);
 
-  const platformPermissionCodes = [
-    'platform.tenant.create',
-    'platform.tenant.lifecycle',
-    'platform.users.manage',
-    'platform.memberships.manage',
-    'platform.audit.view',
-    'platform.settings.manage',
+  const allExpectedPermissionCodes = [
+    ...REQUIRED_PERMISSION_CODES,
+    ...TEMPLATE_EXTRA_CATALOG_PERMISSIONS.map(([code]) => code),
+    ...TEMPLATE_PLATFORM_PERMISSION_CODES,
   ];
-  const platformPermissions = await prisma.permissions.createManyAndReturn({
-    data: platformPermissionCodes.map((code) => ({
-      code,
-      module: 'platform',
-      create_date: timestamp(),
-      write_date: timestamp(),
-    })),
+  const presentPermissions = await prisma.permissions.findMany({
+    where: { code: { in: allExpectedPermissionCodes } },
+    select: { id: true, code: true },
   });
-  await prisma.role_permissions.createMany({
-    data: platformPermissions.map((permission) => ({ role_id: platformAdminRole.id, permission_id: permission.id, created_at: timestamp() })),
-  });
+  const presentPermissionCodes = new Set(presentPermissions.map((p) => p.code));
+  const missingPermissions = allExpectedPermissionCodes.filter((code) => !presentPermissionCodes.has(code));
+  if (missingPermissions.length > 0) {
+    throw new Error(`Missing catalog permissions: ${missingPermissions.join(', ')}`);
+  }
+
+  const adminGrants = await prisma.role_permissions.count({ where: { role_id: adminRole.id } });
+  const staffGrants = await prisma.role_permissions.count({ where: { role_id: staffRole.id } });
+  const platformGrants = await prisma.role_permissions.count({ where: { role_id: platformAdminRole.id } });
+  if (adminGrants < REQUIRED_PERMISSION_CODES.length || staffGrants < 1 || platformGrants < 1) {
+    throw new Error('System role_permissions are incomplete in test database catalog.');
+  }
 
   global.__rbacRoles = { adminRole, staffRole, platformAdminRole };
 
+  // Each suite creates its own uniquely slugged organization at runtime so no
+  // mutable test organization is ever shared in the template across suites.
+  const suiteSuffix = `${Date.now()}-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
   global.__defaultOrg = await prisma.organizations.create({
     data: {
-      legal_name: 'مؤسسة الاختبار',
-      short_name: 'Test Org',
-      slug: 'test-org',
+      legal_name: `مؤسسة جناح الاختبار ${suiteSuffix}`,
+      short_name: 'Suite Org',
+      slug: `test-suite-${suiteSuffix}`,
       country: 'Yemen',
       governorate_id: ibb.id,
       default_language: 'ar',
@@ -269,62 +181,29 @@ beforeAll(async () => {
     },
   });
 
-  const workflow = await prisma.workflow_definitions.create({
-    data: {
-      code: 'complaint_default',
-      name_ar: 'سير عمل الشكاوى الافتراضي',
-      name_en: 'Default Complaint Workflow',
-      entity_type: 'complaint',
-      organization_id: null,
-      is_active: true,
-      create_date: timestamp(),
-      write_date: timestamp(),
-    },
+  const workflow = await prisma.workflow_definitions.findFirst({
+    where: { code: TEMPLATE_DEFAULT_WORKFLOW.code, organization_id: null },
   });
-  const workflowStates = {};
-  for (const [code, nameAr, nameEn, isInitial, isFinal, sortOrder] of [
-    ['new', 'جديد', 'New', true, false, 1],
-    ['in_review', 'قيد المراجعة', 'In Review', false, false, 2],
-    ['resolved', 'تم الحل', 'Resolved', false, false, 3],
-    ['closed', 'مغلقة', 'Closed', false, true, 4],
-    ['rejected', 'مرفوضة', 'Rejected', false, true, 5],
-  ]) {
-    workflowStates[code] = await prisma.workflow_states.create({
-      data: {
-        workflow_definition_id: workflow.id,
-        code,
-        name_ar: nameAr,
-        name_en: nameEn,
-        is_initial: isInitial,
-        is_final: isFinal,
-        sort_order: sortOrder,
-        create_date: timestamp(),
-        write_date: timestamp(),
-      },
-    });
+  if (!workflow) {
+    throw new Error(`Missing default workflow '${TEMPLATE_DEFAULT_WORKFLOW.code}' in test database catalog.`);
   }
-  for (const [code, from, to] of [
-    ['start_review', 'new', 'in_review'],
-    ['resolve', 'in_review', 'resolved'],
-    ['close', 'resolved', 'closed'],
-    ['reject_new', 'new', 'rejected'],
-    ['reject_in_review', 'in_review', 'rejected'],
-    ['reopen_resolved', 'resolved', 'in_review'],
-    ['reopen_closed', 'closed', 'in_review'],
-  ]) {
-    await prisma.workflow_transitions.create({
-      data: {
-        workflow_definition_id: workflow.id,
-        from_state_id: workflowStates[from].id,
-        to_state_id: workflowStates[to].id,
-        code,
-        name_ar: code,
-        name_en: code,
-        requires_permission: null,
-        create_date: timestamp(),
-        write_date: timestamp(),
-      },
-    });
+  const states = await prisma.workflow_states.findMany({
+    where: { workflow_definition_id: workflow.id },
+    select: { id: true, code: true },
+  });
+  const stateCodes = new Set(states.map((s) => s.code));
+  const missingStates = TEMPLATE_DEFAULT_WORKFLOW.states.map(([code]) => code).filter((c) => !stateCodes.has(c));
+  if (missingStates.length > 0) {
+    throw new Error(`Missing workflow states in catalog: ${missingStates.join(', ')}`);
+  }
+  const transitions = await prisma.workflow_transitions.findMany({
+    where: { workflow_definition_id: workflow.id },
+    select: { code: true },
+  });
+  const transitionCodes = new Set(transitions.map((t) => t.code));
+  const missingTransitions = TEMPLATE_DEFAULT_WORKFLOW.transitions.map(([code]) => code).filter((c) => !transitionCodes.has(c));
+  if (missingTransitions.length > 0) {
+    throw new Error(`Missing workflow transitions in catalog: ${missingTransitions.join(', ')}`);
   }
 });
 

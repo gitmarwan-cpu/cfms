@@ -76,14 +76,14 @@ Runtime startup verifies `current_database() = 'cfms_db'`,
 `session_user = 'cfms_app'`, and `current_user = 'cfms_app'` before workers or
 HTTP startup.
 
-The complete 29-table runtime privilege matrix and the approved 22-sequence
+The complete 33-table runtime privilege matrix and the approved 25-sequence
 `USAGE` list are maintained in
-`CFMS-Phase-2A-Database-Role-Provisioning-Execution-Plan.md` and
-`docs/DATABASE_ROLE_SETUP.md`. The runtime receives only the matrix entries:
+`docs/DATABASE_ROLE_SETUP.md` (superseding the historical 29-table / 22-sequence baseline in `CFMS-Phase-2A-Database-Role-Provisioning-Execution-Plan.md`).
+The runtime receives only the matrix entries:
 no `TRUNCATE`, `REFERENCES`, or `TRIGGER` privileges, no sequence `SELECT` or
 `UPDATE`, and no access to `_prisma_migrations`. In particular,
-`complaint_sla_history`, `audit_logs`, and `complaint_status_history` allow
-runtime `SELECT`/`INSERT` only, never runtime `UPDATE`/`DELETE`.
+`complaint_sla_history`, `audit_logs`, `complaint_status_history`, `complaint_feedback`, and `complaint_communication_outcomes` allow
+runtime `SELECT`/`INSERT` only, never runtime `UPDATE`/`DELETE`; `user_permission_overrides` and `user_sessions` allow runtime `SELECT`/`INSERT`/`UPDATE` (soft-revoked only, never `DELETE`), as defined in `backend/prisma/grants/post-20261125100000-runtime-grants.sql` (DBA-applied after WP-02 migrations; defining the script does not establish that grants have been applied to or verified in any live database).
 
 Role creation, password injection, ownership transfer, and grants are
 deployment operations and must not be encoded with credentials in source,

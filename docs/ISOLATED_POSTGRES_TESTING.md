@@ -25,10 +25,12 @@ This document defines setup, execution, cleanup, role separation, RLS inventory,
 | `cfms_test_admin` | `LOGIN`, `NOINHERIT`, `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOBYPASSRLS` | Scoped fixture cleanup on registered non-immutable test records | `cfms_test_run_*` only |
 | `cfms_test_provisioner` | `LOGIN`, `NOINHERIT`, `NOSUPERUSER`, `CREATEDB`, `NOCREATEROLE`, `NOBYPASSRLS` (+ `pg_signal_backend` **isolated container only**) | Owns `cfms_test_template_*` and `cfms_test_run_*`; runs clone/drop lifecycle & crashed-run orphan sweep | `cfms_test_bootstrap_ctl` (`CREATEDB` / `DROP DATABASE` only) |
 | `cfms_test_role_verifier` | `LOGIN`, `NOINHERIT`, `NOSUPERUSER`, `NOCREATEDB`, `CREATEROLE`, `NOBYPASSRLS` | Isolated-container-only role for `tests/runtimeRoleVerification.test.js` (`CREATE ROLE` / `DROP ROLE` edge checks + `WITH GRANT OPTION` on `complaint_sla_history` only) | `cfms_test_run_*` when `role-verification` suite runs |
+| `cfms_email_worker` | `LOGIN`, `NOINHERIT`, `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`, `NOBYPASSRLS` | Dedicated least-privilege email outbox worker; receives restricted table/function grants from email grant scripts | `cfms_test_run_*` disposable clones only; `CONNECT` is revoked on the template and granted on each clone |
 
+`cfms_email_worker` is created by `backend/docker/isolated-postgres/init/01-init-isolated-roles.sh`, not by a grant script. The email grant scripts validate that it exists with the expected restricted attributes and fail closed otherwise; they grant limited access to email outbox, suppression, and bounce data plus designated worker functions. During template finalization, database `CONNECT` is revoked from this role. The isolated runner grants `CONNECT` and `TEMPORARY` on each disposable clone, then drops that clone in its `finally` teardown; any remaining permitted test-role sessions may be terminated during teardown. The worker role therefore has no template database connection and its clone access ends with that disposable database.
 
 ### Necessity Justification for Isolated `pg_signal_backend`
-In PostgreSQL 16, `DROP DATABASE ... WITH (FORCE)` or `pg_terminate_backend(pid)` requires `pg_signal_backend` (or superuser) to terminate residual sessions belonging to *other* roles (`cfms_app`, `cfms_test_admin`, `cfms_test_role_verifier`). Wait-and-drain closes pools first; `pg_signal_backend` is granted **only** inside `backend/docker/isolated-postgres/init/01-init-isolated-roles.sh` (verified non-shared container with `cfms_db`/`odoo` absent) to guarantee deterministic cleanup after timed-out or crashed Jest workers.
+In PostgreSQL 16, `DROP DATABASE ... WITH (FORCE)` or `pg_terminate_backend(pid)` requires `pg_signal_backend` (or superuser) to terminate residual sessions belonging to *other* roles (`cfms_app`, `cfms_test_admin`, `cfms_test_role_verifier`, `cfms_email_worker`). Wait-and-drain closes pools first; `pg_signal_backend` is granted **only** inside `backend/docker/isolated-postgres/init/01-init-isolated-roles.sh` (verified non-shared container with `cfms_db`/`odoo` absent) to guarantee deterministic cleanup after timed-out or crashed Jest workers.
 
 ---
 
@@ -42,7 +44,7 @@ In PostgreSQL 16, `DROP DATABASE ... WITH (FORCE)` or `pg_terminate_backend(pid)
 
 ### Explicit Per-Table Privileges for `cfms_test_admin` (35-table core cleanup matrix + `_prisma_migrations`)
 
-This matrix covers the 35 core tables listed below; it is not the full schema inventory, which currently has 38 active tables.
+This matrix covers the 35 core tables listed below; it is not the full schema inventory, which currently has 38 active tables. The email tables are not listed in this cleanup matrix.
 
 | Category | Tables | Privileges | Behavior / Constraints |
 | :--- | :--- | :--- | :--- |

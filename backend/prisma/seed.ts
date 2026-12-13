@@ -7,7 +7,6 @@ import {
   TEST_MIGRATION_DATABASE,
 } from '../src/prisma/migrationIdentity';
 import { POSTGRES_ROLE } from '../src/config/testDatabaseUrl';
-import bcrypt from 'bcryptjs';
 
 type Db = PrismaClient | Prisma.TransactionClient;
 
@@ -280,18 +279,48 @@ const PERMISSIONS = [
   ['complaints.create', 'complaints', 'تسجيل شكوى نيابة عن مستفيد (حالة حضورية/هاتفية)'], ['complaints.assign', 'complaints', 'إسناد الشكاوى لموظف/قسم/فريق'],
   ['complaints.transfer', 'complaints', 'تحويل الشكوى بين الأقسام/الفروع'], ['complaints.close', 'complaints', 'إغلاق الشكوى'],
   ['complaints.reclassify', 'complaints', 'إعادة تصنيف الشكاوى'], ['complaints.escalate', 'complaints', 'تصعيد الشكوى'],
+  ['complaints.escalation.manage', 'complaints', 'إدارة قواعد وإعدادات تصعيد الشكاوى'],
   ['audit.view', 'audit', 'عرض سجل التدقيق'],
   ['notifications.outbox.view', 'notifications', 'عرض صحة صندوق الإشعارات'],
+  ['users.create', 'users', 'إنشاء المستخدمين'], ['users.update', 'users', 'تعديل المستخدمين'],
+  ['users.delete', 'users', 'حذف أو إلغاء تفعيل المستخدمين'], ['users.export', 'users', 'تصدير المستخدمين'],
+  ['roles.create', 'roles', 'إنشاء الأدوار'], ['roles.update', 'roles', 'تعديل الأدوار والصلاحيات'],
+  ['roles.delete', 'roles', 'حذف الأدوار'], ['roles.assign', 'roles', 'إسناد الأدوار للمستخدمين'],
+  ['audit_logs.view', 'audit', 'عرض سجل تدقيق المستأجر'], ['audit_logs.export', 'audit', 'تصدير سجل تدقيق المستأجر'],
+  ['sessions.view', 'sessions', 'عرض جلسات وأجهزة المستخدمين'], ['sessions.revoke', 'sessions', 'إلغاء جلسات المستخدمين'],
+  ['permissions.assign', 'permissions', 'منح أو رفض الصلاحيات الفردية للمستخدمين'],
 ] as const;
+// New catalogue entries are deliberately excluded.  A seed re-run must never
+// silently broaden an existing role, including the system tenant admin role.
+const ADMIN_DEFAULT_PERMISSION_CODES = new Set([
+  'organization.view', 'organization.manage', 'reference_data.view', 'reference_data.manage',
+  'org_structure.view', 'org_structure.manage', 'users.view', 'users.manage',
+  'roles.view', 'roles.manage', 'complaints.view_own', 'complaints.view_all',
+  'complaints.create', 'complaints.assign', 'complaints.transfer', 'complaints.close',
+  'complaints.reclassify', 'complaints.escalate', 'audit.view', 'notifications.outbox.view',
+]);
 const PLATFORM_PERMISSIONS = [
   ['platform.tenant.create', 'إنشاء المستأجرين وإعدادهم'],
   ['platform.tenant.lifecycle', 'إدارة دورة حياة المستأجرين'],
   ['platform.users.manage', 'إدارة مستخدمي المنصة'],
+  ['platform.users.view_tenant_roles', 'عرض تعيينات أدوار المستأجرين'],
   ['platform.roles.manage', 'إدارة أدوار المنصة'],
   ['platform.memberships.manage', 'إدارة عضويات المستأجرين'],
   ['platform.audit.view', 'عرض سجل تدقيق المنصة'],
   ['platform.settings.manage', 'إدارة إعدادات المنصة'],
 ] as const;
+// This deliberately remains separate from the permission catalog.  A newly
+// introduced permission must never become an implicit grant for an existing
+// platform role.
+const PLATFORM_ADMIN_DEFAULT_PERMISSION_CODES = new Set([
+  'platform.tenant.create',
+  'platform.tenant.lifecycle',
+  'platform.users.manage',
+  'platform.roles.manage',
+  'platform.memberships.manage',
+  'platform.audit.view',
+  'platform.settings.manage',
+]);
 const STAFF_DEFAULT_CODES = ['organization.view', 'reference_data.view', 'org_structure.view', 'complaints.view_own'];
 
 const WORKFLOW_STATES = [
@@ -463,8 +492,9 @@ const seedPermissions = async (db: Db, roleIds: { adminId: number; staffId: numb
       permissionIds.set(code, created.id);
     }
   }
-  const allPermissionIds = [...permissionIds.values()].map((id) => ({ id }));
-  for (const { id: permissionId } of allPermissionIds) {
+  for (const code of ADMIN_DEFAULT_PERMISSION_CODES) {
+    const permissionId = permissionIds.get(code);
+    if (permissionId === undefined) return fail(`Admin default permission '${code}' is not defined`);
     const existing = await db.role_permissions.findFirst({ where: { role_id: roleIds.adminId, permission_id: permissionId } });
     if (!existing) await db.role_permissions.create({ data: { role_id: roleIds.adminId, permission_id: permissionId, created_at: now } });
   }
@@ -483,31 +513,11 @@ const seedPlatformPermissions = async (db: Db, platformAdminRoleId: number): Pro
       data: { code, module: 'platform', description_ar, create_date: now, write_date: now },
     });
     if (existing) assertSame({ module: 'platform', description_ar }, { module: existing.module, description_ar: existing.description_ar }, `permission ${code}`);
-    const assignment = await db.role_permissions.findFirst({ where: { role_id: platformAdminRoleId, permission_id: permission.id } });
-    if (!assignment) await db.role_permissions.create({ data: { role_id: platformAdminRoleId, permission_id: permission.id, created_at: now } });
+    if (PLATFORM_ADMIN_DEFAULT_PERMISSION_CODES.has(code)) {
+      const assignment = await db.role_permissions.findFirst({ where: { role_id: platformAdminRoleId, permission_id: permission.id } });
+      if (!assignment) await db.role_permissions.create({ data: { role_id: platformAdminRoleId, permission_id: permission.id, created_at: now } });
+    }
   }
-};
-
-const seedBootstrapOrganization = async (db: Db, adminRoleId: number, platformAdminRoleId: number): Promise<void> => {
-  const anyOrganization = await db.organizations.findFirst({ select: { id: true } });
-  if (anyOrganization) return;
-  const email = process.env.BOOTSTRAP_ADMIN_EMAIL?.trim();
-  const password = process.env.BOOTSTRAP_ADMIN_PASSWORD;
-  if (!email || !password) return fail('BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD are required for first-install bootstrap');
-  const passwordHash = await bcrypt.hash(password, 10);
-  const organization = await db.organizations.create({ data: {
-    legal_name: 'المؤسسة الافتراضية', short_name: 'Default Org', slug: 'default-org',
-    description: 'مؤسسة افتراضية تلقائية عند أول تنصيب - يمكن للمدير إعادة تسميتها وتهيئتها', country: 'Yemen',
-    default_language: 'ar', timezone: 'Asia/Aden', date_format: 'DD/MM/YYYY', primary_color: '#0e5f66',
-    secondary_color: '#0a464b', accent_color: '#c77b3f', anonymous_complaints_policy: 'allowed',
-    notification_settings: {}, is_active: true, create_date: now, write_date: now,
-  } });
-  const existingUser = await db.users.findUnique({ where: { email } });
-  if (existingUser) fail(`Bootstrap email '${email}' already belongs to an existing user`);
-  const user = await db.users.create({ data: { full_name: 'مدير المنصة', email, password_hash: passwordHash, is_active: true, default_organization_id: organization.id, create_date: now, write_date: now } });
-  await db.user_organizations.create({ data: { user_id: user.id, organization_id: organization.id, is_primary: true, is_active: true, create_date: now, write_date: now } });
-  await db.user_roles.create({ data: { user_id: user.id, role_id: adminRoleId, organization_id: organization.id, create_date: now, write_date: now } });
-  await db.user_platform_roles.create({ data: { user_id: user.id, role_id: platformAdminRoleId, create_date: now, write_date: now } });
 };
 
 const seedOrgUnitTypes = async (db: Db): Promise<void> => {
@@ -551,7 +561,6 @@ const runSeed = async (db: Db): Promise<void> => {
   const roles = await verifySystemRoles(db);
   await seedPermissions(db, roles);
   await seedPlatformPermissions(db, roles.platformAdminId);
-  await seedBootstrapOrganization(db, roles.adminId, roles.platformAdminId);
   await seedOrgUnitTypes(db);
   await seedWorkflow(db);
 };

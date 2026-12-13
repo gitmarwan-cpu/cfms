@@ -32,8 +32,16 @@ export type RuntimeRoleVerificationOptions = {
   expectedRole?: string;
 };
 
-export const evaluateRuntimeRoleRows = (
+type AppendOnlyTableName = 'complaint_sla_history' | 'audit_logs';
+
+const APPEND_ONLY_REGCLASS: Record<AppendOnlyTableName, string> = {
+  complaint_sla_history: 'public.complaint_sla_history',
+  audit_logs: 'public.audit_logs',
+};
+
+const evaluateAppendOnlyRoleRows = (
   rows: RuntimeRoleRow[],
+  tableName: AppendOnlyTableName,
   { expectedDatabase = RUNTIME_DATABASE, expectedRole = RUNTIME_ROLE }: RuntimeRoleVerificationOptions = {}
 ): string[] => {
   const role = rows.find((candidate) => candidate.is_runtime_role);
@@ -48,12 +56,12 @@ export const evaluateRuntimeRoleRows = (
   if (role.can_create_role) problems.push('role can create or alter roles');
   if (role.is_replication) problems.push('role has replication privileges');
   if (role.bypasses_rls) problems.push('role bypasses row-level security');
-  if (!role.can_select) problems.push('role lacks SELECT on complaint_sla_history');
-  if (!role.can_insert) problems.push('role lacks INSERT on complaint_sla_history');
-  if (role.can_update) problems.push('role has UPDATE on complaint_sla_history');
-  if (role.can_delete) problems.push('role has DELETE on complaint_sla_history');
+  if (!role.can_select) problems.push(`role lacks SELECT on ${tableName}`);
+  if (!role.can_insert) problems.push(`role lacks INSERT on ${tableName}`);
+  if (role.can_update) problems.push(`role has UPDATE on ${tableName}`);
+  if (role.can_delete) problems.push(`role has DELETE on ${tableName}`);
   if (rows.some((candidate) => candidate.is_runtime_role && candidate.reachable_role === role.table_owner)) {
-    problems.push('runtime role owns complaint_sla_history');
+    problems.push(`runtime role owns ${tableName}`);
   }
 
   for (const candidate of rows.filter((reachable) => !reachable.is_runtime_role)) {
@@ -68,7 +76,7 @@ export const evaluateRuntimeRoleRows = (
       problems.push(`runtime role has ADMIN capability on ${candidate.reachable_role}`);
     }
     if (candidate.reachable_role === role.table_owner && (hasEffectivePath || hasAdminCapability)) {
-      problems.push(`runtime role can reach the complaint_sla_history owner role ${candidate.reachable_role}`);
+      problems.push(`runtime role can reach the ${tableName} owner role ${candidate.reachable_role}`);
     }
     // PostgreSQL role attributes are special privileges. They are usable only
     // after SET ROLE, not merely through inherited object privileges.
@@ -88,17 +96,31 @@ export const evaluateRuntimeRoleRows = (
       problems.push(`runtime role can reach RLS-bypass role ${candidate.reachable_role}`);
     }
     if (hasEffectivePath && candidate.can_update) {
-      problems.push(`reachable role ${candidate.reachable_role} has UPDATE on complaint_sla_history`);
+      problems.push(`reachable role ${candidate.reachable_role} has UPDATE on ${tableName}`);
     }
     if (hasEffectivePath && candidate.can_delete) {
-      problems.push(`reachable role ${candidate.reachable_role} has DELETE on complaint_sla_history`);
+      problems.push(`reachable role ${candidate.reachable_role} has DELETE on ${tableName}`);
     }
   }
 
   return problems;
 };
 
-const readRuntimeRoleRows = async (client: PrismaClient): Promise<RuntimeRoleRow[]> => {
+export const evaluateRuntimeRoleRows = (
+  rows: RuntimeRoleRow[],
+  options: RuntimeRoleVerificationOptions = {}
+): string[] => evaluateAppendOnlyRoleRows(rows, 'complaint_sla_history', options);
+
+export const evaluateAuditLogRoleRows = (
+  rows: RuntimeRoleRow[],
+  options: RuntimeRoleVerificationOptions = {}
+): string[] => evaluateAppendOnlyRoleRows(rows, 'audit_logs', options);
+
+const readAppendOnlyRoleRows = async (
+  client: PrismaClient,
+  tableName: AppendOnlyTableName
+): Promise<RuntimeRoleRow[]> => {
+  const regclassName = APPEND_ONLY_REGCLASS[tableName];
   // The recursive walk includes every membership edge so a path with all
   // options false is visible but is not treated as an effective privilege.
   // INHERIT requires every membership edge's inherit_option; the role-level
@@ -169,23 +191,32 @@ const readRuntimeRoleRows = async (client: PrismaClient): Promise<RuntimeRoleRow
       reachable.rolcreaterole AS can_create_role,
       reachable.rolreplication AS is_replication,
       reachable.rolbypassrls AS bypasses_rls,
-      has_table_privilege(reachable.rolname, 'public.complaint_sla_history', 'SELECT') AS can_select,
-      has_table_privilege(reachable.rolname, 'public.complaint_sla_history', 'INSERT') AS can_insert,
-      has_table_privilege(reachable.rolname, 'public.complaint_sla_history', 'UPDATE') AS can_update,
-      has_table_privilege(reachable.rolname, 'public.complaint_sla_history', 'DELETE') AS can_delete
+      has_table_privilege(reachable.rolname, ${regclassName}, 'SELECT') AS can_select,
+      has_table_privilege(reachable.rolname, ${regclassName}, 'INSERT') AS can_insert,
+      has_table_privilege(reachable.rolname, ${regclassName}, 'UPDATE') AS can_update,
+      has_table_privilege(reachable.rolname, ${regclassName}, 'DELETE') AS can_delete
     FROM reachable_roles reachable
     CROSS JOIN pg_class table_ref
-    WHERE table_ref.oid = 'public.complaint_sla_history'::regclass
+    WHERE table_ref.oid = ${regclassName}::regclass
   `);
   return rows;
 };
 
 export const verifyRuntimeDatabaseRole = async (client: PrismaClient): Promise<void> => {
-  const rows = await readRuntimeRoleRows(client);
+  const rows = await readAppendOnlyRoleRows(client, 'complaint_sla_history');
   const problems = evaluateRuntimeRoleRows(rows);
 
   if (problems.length > 0) {
     throw new Error(`Runtime database role verification failed: ${problems.join('; ')}`);
+  }
+};
+
+export const verifyAuditLogDatabaseRole = async (client: PrismaClient): Promise<void> => {
+  const rows = await readAppendOnlyRoleRows(client, 'audit_logs');
+  const problems = evaluateAuditLogRoleRows(rows);
+
+  if (problems.length > 0) {
+    throw new Error(`Audit log database role verification failed: ${problems.join('; ')}`);
   }
 };
 
@@ -200,9 +231,24 @@ export const verifyRuntimeDatabaseRoleForTest = async (
   // This test-only entry point permits isolated database fixtures to use their
   // disposable database/role names. Production always uses the fixed entry
   // point above and cannot override cfms_db/cfms_app.
-  const rows = await readRuntimeRoleRows(client);
+  const rows = await readAppendOnlyRoleRows(client, 'complaint_sla_history');
   const problems = evaluateRuntimeRoleRows(rows, options);
   if (problems.length > 0) {
     throw new Error(`Runtime database role verification failed: ${problems.join('; ')}`);
+  }
+};
+
+export const verifyAuditLogDatabaseRoleForTest = async (
+  client: PrismaClient,
+  options: RuntimeRoleVerificationOptions
+): Promise<void> => {
+  if (process.env.NODE_ENV !== 'test') {
+    throw new Error('Parameterized audit log role verification is test-only');
+  }
+
+  const rows = await readAppendOnlyRoleRows(client, 'audit_logs');
+  const problems = evaluateAuditLogRoleRows(rows, options);
+  if (problems.length > 0) {
+    throw new Error(`Audit log database role verification failed: ${problems.join('; ')}`);
   }
 };

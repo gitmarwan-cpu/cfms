@@ -36,7 +36,7 @@ REVOKE UPDATE, DELETE ON complaint_sla_history FROM cfms_app;
 GRANT USAGE ON SEQUENCE complaint_sla_history_id_seq TO cfms_app;
 ```
 
-The complete runtime grant matrix is the following. `S/I/U/D` mean
+The core runtime table grant matrix is the following; email-specific runtime privileges are defined separately in the email grant scripts and are not listed here. `S/I/U/D` mean
 `SELECT/INSERT/UPDATE/DELETE`. No runtime `TRUNCATE`, `REFERENCES`, or
 `TRIGGER` privilege is approved on any table. The runtime role receives no
 access to `_prisma_migrations`.
@@ -66,7 +66,9 @@ access to `_prisma_migrations`.
 | `role_permissions` | S, I, D |
 | `roles` | S, I, U, D |
 | `user_organizations` | S, I, U |
+| `user_permission_overrides` | S, I, U |
 | `user_roles` | S, I, U, D |
+| `user_sessions` | S, I, U |
 | `user_platform_roles` | S, I, D |
 | `platform_settings` | S, I, U |
 | `password_reset_tokens` | S, I, U |
@@ -76,11 +78,13 @@ access to `_prisma_migrations`.
 | `workflow_transitions` | S |
 
 `complaint_sla_history`, `audit_logs`, `complaint_status_history`, `complaint_feedback`, and
-`complaint_communication_outcomes` are append-only for `cfms_app`: no `UPDATE` or `DELETE` is permitted. The same
-matrix is maintained in the Phase 2A execution plan and must be verified with
-effective PostgreSQL privileges before provisioning is accepted.
+`complaint_communication_outcomes` are append-only for `cfms_app`: no `UPDATE` or `DELETE` is permitted.
+`user_permission_overrides` and `user_sessions` are soft-revoked (`UPDATE`),
+never deleted (`DELETE` is denied). The same matrix is maintained in the Phase 2A
+execution plan and must be verified with effective PostgreSQL privileges before
+provisioning is accepted.
 
-Runtime `USAGE` is approved only on these 24 sequences:
+Runtime `USAGE` is approved only on these 25 sequences:
 
 ```text
 audit_logs_id_seq, complainants_id_seq, complaint_attachments_id_seq,
@@ -91,8 +95,76 @@ notifications_id_seq, org_unit_types_id_seq, organizations_id_seq,
 password_reset_tokens_id_seq, platform_settings_id_seq,
 reference_list_items_id_seq, reference_lists_id_seq, role_permissions_id_seq,
 roles_id_seq, sla_rules_id_seq, user_organizations_id_seq,
-user_platform_roles_id_seq, user_roles_id_seq, users_id_seq
+user_permission_overrides_id_seq, user_platform_roles_id_seq,
+user_roles_id_seq, users_id_seq
 ```
+
+### Required DBA grants after migration `20261126100000_rbac_audit_01_hardening` (RBAC-AUDIT-01)
+
+After applying migration `20261126100000_rbac_audit_01_hardening`, execute the standalone,
+transactional, idempotent script
+`backend/prisma/grants/post-rbac-audit-01-runtime-grants.sql` as `cfms_schema_owner` or
+`postgres` against `cfms_db` (or `cfms_test`) to enforce `SELECT`/`INSERT` only on
+`public.audit_logs` and verify the `audit_logs_append_only_trg` trigger:
+
+```powershell
+psql --host=localhost --port=5432 --username=cfms_schema_owner --dbname=cfms_db `
+  --set=ON_ERROR_STOP=1 --file=backend/prisma/grants/post-rbac-audit-01-runtime-grants.sql
+```
+
+Startup verification in `backend/src/server.ts` enforces both
+`verifyRuntimeDatabaseRole(prisma)` and `verifyAuditLogDatabaseRole(prisma)` outside test
+mode and fails closed if `cfms_app` (directly or via any reachable role) holds `UPDATE`,
+`DELETE`, or ownership on `audit_logs`.
+
+### Required DBA grants after migration `20261125100000_add_tenant_permission_overrides_and_sessions`
+
+Because `cfms_app` has no blanket default privileges on future objects, the DBA
+must apply the standalone, transactional, idempotent script
+`backend/prisma/grants/post-20261125100000-runtime-grants.sql` immediately after
+running WP-02 migrations (`20261125100000_add_tenant_permission_overrides_and_sessions`
+and `20261125120000_explicit_super_admin_invariant`) and **before** starting the
+updated backend application.
+
+Execution requirements:
+- Execute via `psql` with `ON_ERROR_STOP=1` as an authorized DBA
+  (`cfms_schema_owner` or `postgres`) targeting `cfms_db` or `cfms_test` only —
+  **never** as `cfms_app` and never committing secrets/credentials:
+  ```powershell
+  psql --host=localhost --port=5432 --username=cfms_schema_owner --dbname=cfms_db `
+    --set=ON_ERROR_STOP=1 --file=backend/prisma/grants/post-20261125100000-runtime-grants.sql
+  ```
+  (Substitute `--dbname=cfms_test` for the isolated test database; supply the
+  password interactively or through your secret-management/PGPASS mechanism.)
+- The script enforces fail-closed preflight and postcondition checks on role
+  attributes, object ownership (`cfms_schema_owner`), `SECURITY INVOKER`
+  trigger functions, effective privileges, `PUBLIC` ACL absence, and zero role
+  memberships for `cfms_app`.
+- `REVOKE ... FROM cfms_app` removes direct grants only and does not remove
+  privileges inherited via `PUBLIC` or role memberships; the script verifies
+  effective privileges to fail closed if any inherited grant exists.
+- Status distinction: `backend/prisma/grants/post-20261125100000-runtime-grants.sql`
+  **defines** the required privileges in source control; it does not imply that
+  the grants have been **applied** to or **verified** in any live `cfms_db` or
+  `cfms_test` database.
+
+Core grant/revocation statements in that script:
+
+```sql
+GRANT SELECT, INSERT, UPDATE ON TABLE public.user_permission_overrides TO cfms_app;
+REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.user_permission_overrides FROM cfms_app;
+GRANT USAGE ON SEQUENCE public.user_permission_overrides_id_seq TO cfms_app;
+REVOKE SELECT, UPDATE ON SEQUENCE public.user_permission_overrides_id_seq FROM cfms_app;
+
+GRANT SELECT, INSERT, UPDATE ON TABLE public.user_sessions TO cfms_app;
+REVOKE DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.user_sessions FROM cfms_app;
+```
+
+Deployment note: Existing stateless JWTs issued prior to this migration carry
+no `jti` / `user_sessions` record and are rejected fail-closed with HTTP 401.
+Deploy via a coordinated cutover (migration + DBA grants -> replace all backend
+instances together) rather than mixed-version rolling nodes; all active users
+must re-authenticate.
 
 The seven sequences `countries_id_seq`, `districts_id_seq`,
 `governorates_id_seq`, `permissions_id_seq`, `workflow_definitions_id_seq`,

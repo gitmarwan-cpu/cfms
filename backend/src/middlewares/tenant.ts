@@ -1,5 +1,6 @@
 import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
+import { runWithRlsContext } from '../utils/rlsContext';
 
 const mapOrganization = (organization: any) => ({
   id: organization.id,
@@ -103,7 +104,7 @@ export const resolvePublicTenant = async (req: any, res: any, next: (error?: unk
 
     req.organizationId = organization.id;
     req.organization = mapOrganization(organization);
-    next();
+    runWithRlsContext({ mode: 'tenant', organizationId: organization.id }, () => next());
   } catch (error) {
     next(error);
   }
@@ -144,7 +145,7 @@ export const resolveAuthenticatedTenant = async (
         : null;
       if (!membership) throw new ApiError(403, 'لا تملك عضوية في هذه المؤسسة');
       req.organizationId = membership.organization_id;
-      next();
+      runWithRlsContext({ mode: 'tenant', organizationId: membership.organization_id }, () => next());
       return;
     }
 
@@ -170,7 +171,7 @@ export const resolveAuthenticatedTenant = async (
     if (!membership) throw new ApiError(403, 'المؤسسة الافتراضية لم تعد فعّالة لهذا المستخدم');
 
     req.organizationId = membership.organization_id;
-    next();
+    runWithRlsContext({ mode: 'tenant', organizationId: membership.organization_id }, () => next());
   } catch (error) {
     next(error);
   }

@@ -4,6 +4,8 @@ import catchAsync from '../utils/catchAsync';
 import * as platformUserService from '../services/platformUserService';
 import * as platformMembershipService from '../services/platformMembershipService';
 import * as platformMembershipDiscoveryService from '../services/platformMembershipDiscoveryService';
+import * as roleService from '../services/roleService';
+import * as mfaService from '../services/mfaService';
 const listUsers = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const result = await platformUserService.listUsers({
     page: req.query.page,
@@ -23,17 +25,32 @@ const listMembershipUserOptions = catchAsync(async (req: AppRequest, res: AppRes
   res.status(200).json({ success: true, ...result });
 });
 
+const listAssignablePlatformRoles = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const data = await roleService.listAssignablePlatformRoles(req.user!.id);
+  res.status(200).json({ success: true, data });
+});
+
 const getUserById = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const includeMembershipDetails = req.user?.platformPermissions?.includes('platform.memberships.manage') ?? false;
+  const includeTenantRoleAssignments = req.user?.platformPermissions?.includes('platform.users.view_tenant_roles') ?? false;
   res.status(200).json({
     success: true,
-    data: await platformUserService.getUserById(req.params.userId, { includeMembershipDetails }),
+    data: await platformUserService.getUserById(req.params.userId, {
+      includeMembershipDetails,
+      includeTenantRoleAssignments,
+      includePlatformRoles: true,
+    }),
   });
 });
 
 const createUser = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const user = await platformUserService.createUser(req.body, req.user!.id);
   res.status(201).json({ success: true, message: 'تم إنشاء المستخدم بنجاح', data: user });
+});
+
+const provisionPlatformUser = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const provisionedUser = await platformUserService.provisionPlatformUser(req.body, req.user!.id);
+  res.status(201).json({ success: true, message: 'تم توفير مستخدم المنصة بنجاح', data: provisionedUser });
 });
 
 const deactivateUser = catchAsync(async (req: AppRequest, res: AppResponse) => {
@@ -50,13 +67,19 @@ const assignPlatformRole = catchAsync(async (req: AppRequest, res: AppResponse) 
   const assignment = await platformUserService.assignPlatformRole(
     req.params.userId,
     req.body.roleId,
-    req.user!.id
+    req.user!.id,
+    { requireApproval: true, approvalRequestId: req.body?.approvalRequestId }
   );
   res.status(201).json({ success: true, message: 'تم إسناد دور المنصة بنجاح', data: assignment });
 });
 
 const revokePlatformRole = catchAsync(async (req: AppRequest, res: AppResponse) => {
-  await platformUserService.revokePlatformRole(req.params.userId, req.params.roleId, req.user!.id);
+  await platformUserService.revokePlatformRole(
+    req.params.userId,
+    req.params.roleId,
+    req.user!.id,
+    { requireApproval: true, approvalRequestId: req.body?.approvalRequestId ?? req.query?.approvalRequestId }
+  );
   res.status(200).json({ success: true, message: 'تم إلغاء دور المنصة بنجاح' });
 });
 
@@ -65,6 +88,8 @@ const listTenantMemberships = catchAsync(async (req: AppRequest, res: AppRespons
     page: req.query.page,
     limit: req.query.limit,
     search: req.query.search,
+  }, {
+    includeTenantRoleAssignments: req.user?.platformPermissions?.includes('platform.users.view_tenant_roles') ?? false,
   });
   res.status(200).json({ success: true, ...result });
 });
@@ -120,12 +145,44 @@ const updateUser = catchAsync(async (req: AppRequest, res: AppResponse) => {
   res.status(200).json({ success: true, message: 'تم تحديث بيانات المستخدم بنجاح', data: user });
 });
 
+const updateSuperAdminStatus = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const user = await platformUserService.updateSuperAdminStatus(
+    req.params.userId,
+    req.body.isSuperAdmin,
+    req.user!.id,
+    { requireApproval: true, approvalRequestId: req.body?.approvalRequestId }
+  );
+  res.status(200).json({
+    success: true,
+    message: req.body.isSuperAdmin
+      ? 'تم منح صفة المدير الأعلى للمنصة بنجاح'
+      : 'تم إلغاء صفة المدير الأعلى للمنصة بنجاح',
+    data: user,
+  });
+});
+
+const resetUserMfa = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const result = await mfaService.adminResetUserMfa(req.params.userId, req.user!.id, {
+    reason: req.body?.reason,
+    approvalRequestId: req.body?.approvalRequestId,
+  });
+  res.status(200).json({
+    success: true,
+    message: 'تمت إعادة تعيين المصادقة متعددة العوامل وإبطال جميع الجلسات بنجاح',
+    data: result,
+  });
+});
+
 export {
   listUsers,
   listMembershipUserOptions,
+  listAssignablePlatformRoles,
   getUserById,
   createUser,
+  provisionPlatformUser,
   updateUser,
+  updateSuperAdminStatus,
+  resetUserMfa,
   deactivateUser,
   activateUser,
   assignPlatformRole,

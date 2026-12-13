@@ -16,7 +16,11 @@ const platformTenantLifecycle = [
 
 const platformTenantDirectory = [
   authenticate,
-  authorizeAnyPlatformPermission('platform.tenant.lifecycle', 'platform.memberships.manage'),
+  authorizeAnyPlatformPermission(
+    'platform.tenant.lifecycle',
+    'platform.memberships.manage',
+    'platform.users.view_tenant_roles'
+  ),
 ];
 
 router.get(
@@ -31,6 +35,27 @@ router.get(
   ...platformTenantLifecycle,
   validate(platformTenantDiscoveryValidation.detail),
   platformTenantController.getTenant
+);
+
+router.patch(
+  '/tenants/:organizationId',
+  ...platformTenantLifecycle,
+  validate(platformTenantDiscoveryValidation.detail),
+  platformTenantController.updateTenant
+);
+
+router.get(
+  '/tenants/:organizationId/summary',
+  ...platformTenantLifecycle,
+  validate(platformTenantDiscoveryValidation.detail),
+  platformTenantController.getTenantSummary
+);
+
+router.post(
+  '/tenants/:organizationId/admins',
+  ...platformTenantLifecycle,
+  validate(platformTenantDiscoveryValidation.detail),
+  platformTenantController.assignTenantAdmin
 );
 
 // Platform scope only: deliberately no tenant-resolution middleware.
@@ -50,6 +75,7 @@ const lifecycleRoute = (nextStatus: LifecycleStatus) => [
 ];
 
 router.patch('/tenants/:organizationId/suspend', ...lifecycleRoute('suspended'));
+router.patch('/tenants/:organizationId/activate', ...lifecycleRoute('active'));
 router.patch('/tenants/:organizationId/reactivate', ...lifecycleRoute('active'));
 router.patch('/tenants/:organizationId/deactivate', ...lifecycleRoute('deactivated'));
 router.patch('/tenants/:organizationId/archive', ...lifecycleRoute('archived'));

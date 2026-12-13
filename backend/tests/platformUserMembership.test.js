@@ -15,6 +15,8 @@ describe('Phase 2C platform user and membership administration', () => {
   let tenantUserToken;
   let membershipsOnlyToken;
   let usersOnlyToken;
+  let rolesOnlyToken;
+  let tenantRolesOnlyToken;
   let managedTenant;
   let createdUserId;
   let membershipUser;
@@ -41,6 +43,68 @@ describe('Phase 2C platform user and membership administration', () => {
       },
     });
     platformToken = tokenFor(platformAdmin.id);
+
+    // This is an explicit test grant, not a default grant to platform_admin.
+    const tenantRoleVisibilityPermission = await prisma.permissions.findUnique({
+      where: { code: 'platform.users.view_tenant_roles' },
+    });
+    const platformAdminTenantRoleViewer = await prisma.roles.create({
+      data: {
+        code: `phase2c-platform-admin-tenant-roles-${unique()}`,
+        name_ar: 'عارض أدوار مستأجرين للاختبار',
+        scope: 'platform',
+        is_system: false,
+        create_date: now,
+        write_date: now,
+      },
+    });
+    await prisma.role_permissions.create({
+      data: {
+        role_id: platformAdminTenantRoleViewer.id,
+        permission_id: tenantRoleVisibilityPermission.id,
+        created_at: now,
+      },
+    });
+    await prisma.user_platform_roles.create({
+      data: {
+        user_id: platformAdmin.id,
+        role_id: platformAdminTenantRoleViewer.id,
+        create_date: now,
+        write_date: now,
+      },
+    });
+
+    const tenantRolesOnlyUser = await prisma.users.create({
+      data: {
+        full_name: 'Phase 2C Tenant Roles Only',
+        email: `phase2c-tenant-roles-only-${unique()}@cfms.local`,
+        password_hash: 'not-used',
+        is_active: true,
+        create_date: now,
+        write_date: now,
+      },
+    });
+    const tenantRolesOnlyRole = await prisma.roles.create({
+      data: {
+        code: `phase2c-tenant-roles-only-${unique()}`,
+        name_ar: 'Phase 2C Tenant Roles Only',
+        scope: 'platform',
+        is_system: false,
+        create_date: now,
+        write_date: now,
+      },
+    });
+    await prisma.role_permissions.create({
+      data: {
+        role_id: tenantRolesOnlyRole.id,
+        permission_id: tenantRoleVisibilityPermission.id,
+        created_at: now,
+      },
+    });
+    await prisma.user_platform_roles.create({
+      data: { user_id: tenantRolesOnlyUser.id, role_id: tenantRolesOnlyRole.id, create_date: now, write_date: now },
+    });
+    tenantRolesOnlyToken = tokenFor(tenantRolesOnlyUser.id);
 
     const membershipsOnlyUser = await prisma.users.create({
       data: {
@@ -99,6 +163,45 @@ describe('Phase 2C platform user and membership administration', () => {
       data: { user_id: usersOnlyUser.id, role_id: usersRole.id, create_date: now, write_date: now },
     });
     usersOnlyToken = tokenFor(usersOnlyUser.id);
+
+    const rolesOnlyUser = await prisma.users.create({
+      data: {
+        full_name: 'Phase 2C Roles Only',
+        email: `phase2c-roles-only-${unique()}@cfms.local`,
+        password_hash: 'not-used',
+        is_active: true,
+        create_date: now,
+        write_date: now,
+      },
+    });
+    let rolesPermission = await prisma.permissions.findUnique({ where: { code: 'platform.roles.manage' } });
+    if (!rolesPermission) {
+      rolesPermission = await prisma.permissions.create({
+        data: {
+          code: 'platform.roles.manage',
+          module: 'platform',
+          create_date: now,
+          write_date: now,
+        },
+      });
+    }
+    const rolesOnlyRole = await prisma.roles.create({
+      data: {
+        code: `phase2c-roles-only-${unique()}`,
+        name_ar: 'Phase 2C Roles Only',
+        scope: 'platform',
+        is_system: false,
+        create_date: now,
+        write_date: now,
+      },
+    });
+    await prisma.role_permissions.create({
+      data: { role_id: rolesOnlyRole.id, permission_id: rolesPermission.id, created_at: now },
+    });
+    await prisma.user_platform_roles.create({
+      data: { user_id: rolesOnlyUser.id, role_id: rolesOnlyRole.id, create_date: now, write_date: now },
+    });
+    rolesOnlyToken = tokenFor(rolesOnlyUser.id);
 
     managedTenant = await createOrganization({ legalName: 'Phase 2C Managed Tenant', slug: `phase2c-managed-${unique()}` });
     const tenantAdmin = await createUserWithRole({
@@ -176,6 +279,106 @@ describe('Phase 2C platform user and membership administration', () => {
     expect(tenantResponse.status).toBe(403);
   });
 
+  it('separates tenant role-assignment visibility from membership management', async () => {
+    await request(app)
+      .post(tenantUserUrl(membershipUser.user.id))
+      .set('Authorization', `Bearer ${platformToken}`);
+    await request(app)
+      .post(tenantUserUrl(membershipUser.user.id, 'roles'))
+      .set('Authorization', `Bearer ${platformToken}`)
+      .send({ roleId: global.__rbacRoles.staffRole.id });
+
+    const membershipManager = await request(app)
+      .get(`/api/platform/tenants/${managedTenant.id}/memberships`)
+      .set('Authorization', `Bearer ${membershipsOnlyToken}`);
+    expect(membershipManager.status).toBe(200);
+    expect(membershipManager.body.tenantRoleAssignmentsVisible).toBe(false);
+    expect(membershipManager.body.data.every((membership) => membership.tenantRoles.length === 0)).toBe(true);
+
+    const roleViewer = await request(app)
+      .get(`/api/platform/tenants/${managedTenant.id}/memberships`)
+      .set('Authorization', `Bearer ${tenantRolesOnlyToken}`);
+    expect(roleViewer.status).toBe(200);
+    expect(roleViewer.body.tenantRoleAssignmentsVisible).toBe(true);
+    expect(roleViewer.body.data.find((membership) => membership.userId === membershipUser.user.id).tenantRoles)
+      .toEqual(expect.arrayContaining([expect.objectContaining({ roleId: global.__rbacRoles.staffRole.id, assignmentState: 'active' })]));
+
+    const roleMutationDenied = await request(app)
+      .post(tenantUserUrl(membershipUser.user.id, 'roles'))
+      .set('Authorization', `Bearer ${membershipsOnlyToken}`)
+      .send({ roleId: global.__rbacRoles.staffRole.id });
+    expect(roleMutationDenied.status).toBe(403);
+  });
+
+  it('lists only assignable platform roles for user managers without changing role management authorization', async () => {
+    const now = new Date();
+    const inactivePlatformRole = await prisma.roles.create({
+      data: {
+        code: `phase2c-inactive-assignable-${unique()}`,
+        name_ar: 'Inactive Assignable Role',
+        scope: 'platform',
+        is_active: false,
+        create_date: now,
+        write_date: now,
+      },
+    });
+    const tenantRole = await prisma.roles.create({
+      data: {
+        code: `phase2c-tenant-assignable-${unique()}`,
+        name_ar: 'Tenant Assignable Role',
+        scope: 'tenant',
+        create_date: now,
+        write_date: now,
+      },
+    });
+    const organizationBoundPlatformRole = await prisma.roles.create({
+      data: {
+        code: `phase2c-org-assignable-${unique()}`,
+        name_ar: 'Organization Bound Platform Role',
+        scope: 'platform',
+        organization_id: managedTenant.id,
+        create_date: now,
+        write_date: now,
+      },
+    });
+    const roleCountBefore = await prisma.roles.count();
+    const platformPermissionCountBefore = await prisma.permissions.count();
+    const permissionCountBefore = await prisma.role_permissions.count();
+
+    const response = await request(app)
+      .get('/api/platform/users/assignable-roles')
+      .set('Authorization', `Bearer ${usersOnlyToken}`);
+    expect(response.status).toBe(200);
+    expect(response.body.data).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: global.__rbacRoles.platformAdminRole.id, nameAr: 'مدير المنصة' }),
+    ]));
+    expect(response.body.data.some((role) => [inactivePlatformRole.id, tenantRole.id, organizationBoundPlatformRole.id].includes(role.id))).toBe(false);
+    expect(response.body.data.every((role) => Object.keys(role).sort().join(',') === 'description,id,nameAr,nameEn')).toBe(true);
+    expect(await prisma.roles.count()).toBe(roleCountBefore);
+    expect(await prisma.permissions.count()).toBe(platformPermissionCountBefore);
+    expect(await prisma.role_permissions.count()).toBe(permissionCountBefore);
+
+    const rolesOnly = await request(app)
+      .get('/api/platform/users/assignable-roles')
+      .set('Authorization', `Bearer ${rolesOnlyToken}`);
+    expect(rolesOnly.status).toBe(403);
+
+    const noPlatformPermission = await request(app)
+      .get('/api/platform/users/assignable-roles')
+      .set('Authorization', `Bearer ${membershipsOnlyToken}`);
+    expect(noPlatformPermission.status).toBe(403);
+
+    const existingRolesDenied = await request(app)
+      .get('/api/platform/roles')
+      .set('Authorization', `Bearer ${usersOnlyToken}`);
+    expect(existingRolesDenied.status).toBe(403);
+
+    const existingRolesAllowed = await request(app)
+      .get('/api/platform/roles')
+      .set('Authorization', `Bearer ${rolesOnlyToken}`);
+    expect(existingRolesAllowed.status).toBe(200);
+  });
+
   it('lists, views, and creates active platform users without membership or platform role assignment', async () => {
     const list = await request(app)
       .get('/api/platform/users')
@@ -201,6 +404,151 @@ describe('Phase 2C platform user and membership administration', () => {
       .set('Authorization', `Bearer ${platformToken}`);
     expect(view.status).toBe(200);
     expect(view.body.data).toMatchObject({ id: createdUserId, memberships: [], tenantRoles: [], platformRoles: [], primaryOrganizationNode: null });
+  });
+
+  describe('platform user provisioning', () => {
+    const provisionUrl = '/api/platform/users/provision';
+    const provisionPayload = (overrides = {}) => ({
+      fullName: 'Provisioned Platform User',
+      email: `provisioned-platform-${unique()}@cfms.local`,
+      password: 'ProvisionedUser123',
+      roleId: global.__rbacRoles.platformAdminRole.id,
+      ...overrides,
+    });
+
+    it('creates a platform user, assigns the explicitly selected platform role, and records both audit events', async () => {
+      const payload = provisionPayload();
+      const response = await request(app)
+        .post(provisionUrl)
+        .set('Authorization', `Bearer ${platformToken}`)
+        .send(payload);
+
+      expect(response.status).toBe(201);
+      expect(response.body.data).toMatchObject({
+        user: { fullName: payload.fullName, email: payload.email, isActive: true, defaultOrganizationId: null },
+        platformRole: {
+          roleId: payload.roleId,
+          role: { code: 'platform_admin', scope: 'platform', organizationId: null, isActive: true },
+        },
+      });
+
+      const userId = response.body.data.user.id;
+      const assignment = await prisma.user_platform_roles.findUnique({
+        where: { user_id_role_id: { user_id: userId, role_id: payload.roleId } },
+      });
+      expect(assignment).not.toBeNull();
+      expect(await prisma.audit_logs.findFirst({
+        where: { action: 'user.created', entity_type: 'user', entity_id: userId, actor_user_id: platformAdmin.id },
+      })).not.toBeNull();
+      expect(await prisma.audit_logs.findFirst({
+        where: {
+          action: 'platform_role.assigned',
+          entity_type: 'user_platform_role',
+          entity_id: assignment.id,
+          actor_user_id: platformAdmin.id,
+        },
+      })).not.toBeNull();
+    });
+
+    it('requires a valid explicit role identifier', async () => {
+      const missingRole = await request(app)
+        .post(provisionUrl)
+        .set('Authorization', `Bearer ${platformToken}`)
+        .send(provisionPayload({ roleId: undefined }));
+      expect(missingRole.status).toBe(422);
+
+      const malformedRole = await request(app)
+        .post(provisionUrl)
+        .set('Authorization', `Bearer ${platformToken}`)
+        .send(provisionPayload({ roleId: 'not-a-role-id' }));
+      expect(malformedRole.status).toBe(422);
+    });
+
+    it('rejects nonexistent, tenant-scoped, and inactive roles without creating a user', async () => {
+      const inactiveRole = await prisma.roles.create({
+        data: {
+          code: `provisioning-inactive-platform-${unique()}`,
+          name_ar: 'Inactive Provisioning Platform Role',
+          scope: 'platform',
+          is_active: false,
+          create_date: new Date(),
+          write_date: new Date(),
+        },
+      });
+      const rejectedPayloads = [
+        provisionPayload({ email: `provisioning-missing-${unique()}@cfms.local`, roleId: 999999999 }),
+        provisionPayload({ email: `provisioning-tenant-${unique()}@cfms.local`, roleId: global.__rbacRoles.staffRole.id }),
+        provisionPayload({ email: `provisioning-inactive-${unique()}@cfms.local`, roleId: inactiveRole.id }),
+      ];
+
+      for (const payload of rejectedPayloads) {
+        const response = await request(app)
+          .post(provisionUrl)
+          .set('Authorization', `Bearer ${platformToken}`)
+          .send(payload);
+        expect(response.status).toBe(404);
+        expect(await prisma.users.findUnique({ where: { email: payload.email } })).toBeNull();
+      }
+    });
+
+    it('denies tenant administrators access to platform provisioning', async () => {
+      const response = await request(app)
+        .post(provisionUrl)
+        .set('Authorization', `Bearer ${tenantAdminToken}`)
+        .send(provisionPayload());
+      expect(response.status).toBe(403);
+    });
+
+    it('rolls back the user, role assignment, and success audits when role assignment fails', async () => {
+      const payload = provisionPayload({ email: `provisioning-rollback-${unique()}@cfms.local` });
+      const roleId = global.__rbacRoles.platformAdminRole.id;
+      const assignmentsBefore = await prisma.user_platform_roles.count({ where: { role_id: roleId } });
+      const userCreatedAuditsBefore = await prisma.audit_logs.count({
+        where: { actor_user_id: platformAdmin.id, action: 'user.created' },
+      });
+      const roleAssignedAuditsBefore = await prisma.audit_logs.count({
+        where: { actor_user_id: platformAdmin.id, action: 'platform_role.assigned' },
+      });
+      const originalTransaction = prisma.$transaction.bind(prisma);
+      const transactionSpy = jest.spyOn(prisma, '$transaction').mockImplementationOnce(async (callback) => (
+        originalTransaction(async (tx) => {
+          const failingAssignments = new Proxy(tx.user_platform_roles, {
+            get(target, property, receiver) {
+              if (property === 'create') {
+                return async () => { throw new Error('forced platform role assignment failure'); };
+              }
+              return Reflect.get(target, property, receiver);
+            },
+          });
+          const failingTransaction = new Proxy(tx, {
+            get(target, property, receiver) {
+              if (property === 'user_platform_roles') return failingAssignments;
+              return Reflect.get(target, property, receiver);
+            },
+          });
+          return callback(failingTransaction);
+        })
+      ));
+
+      try {
+        const response = await request(app)
+          .post(provisionUrl)
+          .set('Authorization', `Bearer ${platformToken}`)
+          .send(payload);
+        expect(response.status).toBe(500);
+      } finally {
+        transactionSpy.mockRestore();
+      }
+
+      expect(await prisma.users.findUnique({ where: { email: payload.email } })).toBeNull();
+      expect(await prisma.user_platform_roles.count({ where: { role_id: roleId } })).toBe(assignmentsBefore);
+      expect(await prisma.audit_logs.count({
+        where: { actor_user_id: platformAdmin.id, action: 'user.created' },
+      })).toBe(userCreatedAuditsBefore);
+      expect(await prisma.audit_logs.count({
+        where: { actor_user_id: platformAdmin.id, action: 'platform_role.assigned' },
+      })).toBe(roleAssignedAuditsBefore);
+    });
   });
 
   it('returns primaryOrganizationNode and membership organization legal names on user detail endpoint', async () => {

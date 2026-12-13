@@ -20,6 +20,21 @@ const getTenant = catchAsync(async (req: AppRequest, res: AppResponse) => {
   res.status(200).json({ success: true, data });
 });
 
+const updateTenant = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const data = await platformTenantService.updateTenant(req.params.organizationId, req.body, req.user!.id);
+  res.status(200).json({ success: true, message: 'تم تحديث بيانات المؤسسة وإعداداتها الأساسية بنجاح', data });
+});
+
+const getTenantSummary = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const data = await platformTenantService.getTenantOperationsSummary(req.params.organizationId);
+  res.status(200).json({ success: true, data });
+});
+
+const assignTenantAdmin = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const data = await platformTenantService.assignOrCreateTenantAdmin(req.params.organizationId, req.body, req.user!.id);
+  res.status(201).json({ success: true, message: 'تم تعيين مسؤول المؤسسة بنجاح', data });
+});
+
 const createTenant = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const data = await tenantProvisioningService.provisionTenant(req.body, req.user!.id);
   res.status(201).json({ success: true, message: 'تم إنشاء المستأجر وتهيئته بنجاح', data });
@@ -30,7 +45,11 @@ const transitionTenant = (nextStatus: LifecycleStatus) => catchAsync(async (req:
     req.params.organizationId,
     nextStatus,
     req.user!.id,
-    req.body?.reason
+    req.body?.reason,
+    undefined,
+    nextStatus === 'archived'
+      ? { requireApproval: true, approvalRequestId: req.body?.approvalRequestId }
+      : undefined
   );
 
   res.status(200).json({
@@ -46,4 +65,4 @@ const transitionTenant = (nextStatus: LifecycleStatus) => catchAsync(async (req:
   });
 });
 
-export { listTenants, getTenant, createTenant, transitionTenant };
+export { listTenants, getTenant, updateTenant, getTenantSummary, assignTenantAdmin, createTenant, transitionTenant };

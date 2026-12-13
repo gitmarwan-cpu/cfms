@@ -14,6 +14,10 @@ const lifecycleReasonValidation = [
 const platformTenantLifecycleValidation = [
   ...organizationIdParamValidation,
   ...lifecycleReasonValidation,
+  body('approvalRequestId')
+    .optional({ nullable: true })
+    .isInt({ min: 1 })
+    .withMessage('معرّف طلب الموافقة المزدوجة غير صالح'),
 ];
 
 export { platformTenantLifecycleValidation };

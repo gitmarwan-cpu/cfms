@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import type { ApiClientError } from '../../api/axiosClient';
 import {
   addPlatformTenantMembership,
@@ -25,17 +26,30 @@ import { PageHeader } from '../../components/patterns/PageHeader';
 import SearchInput from '../../components/patterns/SearchInput';
 import { Input, Select } from '../../components/ui/FormField';
 import { StatusBadge } from '../../components/ui/StatusBadge';
+import { useAuth } from '../../context/AuthContext';
 
 const PAGE_LIMIT = 20;
 
 type MembershipAction = {
   type: 'reactivate' | 'deactivate' | 'primary';
   membership: PlatformTenantMembership;
+  tenantId: number;
+  contextKey: string;
+  tenantContextVersion: number;
 };
 
 type RoleDialogState = {
   membership: PlatformTenantMembership;
   assignmentId: number | null;
+  tenantId: number;
+  contextKey: string;
+  tenantContextVersion: number;
+};
+
+type TenantContextSnapshot = {
+  tenantId: number;
+  contextKey: string;
+  tenantContextVersion: number;
 };
 
 const getErrorMessage = (error: unknown, fallback: string) =>
@@ -48,8 +62,26 @@ const nodeName = (node: PlatformTenantOrganizationNode) =>
   node.shortName || node.name || node.code || String(node.id);
 
 export default function PlatformMembershipsRolesPage() {
+  const { hasPlatformPermission, protectedContextKey } = useAuth();
+  const [searchParams] = useSearchParams();
+  const requestedOrganizationId = (() => {
+    const raw = searchParams.get('organizationId');
+    if (!raw || !/^[1-9]\d*$/.test(raw)) return null;
+    const parsed = Number(raw);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  })();
+  const canManageMemberships = hasPlatformPermission('platform.memberships.manage');
+  const canViewTenantRoles = hasPlatformPermission('platform.users.view_tenant_roles');
+  const mountedRef = useRef(true);
+  const contextKeyRef = useRef(protectedContextKey);
+  const selectedTenantRef = useRef<number | null>(null);
+  const tenantDirectoryRequestRef = useRef(0);
+  const tenantDataRequestRef = useRef(0);
+  const usersRequestRef = useRef(0);
+  const tenantContextVersionRef = useRef(0);
   const [tenants, setTenants] = useState<PlatformTenantDirectoryItem[]>([]);
   const [selectedTenantId, setSelectedTenantId] = useState<number | null>(null);
+  const [tenantDirectoryContextKey, setTenantDirectoryContextKey] = useState<string | null>(null);
   const [tenantsLoading, setTenantsLoading] = useState(true);
   const [tenantsError, setTenantsError] = useState('');
   const [tenantPage, setTenantPage] = useState(1);
@@ -63,6 +95,9 @@ export default function PlatformMembershipsRolesPage() {
   const [pagination, setPagination] = useState<Awaited<ReturnType<typeof fetchPlatformTenantMemberships>>['pagination'] | null>(null);
   const [membershipsLoading, setMembershipsLoading] = useState(false);
   const [membershipsError, setMembershipsError] = useState('');
+  const [tenantRoleAssignmentsVisible, setTenantRoleAssignmentsVisible] = useState(false);
+  const [tenantDataContextKey, setTenantDataContextKey] = useState<string | null>(null);
+  const [loadedTenantId, setLoadedTenantId] = useState<number | null>(null);
   const [page, setPage] = useState(1);
   const [searchInput, setSearchInput] = useState('');
   const [search, setSearch] = useState('');
@@ -70,11 +105,12 @@ export default function PlatformMembershipsRolesPage() {
   const [users, setUsers] = useState<MembershipUserOption[]>([]);
   const [usersLoading, setUsersLoading] = useState(false);
   const [usersError, setUsersError] = useState('');
+  const [usersContextKey, setUsersContextKey] = useState<string | null>(null);
   const [userPage, setUserPage] = useState(1);
   const [userSearchInput, setUserSearchInput] = useState('');
   const [userSearch, setUserSearch] = useState('');
   const [userPagination, setUserPagination] = useState<Awaited<ReturnType<typeof fetchMembershipUserOptions>>['pagination'] | null>(null);
-  const [membershipDialogOpen, setMembershipDialogOpen] = useState(false);
+  const [membershipDialogContext, setMembershipDialogContext] = useState<TenantContextSnapshot | null>(null);
   const [selectedUserId, setSelectedUserId] = useState('');
   const [membershipSaving, setMembershipSaving] = useState(false);
   const [membershipFormError, setMembershipFormError] = useState('');
@@ -89,7 +125,56 @@ export default function PlatformMembershipsRolesPage() {
   const [roleSaving, setRoleSaving] = useState(false);
   const [roleFormError, setRoleFormError] = useState('');
 
+  contextKeyRef.current = protectedContextKey;
+  selectedTenantRef.current = selectedTenantId;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      tenantDirectoryRequestRef.current += 1;
+      tenantDataRequestRef.current += 1;
+      usersRequestRef.current += 1;
+    };
+  }, []);
+
+  const isCurrentContext = (contextKey: string) =>
+    mountedRef.current && contextKeyRef.current === contextKey;
+
+  const invalidateTenantData = useCallback(() => {
+    tenantContextVersionRef.current += 1;
+    tenantDataRequestRef.current += 1;
+    setMemberships([]);
+    setRoles([]);
+    setNodes([]);
+    setPagination(null);
+    setMembershipsError('');
+    setTenantRoleAssignmentsVisible(false);
+    setTenantDataContextKey(null);
+    setLoadedTenantId(null);
+    setMembershipDialogContext(null);
+    setSelectedUserId('');
+    setMembershipSaving(false);
+    setPendingAction(null);
+    setActionBusy(false);
+    setRoleDialog(null);
+    setRoleSaving(false);
+    setActionError('');
+    setRoleFormError('');
+  }, []);
+
+  useEffect(() => {
+    invalidateTenantData();
+    usersRequestRef.current += 1;
+    setUsers([]);
+    setUserPagination(null);
+    setUsersError('');
+    setUsersContextKey(null);
+  }, [invalidateTenantData, protectedContextKey, selectedTenantId]);
+
   const loadTenants = useCallback(async () => {
+    const requestId = ++tenantDirectoryRequestRef.current;
+    const requestContextKey = protectedContextKey;
     setTenantsLoading(true);
     setTenantsError('');
     try {
@@ -98,57 +183,95 @@ export default function PlatformMembershipsRolesPage() {
         limit: PAGE_LIMIT,
         search: tenantSearch.trim() || undefined,
       });
+      if (!isCurrentContext(requestContextKey) || tenantDirectoryRequestRef.current !== requestId) return;
       setTenants(response.data);
       setTenantPagination(response.pagination);
+      setTenantDirectoryContextKey(requestContextKey);
       setSelectedTenantId((current) => {
         if (current && response.data.some((tenant) => tenant.id === current)) return current;
+        if (requestedOrganizationId && response.data.some((tenant) => tenant.id === requestedOrganizationId)) {
+          return requestedOrganizationId;
+        }
         return response.data.find((tenant) => tenant.lifecycleStatus === 'active')?.id ?? null;
       });
     } catch (error) {
+      if (!isCurrentContext(requestContextKey) || tenantDirectoryRequestRef.current !== requestId) return;
       setTenantsError(getErrorMessage(error, 'تعذر تحميل قائمة المستأجرين.'));
+      setTenantDirectoryContextKey(requestContextKey);
     } finally {
-      setTenantsLoading(false);
+      if (isCurrentContext(requestContextKey) && tenantDirectoryRequestRef.current === requestId) {
+        setTenantsLoading(false);
+      }
     }
-  }, [tenantPage, tenantSearch]);
+  }, [protectedContextKey, requestedOrganizationId, tenantPage, tenantSearch]);
 
   useEffect(() => {
-    loadTenants();
+    void loadTenants();
+    return () => {
+      tenantDirectoryRequestRef.current += 1;
+    };
   }, [loadTenants]);
 
   const loadTenantData = useCallback(async () => {
-    if (!selectedTenantId) {
-      setMemberships([]);
-      setRoles([]);
-      setNodes([]);
-      setPagination(null);
+    const requestTenantId = selectedTenantId;
+    const requestContextKey = protectedContextKey;
+    const requestId = ++tenantDataRequestRef.current;
+    if (!requestTenantId) {
+      if (isCurrentContext(requestContextKey) && tenantDataRequestRef.current === requestId) {
+        setMembershipsLoading(false);
+      }
       return;
     }
 
     setMembershipsLoading(true);
     setMembershipsError('');
+    setMemberships([]);
+    setRoles([]);
+    setNodes([]);
+    setTenantRoleAssignmentsVisible(false);
     try {
-      const [membershipResponse, tenantRoles, organizationNodes] = await Promise.all([
-        fetchPlatformTenantMemberships(selectedTenantId, {
-          page,
-          limit: PAGE_LIMIT,
-          search: search.trim() || undefined,
-        }),
-        fetchPlatformTenantRoles(selectedTenantId),
-        fetchPlatformTenantOrganizationNodes(selectedTenantId),
-      ]);
+      const membershipResponse = await fetchPlatformTenantMemberships(requestTenantId, {
+        page,
+        limit: PAGE_LIMIT,
+        search: search.trim() || undefined,
+      });
+      const managementReferences = canManageMemberships && canViewTenantRoles
+        ? await Promise.all([
+            fetchPlatformTenantRoles(requestTenantId),
+            fetchPlatformTenantOrganizationNodes(requestTenantId),
+          ])
+        : null;
+      if (!isCurrentContext(requestContextKey)
+        || tenantDataRequestRef.current !== requestId
+        || selectedTenantRef.current !== requestTenantId) return;
       setMemberships(membershipResponse.data);
       setPagination(membershipResponse.pagination);
-      setRoles(tenantRoles);
-      setNodes(organizationNodes);
+      setTenantRoleAssignmentsVisible(membershipResponse.tenantRoleAssignmentsVisible);
+      setRoles(managementReferences?.[0] ?? []);
+      setNodes(managementReferences?.[1] ?? []);
+      setLoadedTenantId(requestTenantId);
+      setTenantDataContextKey(requestContextKey);
     } catch (error) {
-      setMembershipsError(getErrorMessage(error, 'تعذر تحميل عضويات المستأجر وأدواره.'));
+      if (!isCurrentContext(requestContextKey)
+        || tenantDataRequestRef.current !== requestId
+        || selectedTenantRef.current !== requestTenantId) return;
+      setMembershipsError(getErrorMessage(error, 'تعذر تحميل بيانات عضويات المستأجر.'));
+      setLoadedTenantId(requestTenantId);
+      setTenantDataContextKey(requestContextKey);
     } finally {
-      setMembershipsLoading(false);
+      if (isCurrentContext(requestContextKey)
+        && tenantDataRequestRef.current === requestId
+        && selectedTenantRef.current === requestTenantId) {
+        setMembershipsLoading(false);
+      }
     }
-  }, [page, search, selectedTenantId]);
+  }, [canManageMemberships, canViewTenantRoles, page, protectedContextKey, search, selectedTenantId]);
 
   useEffect(() => {
-    loadTenantData();
+    void loadTenantData();
+    return () => {
+      tenantDataRequestRef.current += 1;
+    };
   }, [loadTenantData]);
 
   const selectedTenant = useMemo(
@@ -157,6 +280,8 @@ export default function PlatformMembershipsRolesPage() {
   );
 
   const loadUsers = useCallback(async () => {
+    const requestId = ++usersRequestRef.current;
+    const requestContextKey = protectedContextKey;
     setUsersLoading(true);
     setUsersError('');
     try {
@@ -165,18 +290,28 @@ export default function PlatformMembershipsRolesPage() {
         limit: PAGE_LIMIT,
         search: userSearch.trim() || undefined,
       });
+      if (!isCurrentContext(requestContextKey) || usersRequestRef.current !== requestId) return;
       setUsers(response.data);
       setUserPagination(response.pagination);
+      setUsersContextKey(requestContextKey);
     } catch (error) {
+      if (!isCurrentContext(requestContextKey) || usersRequestRef.current !== requestId) return;
       setUsersError(getErrorMessage(error, 'تعذر تحميل المستخدمين لإضافة العضوية.'));
+      setUsersContextKey(requestContextKey);
     } finally {
-      setUsersLoading(false);
+      if (isCurrentContext(requestContextKey) && usersRequestRef.current === requestId) {
+        setUsersLoading(false);
+      }
     }
-  }, [userPage, userSearch]);
+  }, [protectedContextKey, userPage, userSearch]);
 
   useEffect(() => {
-    if (membershipDialogOpen) loadUsers();
-  }, [loadUsers, membershipDialogOpen]);
+    if (!membershipDialogContext) return;
+    void loadUsers();
+    return () => {
+      usersRequestRef.current += 1;
+    };
+  }, [loadUsers, membershipDialogContext]);
 
   const availableUsers = useMemo(() => {
     const activeMembershipUserIds = new Set(
@@ -185,58 +320,120 @@ export default function PlatformMembershipsRolesPage() {
     return users.filter((user) => !activeMembershipUserIds.has(user.id));
   }, [memberships, users]);
 
+  const tenantDataIsCurrent = tenantDataContextKey === protectedContextKey
+    && loadedTenantId === selectedTenantId;
+  const usersAreCurrent = usersContextKey === protectedContextKey;
+  const tenantDirectoryIsCurrent = tenantDirectoryContextKey === protectedContextKey;
+  const canUseTenantData = (tenantId: number) =>
+    tenantDataIsCurrent
+    && selectedTenantRef.current === tenantId
+    && contextKeyRef.current === protectedContextKey;
+
+  const isCurrentTenantOperation = (
+    tenantId: number,
+    contextKey: string,
+    tenantContextVersion: number
+  ) =>
+    mountedRef.current
+    && contextKeyRef.current === contextKey
+    && selectedTenantRef.current === tenantId
+    && tenantContextVersionRef.current === tenantContextVersion;
+
   const openMembershipDialog = () => {
+    if (!selectedTenantId || !tenantDataIsCurrent) return;
     setMembershipFormError('');
     setUsersError('');
     setSelectedUserId('');
     setUserPage(1);
     setUserSearchInput('');
     setUserSearch('');
-    setMembershipDialogOpen(true);
+    setMembershipDialogContext({
+      tenantId: selectedTenantId,
+      contextKey: protectedContextKey,
+      tenantContextVersion: tenantContextVersionRef.current,
+    });
   };
 
   const submitMembership = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!selectedTenantId || !selectedUserId) {
+    const dialogContext = membershipDialogContext;
+    const tenantId = dialogContext?.tenantId;
+    const userId = Number(selectedUserId);
+    if (!dialogContext || !tenantId || !selectedUserId) {
       setMembershipFormError('اختر مستخدماً لإضافة العضوية أو إعادة تفعيلها.');
       return;
     }
+    if (!isCurrentTenantOperation(
+      dialogContext.tenantId,
+      dialogContext.contextKey,
+      dialogContext.tenantContextVersion
+    ) || !canUseTenantData(tenantId) || !usersAreCurrent || !availableUsers.some((user) => user.id === userId)) {
+      setMembershipFormError('تغيّر سياق المستأجر أو المستخدم. أعد فتح العملية من البيانات الحالية.');
+      return;
+    }
+    const operationContextKey = protectedContextKey;
+    const operationTenantContextVersion = tenantContextVersionRef.current;
     setMembershipSaving(true);
     setMembershipFormError('');
     try {
-      await addPlatformTenantMembership(selectedTenantId, Number(selectedUserId));
-      setMembershipDialogOpen(false);
-      await loadTenantData();
+      await addPlatformTenantMembership(tenantId, userId);
+      if (!isCurrentTenantOperation(tenantId, operationContextKey, operationTenantContextVersion)) return;
+      setMembershipDialogContext(null);
+      void loadTenantData();
     } catch (error) {
+      if (!isCurrentTenantOperation(tenantId, operationContextKey, operationTenantContextVersion)) return;
       setMembershipFormError(getErrorMessage(error, 'تعذر إضافة العضوية أو إعادة تفعيلها.'));
     } finally {
-      setMembershipSaving(false);
+      if (isCurrentTenantOperation(tenantId, operationContextKey, operationTenantContextVersion)) setMembershipSaving(false);
     }
   };
 
   const confirmMembershipAction = async () => {
-    if (!selectedTenantId || !pendingAction) return;
+    if (!pendingAction) return;
+    const { tenantId, membership, contextKey, tenantContextVersion } = pendingAction;
+    const membershipIsCurrent = memberships.some((entry) => entry.id === membership.id && entry.userId === membership.userId);
+    if (!isCurrentTenantOperation(tenantId, contextKey, tenantContextVersion) || !membershipIsCurrent) {
+      setPendingAction(null);
+      setActionError('تغيّر سياق المستأجر أو العضوية. أعد تنفيذ العملية من البيانات الحالية.');
+      return;
+    }
+    const operationContextKey = protectedContextKey;
+    const operationTenantContextVersion = tenantContextVersionRef.current;
+    if (!isCurrentTenantOperation(tenantId, operationContextKey, operationTenantContextVersion)) {
+      setPendingAction(null);
+      setActionError('تغيّر سياق المستأجر أو العضوية. أعد تنفيذ العملية من البيانات الحالية.');
+      return;
+    }
     setActionBusy(true);
     setActionError('');
     try {
       if (pendingAction.type === 'reactivate') {
-        await addPlatformTenantMembership(selectedTenantId, pendingAction.membership.userId);
+        await addPlatformTenantMembership(tenantId, membership.userId);
       } else if (pendingAction.type === 'deactivate') {
-        await deactivatePlatformTenantMembership(selectedTenantId, pendingAction.membership.userId);
+        await deactivatePlatformTenantMembership(tenantId, membership.userId);
       } else {
-        await setPlatformTenantPrimaryMembership(selectedTenantId, pendingAction.membership.userId);
+        await setPlatformTenantPrimaryMembership(tenantId, membership.userId);
       }
+      if (!isCurrentTenantOperation(tenantId, operationContextKey, operationTenantContextVersion)) return;
       setPendingAction(null);
-      await loadTenantData();
+      void loadTenantData();
     } catch (error) {
+      if (!isCurrentTenantOperation(tenantId, operationContextKey, operationTenantContextVersion)) return;
       setActionError(getErrorMessage(error, 'تعذر تنفيذ عملية العضوية.'));
     } finally {
-      setActionBusy(false);
+      if (isCurrentTenantOperation(tenantId, operationContextKey, operationTenantContextVersion)) setActionBusy(false);
     }
   };
 
   const openRoleDialog = (membership: PlatformTenantMembership, assignment?: PlatformTenantMembership['tenantRoles'][number]) => {
-    setRoleDialog({ membership, assignmentId: assignment?.id ?? null });
+    if (!selectedTenantId || !canManageMemberships || !tenantRoleAssignmentsVisible || !canUseTenantData(selectedTenantId)) return;
+    setRoleDialog({
+      membership,
+      assignmentId: assignment?.id ?? null,
+      tenantId: selectedTenantId,
+      contextKey: protectedContextKey,
+      tenantContextVersion: tenantContextVersionRef.current,
+    });
     setRoleId(assignment ? String(assignment.roleId) : '');
     setNodeId(assignment?.organizationNodeId ? String(assignment.organizationNodeId) : '');
     setRoleFormError('');
@@ -244,28 +441,54 @@ export default function PlatformMembershipsRolesPage() {
 
   const submitRole = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!selectedTenantId || !roleDialog || !roleId) {
+    if (!roleDialog || !roleId) {
       setRoleFormError('اختر دوراً tenant-scoped قبل الحفظ.');
+      return;
+    }
+    const { tenantId, membership, assignmentId, contextKey, tenantContextVersion } = roleDialog;
+    const selectedRoleId = Number(roleId);
+    const selectedNodeId = nodeId ? Number(nodeId) : null;
+    const currentMembership = memberships.find((entry) => entry.id === membership.id && entry.userId === membership.userId);
+    const membershipIsCurrent = currentMembership !== undefined;
+    const roleIsCurrent = roles.some((role) => role.id === selectedRoleId);
+    const nodeIsCurrent = selectedNodeId === null || nodes.some((node) => node.id === selectedNodeId);
+    const assignmentIsCurrent = assignmentId === null
+      || currentMembership?.tenantRoles.some((assignment) => assignment.id === assignmentId);
+    if (!isCurrentTenantOperation(tenantId, contextKey, tenantContextVersion)
+      || !membershipIsCurrent
+      || !assignmentIsCurrent
+      || !roleIsCurrent
+      || !nodeIsCurrent) {
+      setRoleDialog(null);
+      setRoleFormError('تغيّر سياق المستأجر أو بيانات الدور. أعد تنفيذ العملية من البيانات الحالية.');
+      return;
+    }
+    const operationContextKey = protectedContextKey;
+    const operationTenantContextVersion = tenantContextVersionRef.current;
+    if (!isCurrentTenantOperation(tenantId, operationContextKey, operationTenantContextVersion)) {
+      setRoleFormError('تغيّر سياق المستأجر. أعد فتح العملية من البيانات الحالية.');
       return;
     }
     setRoleSaving(true);
     setRoleFormError('');
     const input = {
-      roleId: Number(roleId),
-      organizationNodeId: nodeId ? Number(nodeId) : null,
+      roleId: selectedRoleId,
+      organizationNodeId: selectedNodeId,
     };
     try {
-      if (roleDialog.assignmentId) {
-        await changePlatformTenantRole(selectedTenantId, roleDialog.membership.userId, roleDialog.assignmentId, input);
+      if (assignmentId) {
+        await changePlatformTenantRole(tenantId, membership.userId, assignmentId, input);
       } else {
-        await assignPlatformTenantRole(selectedTenantId, roleDialog.membership.userId, input);
+        await assignPlatformTenantRole(tenantId, membership.userId, input);
       }
+      if (!isCurrentTenantOperation(tenantId, operationContextKey, operationTenantContextVersion)) return;
       setRoleDialog(null);
-      await loadTenantData();
+      void loadTenantData();
     } catch (error) {
+      if (!isCurrentTenantOperation(tenantId, operationContextKey, operationTenantContextVersion)) return;
       setRoleFormError(getErrorMessage(error, 'تعذر إسناد الدور أو تغييره.'));
     } finally {
-      setRoleSaving(false);
+      if (isCurrentTenantOperation(tenantId, operationContextKey, operationTenantContextVersion)) setRoleSaving(false);
     }
   };
 
@@ -288,51 +511,67 @@ export default function PlatformMembershipsRolesPage() {
     {
       key: 'roles',
       header: 'الأدوار والوحدات',
-      render: (membership) => membership.tenantRoles.length === 0 ? (
+      render: (membership) => !tenantRoleAssignmentsVisible ? (
+        <span className="muted">لا تملك صلاحية عرض تعيينات الأدوار.</span>
+      ) : membership.tenantRoles.length === 0 ? (
         <span className="muted">لا يوجد دور</span>
       ) : (
         <div className="admin-actions">
           {membership.tenantRoles.map((assignment) => (
-            <button key={assignment.id} className="btn btn-outline" type="button" disabled={!membership.isActive} onClick={() => openRoleDialog(membership, assignment)}>
+            <button key={assignment.id} className="btn btn-outline" type="button" disabled={!membership.isActive || !canManageMemberships} onClick={() => openRoleDialog(membership, assignment)}>
               {roleName(assignment.role)}{assignment.organizationNode ? ` — ${assignment.organizationNode.shortName || assignment.organizationNode.legalName}` : ''}
+              {' '}<StatusBadge tone={assignment.assignmentState === 'active' ? 'success' : 'warning'}>{assignment.assignmentState === 'active' ? 'نشط' : 'الدور غير مفعّل'}</StatusBadge>
             </button>
           ))}
         </div>
       ),
     },
-  ], []);
+  ], [canManageMemberships, selectedTenantId, tenantDataIsCurrent, tenantRoleAssignmentsVisible]);
 
   const renderActions = (membership: PlatformTenantMembership) => (
     <div className="admin-actions">
       {membership.isActive ? (
         <>
-          <button className="btn btn-outline" type="button" onClick={() => openRoleDialog(membership)}>إسناد دور</button>
-          {!membership.isPrimary && <button className="btn btn-outline" type="button" onClick={() => { setActionError(''); setPendingAction({ type: 'primary', membership }); }}>تعيين كأساسية</button>}
-          <button className="btn admin-btn-danger" type="button" onClick={() => { setActionError(''); setPendingAction({ type: 'deactivate', membership }); }}>تعطيل</button>
+          {tenantRoleAssignmentsVisible && <button className="btn btn-outline" type="button" onClick={() => openRoleDialog(membership)}>إسناد دور</button>}
+          {!membership.isPrimary && <button className="btn btn-outline" type="button" onClick={() => { if (selectedTenantId && tenantDataIsCurrent) { setActionError(''); setPendingAction({ type: 'primary', membership, tenantId: selectedTenantId, contextKey: protectedContextKey, tenantContextVersion: tenantContextVersionRef.current }); } }}>تعيين كأساسية</button>}
+          <button className="btn admin-btn-danger" type="button" onClick={() => { if (selectedTenantId && tenantDataIsCurrent) { setActionError(''); setPendingAction({ type: 'deactivate', membership, tenantId: selectedTenantId, contextKey: protectedContextKey, tenantContextVersion: tenantContextVersionRef.current }); } }}>تعطيل</button>
         </>
       ) : (
-        <button className="btn btn-outline" type="button" onClick={() => { setActionError(''); setPendingAction({ type: 'reactivate', membership }); }}>إعادة تفعيل</button>
+        <button className="btn btn-outline" type="button" onClick={() => { if (selectedTenantId && tenantDataIsCurrent) { setActionError(''); setPendingAction({ type: 'reactivate', membership, tenantId: selectedTenantId, contextKey: protectedContextKey, tenantContextVersion: tenantContextVersionRef.current }); } }}>إعادة تفعيل</button>
       )}
     </div>
   );
 
-  const hasSelectedActiveTenant = selectedTenant?.lifecycleStatus === 'active';
+  const hasSelectedActiveTenant = tenantDirectoryIsCurrent && selectedTenant?.lifecycleStatus === 'active';
 
   return (
     <div>
       <PageHeader
         title="عضويات وأدوار المستأجرين"
-        description="إدارة عضويات المستخدمين وأدوارهم ووحداتهم التنظيمية على مستوى المنصة، دون الدخول في بيانات التشغيل."
-        actions={<button className="btn btn-primary" type="button" disabled={!hasSelectedActiveTenant} onClick={openMembershipDialog}>إضافة أو إعادة تفعيل عضوية</button>}
+        description={canManageMemberships ? 'إدارة عضويات المستخدمين على مستوى المنصة. تظهر تعيينات الأدوار فقط لمن يملك صلاحيتها المستقلة.' : 'عرض تعيينات أدوار المستأجرين المصرح بها فقط.'}
+        actions={canManageMemberships ? <button className="btn btn-primary" type="button" disabled={!hasSelectedActiveTenant || !tenantDataIsCurrent} onClick={openMembershipDialog}>إضافة أو إعادة تفعيل عضوية</button> : undefined}
       />
 
-      <DataState loading={tenantsLoading} error={tenantsError} empty={!tenantsLoading && !tenantsError && tenants.length === 0} onRetry={loadTenants}>
+      <DataState
+        loading={tenantsLoading || !tenantDirectoryIsCurrent}
+        error={tenantDirectoryIsCurrent ? tenantsError : ''}
+        empty={tenantDirectoryIsCurrent && !tenantsLoading && !tenantsError && tenants.length === 0}
+        onRetry={loadTenants}
+      >
         <div className="card" style={{ marginBottom: '16px' }}>
           <FilterBar onReset={tenantSearchInput || tenantSearch ? () => { setTenantSearchInput(''); setTenantSearch(''); setTenantPage(1); } : undefined}>
             <SearchInput label="بحث عن مستأجر" value={tenantSearchInput} onChange={setTenantSearchInput} onSubmit={() => { setTenantPage(1); setTenantSearch(tenantSearchInput); }} placeholder="الاسم القانوني أو الاسم المختصر أو المعرّف…" />
           </FilterBar>
           <div className="admin-form-grid">
-            <Select label="المستأجر" value={selectedTenantId ? String(selectedTenantId) : ''} onChange={(event) => { setSelectedTenantId(event.target.value ? Number(event.target.value) : null); setPage(1); setSearch(''); setSearchInput(''); }}>
+            <Select label="المستأجر" value={selectedTenantId ? String(selectedTenantId) : ''} onChange={(event) => {
+              const nextTenantId = event.target.value ? Number(event.target.value) : null;
+              selectedTenantRef.current = nextTenantId;
+              invalidateTenantData();
+              setSelectedTenantId(nextTenantId);
+              setPage(1);
+              setSearch('');
+              setSearchInput('');
+            }}>
               <option value="">اختر مستأجراً نشطاً</option>
               {tenants.map((tenant) => (
                 <option key={tenant.id} value={tenant.id} disabled={tenant.lifecycleStatus !== 'active'}>
@@ -353,22 +592,26 @@ export default function PlatformMembershipsRolesPage() {
           </FilterBar>
           <DataTable
             columns={columns}
-            data={memberships}
+            data={tenantDataIsCurrent ? memberships : []}
             rowKey={(membership) => membership.id}
-            loading={membershipsLoading}
-            error={membershipsError}
+            loading={membershipsLoading || !tenantDataIsCurrent}
+            error={tenantDataIsCurrent ? membershipsError : ''}
             onRetry={loadTenantData}
             pagination={pagination && pagination.totalPages > 1 ? { page: pagination.page, totalPages: pagination.totalPages, onPageChange: setPage } : null}
-            rowActions={renderActions}
-            actionsHeader="إجراءات"
+            rowActions={canManageMemberships ? renderActions : undefined}
+            actionsHeader={canManageMemberships ? 'إجراءات' : undefined}
           />
         </>
       )}
 
       {actionError && <div className="alert alert-danger" role="alert" style={{ marginTop: '16px' }}>{actionError}</div>}
 
-      {membershipDialogOpen && (
-        <FormDialog title="إضافة أو إعادة تفعيل عضوية" onClose={() => setMembershipDialogOpen(false)} onSubmit={submitMembership} saving={membershipSaving} error={membershipFormError} submitLabel="حفظ العضوية">
+      {membershipDialogContext && isCurrentTenantOperation(
+        membershipDialogContext.tenantId,
+        membershipDialogContext.contextKey,
+        membershipDialogContext.tenantContextVersion
+      ) && (
+        <FormDialog title="إضافة أو إعادة تفعيل عضوية" onClose={() => setMembershipDialogContext(null)} onSubmit={submitMembership} saving={membershipSaving} error={membershipFormError} submitLabel="حفظ العضوية">
           <div className="admin-form-grid">
             <Input
               label="بحث عن مستخدم"
@@ -385,7 +628,7 @@ export default function PlatformMembershipsRolesPage() {
             />
             <button className="btn btn-outline" type="button" onClick={() => { setUserPage(1); setUserSearch(userSearchInput); }}>بحث</button>
           </div>
-          {usersLoading ? <p>جارٍ تحميل خيارات المستخدمين…</p> : usersError ? <div className="alert alert-danger" role="alert">{usersError}</div> : (
+          {usersLoading || !usersAreCurrent ? <p>جارٍ تحميل خيارات المستخدمين…</p> : usersError ? <div className="alert alert-danger" role="alert">{usersError}</div> : (
             <>
               <Select label="المستخدم" value={selectedUserId} onChange={(event) => setSelectedUserId(event.target.value)} required>
                 <option value="">اختر مستخدماً</option>
@@ -397,11 +640,15 @@ export default function PlatformMembershipsRolesPage() {
               {userPagination && <Pagination page={userPagination.page} totalPages={userPagination.totalPages} total={userPagination.total} onPageChange={setUserPage} />}
             </>
           )}
-          {!usersLoading && !usersError && availableUsers.length === 0 && <p className="ds-hint">لا يوجد مستخدم متاح للإضافة أو إعادة التفعيل في القائمة الحالية.</p>}
+          {usersAreCurrent && !usersLoading && !usersError && availableUsers.length === 0 && <p className="ds-hint">لا يوجد مستخدم متاح للإضافة أو إعادة التفعيل في القائمة الحالية.</p>}
         </FormDialog>
       )}
 
-      {roleDialog && (
+      {roleDialog && isCurrentTenantOperation(
+        roleDialog.tenantId,
+        roleDialog.contextKey,
+        roleDialog.tenantContextVersion
+      ) && (
         <FormDialog title={roleDialog.assignmentId ? 'تغيير الدور tenant-scoped' : 'إسناد دور tenant-scoped'} onClose={() => setRoleDialog(null)} onSubmit={submitRole} saving={roleSaving} error={roleFormError} submitLabel="حفظ الدور">
           <div className="admin-form-grid">
             <Select label="الدور" value={roleId} onChange={(event) => setRoleId(event.target.value)} required>
@@ -416,7 +663,11 @@ export default function PlatformMembershipsRolesPage() {
         </FormDialog>
       )}
 
-      {pendingAction && (
+      {pendingAction && isCurrentTenantOperation(
+        pendingAction.tenantId,
+        pendingAction.contextKey,
+        pendingAction.tenantContextVersion
+      ) && (
         <ConfirmDialog
           title={pendingAction.type === 'primary' ? 'تعيين العضوية الأساسية' : pendingAction.type === 'deactivate' ? 'تعطيل العضوية' : 'إعادة تفعيل العضوية'}
           message={pendingAction.type === 'primary' ? `هل تريد تعيين عضوية ${pendingAction.membership.user.fullName} كعضوية أساسية؟` : pendingAction.type === 'deactivate' ? `هل تريد تعطيل عضوية ${pendingAction.membership.user.fullName}؟ قد تمنع قواعد آخر مدير تنفيذ العملية.` : `هل تريد إعادة تفعيل عضوية ${pendingAction.membership.user.fullName}؟`}

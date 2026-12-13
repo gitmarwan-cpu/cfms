@@ -18,6 +18,7 @@ export interface PlatformUser {
   fullName: string;
   email: string;
   isActive: boolean;
+  isSuperAdmin?: boolean;
   createDate: string | null;
   writeDate: string | null;
   createUid: number | null;
@@ -66,15 +67,21 @@ export interface MembershipUserOptionsResponse {
 
 export interface PlatformRoleSummary {
   roleId: number;
+  assignmentState: 'active' | 'role_inactive';
   role: {
     code: string;
     nameAr: string | null;
     nameEn: string | null;
+    name_ar?: string | null;
+    name_en?: string | null;
     scope: string;
+    is_active: boolean;
   };
 }
 
 export interface PlatformUserDetails extends PlatformUser {
+  membershipDetailsVisible: boolean;
+  tenantRoleAssignmentsVisible: boolean;
   memberships: Array<{
     id: number;
     organizationId: number;
@@ -92,11 +99,13 @@ export interface PlatformUserDetails extends PlatformUser {
     roleId: number;
     organizationId: number;
     organizationNodeId: number | null;
+    assignmentState: 'active' | 'role_inactive';
     role: {
       code: string;
       nameAr: string | null;
       nameEn: string | null;
       scope: string;
+      is_active: boolean;
     };
   }>;
   platformRoles: PlatformRoleSummary[];
@@ -106,6 +115,42 @@ export interface CreatePlatformUserInput {
   fullName: string;
   email: string;
   password: string;
+}
+
+/** Limited role representation returned by GET /platform/users/assignable-roles. */
+export interface AssignablePlatformRole {
+  id: number;
+  nameAr: string;
+  nameEn: string | null;
+  description: string | null;
+}
+
+/** Required payload for atomically provisioning a platform user and role. */
+export interface ProvisionPlatformUserInput extends CreatePlatformUserInput {
+  roleId: number;
+}
+
+export interface PlatformRoleAssignment {
+  id: number;
+  userId: number;
+  roleId: number;
+  createDate: string | null;
+  writeDate: string | null;
+  role: {
+    id: number;
+    code: string;
+    nameAr: string | null;
+    nameEn: string | null;
+    scope: 'platform';
+    organizationId: null;
+    isActive: boolean;
+  };
+}
+
+/** Response data returned by POST /platform/users/provision. */
+export interface ProvisionedPlatformUser {
+  user: PlatformUser;
+  platformRole: PlatformRoleAssignment;
 }
 
 export interface TenantProvisioningInput {
@@ -206,8 +251,12 @@ export interface TenantUserReference {
 
 export interface PlatformTenantDetails extends PlatformTenantDirectoryItem {
   description: string | null;
+  phone: string | null;
   email: string | null;
   website: string | null;
+  defaultLanguage: 'ar' | 'en';
+  timezone: string;
+  anonymousComplaintsPolicy: 'allowed' | 'not_allowed' | 'optional';
   writeDate: string | null;
   statusChangedByUserId: number | null;
   deletedAt: string | null;
@@ -242,6 +291,7 @@ export interface PlatformTenantMembershipRoleAssignment {
   id: number;
   roleId: number;
   organizationNodeId: number | null;
+  assignmentState: 'active' | 'role_inactive';
   role: {
     id: number;
     code: string;
@@ -249,6 +299,7 @@ export interface PlatformTenantMembershipRoleAssignment {
     nameEn: string | null;
     scope: 'tenant';
     organizationId: number | null;
+    isActive: boolean;
   };
   organizationNode: {
     id: number;
@@ -283,6 +334,7 @@ export interface PlatformTenantMembershipListParams {
 
 export interface PlatformTenantMembershipListResponse {
   data: PlatformTenantMembership[];
+  tenantRoleAssignmentsVisible: boolean;
   pagination: {
     total: number;
     page: number;
@@ -371,6 +423,7 @@ interface ApiEnvelope<T> {
   success: boolean;
   data: T;
   pagination?: PlatformTenantListResponse['pagination'];
+  tenantRoleAssignmentsVisible?: boolean;
 }
 
 const unwrap = async <T>(request: Promise<{ data: ApiEnvelope<T> }>): Promise<T> => (await request).data.data;
@@ -410,11 +463,30 @@ export const fetchPlatformUser = (userId: number): Promise<PlatformUserDetails> 
 export const createPlatformUser = (input: CreatePlatformUserInput): Promise<PlatformUser> =>
   unwrap<PlatformUser>(axiosClient.post('/platform/users', input));
 
+export const fetchAssignablePlatformRoles = (): Promise<AssignablePlatformRole[]> =>
+  unwrap<AssignablePlatformRole[]>(axiosClient.get('/platform/users/assignable-roles'));
+
+export const provisionPlatformUser = (input: ProvisionPlatformUserInput): Promise<ProvisionedPlatformUser> =>
+  unwrap<ProvisionedPlatformUser>(axiosClient.post('/platform/users/provision', input));
+
 export const activatePlatformUser = (userId: number): Promise<PlatformUser> =>
   unwrap<PlatformUser>(axiosClient.patch(`/platform/users/${userId}/activate`));
 
 export const deactivatePlatformUser = (userId: number): Promise<PlatformUser> =>
   unwrap<PlatformUser>(axiosClient.patch(`/platform/users/${userId}/deactivate`));
+
+export const updatePlatformSuperAdminStatus = (
+  userId: number,
+  isSuperAdmin: boolean
+): Promise<PlatformUser> =>
+  unwrap<PlatformUser>(axiosClient.patch(`/platform/users/${userId}/super-admin`, { isSuperAdmin }));
+
+export const assignPlatformRole = (userId: number, roleId: number): Promise<PlatformRoleAssignment> =>
+  unwrap<PlatformRoleAssignment>(axiosClient.post(`/platform/users/${userId}/platform-roles`, { roleId }));
+
+export const revokePlatformRole = async (userId: number, roleId: number): Promise<void> => {
+  await axiosClient.delete(`/platform/users/${userId}/platform-roles/${roleId}`);
+};
 
 export const provisionTenant = (input: TenantProvisioningInput): Promise<ProvisionedTenant> =>
   unwrap<ProvisionedTenant>(axiosClient.post('/platform/tenants', input));
@@ -478,6 +550,7 @@ export const fetchPlatformTenantMemberships = async (
   return {
     data: response.data.data,
     pagination: response.data.pagination ?? { total: 0, page: 1, limit: 20, totalPages: 0 },
+    tenantRoleAssignmentsVisible: response.data.tenantRoleAssignmentsVisible === true,
   };
 };
 
@@ -634,6 +707,8 @@ export const updatePlatformRole = (id: number, input: UpdatePlatformRoleInput): 
 export const fetchPlatformPermissions = (): Promise<PlatformPermission[]> =>
   unwrap<PlatformPermission[]>(axiosClient.get('/platform/roles/permissions'));
 
+// ── WP-04B: Platform Dashboard & Four-Eyes Approvals ─────────────────────────
+
 export interface PlatformApprovalRequest {
   id: number;
   action: string;
@@ -766,6 +841,68 @@ export const publishPlatformRoleTemplate = (
 export const archivePlatformRoleTemplate = (key: string): Promise<StandardTenantRoleTemplate> =>
   unwrap<StandardTenantRoleTemplate>(axiosClient.post(`/platform/role-templates/${encodeURIComponent(key)}/archive`));
 
+// ── WP-04D: Tenant Settings Update & Administrators Management ───────────────
+
+export interface UpdatePlatformTenantInput {
+  legalName?: string;
+  shortName?: string | null;
+  description?: string | null;
+  phone?: string | null;
+  email?: string | null;
+  website?: string | null;
+  countryId?: number | null;
+  governorateId?: number | null;
+  districtId?: number | null;
+  defaultLanguage?: 'ar' | 'en';
+  timezone?: string;
+  anonymousComplaintsPolicy?: 'allowed' | 'not_allowed' | 'optional';
+}
+
+export interface TenantAdministratorItem {
+  id: number;
+  fullName: string;
+  email: string;
+  isActive: boolean;
+  membershipActive: boolean;
+  isPrimary: boolean;
+  lastLoginAt: string | null;
+  roles: Array<{ id: number; code: string; nameAr: string; isActive: boolean }>;
+}
+
+export interface PlatformTenantSummary {
+  metrics: {
+    totalMemberships: number;
+    activeMemberships: number;
+    orgNodesCount: number;
+    customRolesCount: number;
+    activeAdminsCount: number;
+  };
+  administrators: TenantAdministratorItem[];
+}
+
+export const updatePlatformTenant = (
+  organizationId: number,
+  input: UpdatePlatformTenantInput
+): Promise<PlatformTenantDetails> =>
+  unwrap<PlatformTenantDetails>(axiosClient.patch(`/platform/tenants/${organizationId}`, input));
+
+export const fetchPlatformTenantSummary = (organizationId: number): Promise<PlatformTenantSummary> =>
+  unwrap<PlatformTenantSummary>(axiosClient.get(`/platform/tenants/${organizationId}/summary`));
+
+export const assignPlatformTenantAdmin = (
+  organizationId: number,
+  input: {
+    mode: 'new_user' | 'existing_user';
+    userId?: number;
+    fullName?: string;
+    email?: string;
+    password?: string;
+    roleCode?: 'admin' | 'tenant_owner' | 'tenant_admin';
+  }
+): Promise<{ id: number; fullName: string; email: string; roleCode: string }> =>
+  unwrap<{ id: number; fullName: string; email: string; roleCode: string }>(
+    axiosClient.post(`/platform/tenants/${organizationId}/admins`, input)
+  );
 
 // ── Self-Service MFA ──────────────────────────────────────────────────────────
 

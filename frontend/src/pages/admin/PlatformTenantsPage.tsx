@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
+import { Plus } from 'lucide-react';
 import type { ApiClientError } from '../../api/axiosClient';
 import {
   fetchPlatformTenants,
@@ -12,9 +13,23 @@ import PageHeader from '../../components/patterns/PageHeader';
 import Pagination from '../../components/patterns/Pagination';
 import SearchInput from '../../components/patterns/SearchInput';
 import { StatusBadge, type StatusTone } from '../../components/ui/StatusBadge';
+import { useAuth } from '../../context/AuthContext';
 import { formatDateTime } from '../../utils/dateTime';
 
 const PAGE_LIMIT = 20;
+
+const VALID_LIFECYCLE_STATUSES = new Set<PlatformTenantLifecycleStatus>([
+  'provisioning',
+  'active',
+  'suspended',
+  'deactivated',
+  'archived',
+]);
+
+const parseLifecycleParam = (value: string | null): '' | PlatformTenantLifecycleStatus =>
+  value && VALID_LIFECYCLE_STATUSES.has(value as PlatformTenantLifecycleStatus)
+    ? (value as PlatformTenantLifecycleStatus)
+    : '';
 
 const LIFECYCLE_OPTIONS: Array<{ value: '' | PlatformTenantLifecycleStatus; label: string }> = [
   { value: '', label: 'كل الحالات' },
@@ -39,14 +54,34 @@ const lifecycleBadge = (status: PlatformTenantLifecycleStatus) => {
 };
 
 export default function PlatformTenantsPage() {
+  const { hasPlatformPermission } = useAuth();
+  const canCreateTenant = hasPlatformPermission('platform.tenant.create');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlLifecycle = parseLifecycleParam(searchParams.get('lifecycleStatus'));
+  const urlSearch = searchParams.get('search') ?? '';
+
   const [tenants, setTenants] = useState<PlatformTenantDirectoryItem[]>([]);
   const [pagination, setPagination] = useState<Awaited<ReturnType<typeof fetchPlatformTenants>>['pagination'] | null>(null);
   const [page, setPage] = useState(1);
-  const [searchInput, setSearchInput] = useState('');
-  const [search, setSearch] = useState('');
-  const [lifecycleStatus, setLifecycleStatus] = useState<'' | PlatformTenantLifecycleStatus>('');
+  const [searchInput, setSearchInput] = useState(urlSearch);
+  const [search, setSearch] = useState(urlSearch);
+  const [lifecycleStatus, setLifecycleStatus] = useState<'' | PlatformTenantLifecycleStatus>(urlLifecycle);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    setLifecycleStatus(urlLifecycle);
+    setSearchInput(urlSearch);
+    setSearch(urlSearch);
+    setPage(1);
+  }, [urlLifecycle, urlSearch]);
+
+  const updateUrlParams = (nextStatus: '' | PlatformTenantLifecycleStatus, nextSearch: string) => {
+    const next = new URLSearchParams();
+    if (nextStatus) next.set('lifecycleStatus', nextStatus);
+    if (nextSearch) next.set('search', nextSearch);
+    setSearchParams(next, { replace: true });
+  };
 
   const loadTenants = useCallback(() => {
     setLoading(true);
@@ -74,6 +109,7 @@ export default function PlatformTenantsPage() {
     setSearch('');
     setLifecycleStatus('');
     setPage(1);
+    setSearchParams({}, { replace: true });
   };
 
   const hasFilters = searchInput !== '' || lifecycleStatus !== '';
@@ -115,6 +151,13 @@ export default function PlatformTenantsPage() {
       <PageHeader
         title="دليل المستأجرين"
         description="عرض مؤسسات المنصة وحالات دورة حياتها على مستوى المنصة فقط."
+        actions={
+          canCreateTenant ? (
+            <Link className="btn btn-primary" to="/admin/platform/tenants/new">
+              <Plus size={15} aria-hidden="true" /> تهيئة مستأجر
+            </Link>
+          ) : undefined
+        }
       />
 
       <FilterBar onReset={hasFilters ? resetFilters : undefined}>
@@ -123,8 +166,10 @@ export default function PlatformTenantsPage() {
           value={searchInput}
           onChange={setSearchInput}
           onSubmit={() => {
+            const trimmed = searchInput.trim();
             setPage(1);
-            setSearch(searchInput.trim());
+            setSearch(trimmed);
+            updateUrlParams(lifecycleStatus, trimmed);
           }}
           placeholder="الاسم أو المعرّف…"
         />
@@ -134,8 +179,10 @@ export default function PlatformTenantsPage() {
             className="ds-select"
             value={lifecycleStatus}
             onChange={(event) => {
+              const nextStatus = event.target.value as '' | PlatformTenantLifecycleStatus;
               setPage(1);
-              setLifecycleStatus(event.target.value as '' | PlatformTenantLifecycleStatus);
+              setLifecycleStatus(nextStatus);
+              updateUrlParams(nextStatus, search);
             }}
           >
             {LIFECYCLE_OPTIONS.map((option) => (

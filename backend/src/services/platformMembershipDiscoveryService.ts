@@ -39,6 +39,7 @@ const ROLE_ASSIGNMENT_SELECT = {
       name_en: true,
       scope: true,
       organization_id: true,
+      is_active: true,
     },
   },
   organization_node: {
@@ -95,7 +96,8 @@ const parseLimit = (value: unknown): number => Math.min(100, toPositiveInteger(v
 
 export const listTenantMemberships = async (
   organizationId: string | number,
-  filters: TenantMembershipListFilters = {}
+  filters: TenantMembershipListFilters = {},
+  options: { includeTenantRoleAssignments?: boolean } = {}
 ) => {
   const tenant = await assertActiveTenant(organizationId);
   const page = parsePage(filters.page);
@@ -124,7 +126,7 @@ export const listTenantMemberships = async (
   ]);
 
   const userIds = rows.map((row) => row.user_id);
-  const roleAssignments = userIds.length === 0
+  const roleAssignments = !options.includeTenantRoleAssignments || userIds.length === 0
     ? []
     : await prisma.user_roles.findMany({
         where: {
@@ -169,7 +171,9 @@ export const listTenantMemberships = async (
           nameEn: assignment.roles.name_en,
           scope: assignment.roles.scope,
           organizationId: assignment.roles.organization_id,
+          isActive: assignment.roles.is_active,
         },
+        assignmentState: assignment.roles.is_active ? 'active' : 'role_inactive',
         organizationNode: assignment.organization_node
           ? {
               id: assignment.organization_node.id,
@@ -181,6 +185,7 @@ export const listTenantMemberships = async (
       })),
     })),
     pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
+    tenantRoleAssignmentsVisible: options.includeTenantRoleAssignments === true,
   };
 };
 

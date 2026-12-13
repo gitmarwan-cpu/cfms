@@ -28,6 +28,11 @@ const createPlatformUserValidation = [
   passwordPolicyBodyValidation('password'),
 ];
 
+const provisionPlatformUserValidation = [
+  ...createPlatformUserValidation,
+  body('roleId').isInt({ min: 1 }).withMessage('معرّف الدور مطلوب'),
+];
+
 const platformRoleAssignmentValidation = [
   ...platformOrganizationUserParams,
   body('roleId').isInt({ min: 1 }).withMessage('معرّف الدور مطلوب'),
@@ -42,11 +47,14 @@ const platformRoleChangeValidation = [
 const platformUserRoleAssignmentValidation = [
   ...platformUserIdParamValidation,
   body('roleId').isInt({ min: 1 }).withMessage('معرّف الدور مطلوب'),
+  body('approvalRequestId').optional({ nullable: true }).isInt({ min: 1 }).withMessage('معرّف طلب الموافقة المزدوجة غير صالح'),
 ];
 
 const platformUserRoleRevocationValidation = [
   ...platformUserIdParamValidation,
   param('roleId').isInt({ min: 1 }).withMessage('معرّف الدور غير صالح'),
+  body('approvalRequestId').optional({ nullable: true }).isInt({ min: 1 }).withMessage('معرّف طلب الموافقة المزدوجة غير صالح'),
+  query('approvalRequestId').optional().isInt({ min: 1 }).withMessage('معرّف طلب الموافقة المزدوجة غير صالح'),
 ];
 
 const updatePlatformUserValidation = [
@@ -55,13 +63,37 @@ const updatePlatformUserValidation = [
   body('email').optional().isEmail().withMessage('البريد الإلكتروني غير صالح'),
 ];
 
+const platformSuperAdminStatusValidation = [
+  ...platformUserIdParamValidation,
+  body('isSuperAdmin')
+    .isBoolean({ strict: true })
+    .withMessage('قيمة isSuperAdmin يجب أن تكون true أو false'),
+  body('approvalRequestId').optional({ nullable: true }).isInt({ min: 1 }).withMessage('معرّف طلب الموافقة المزدوجة غير صالح'),
+];
+
+const platformUserMfaResetValidation = [
+  ...platformUserIdParamValidation,
+  body('reason')
+    .optional({ nullable: true })
+    .isString()
+    .isLength({ max: 500 })
+    .withMessage('سبب إعادة تعيين المصادقة متعددة العوامل يجب ألا يتجاوز 500 حرف'),
+  body('approvalRequestId')
+    .optional({ nullable: true })
+    .isInt({ min: 1 })
+    .withMessage('معرّف طلب الموافقة المزدوجة غير صالح'),
+];
+
 export {
   platformUserIdParamValidation,
   platformOrganizationUserParams,
   listPlatformUsersValidation,
   listMembershipUserOptionsValidation,
   createPlatformUserValidation,
+  provisionPlatformUserValidation,
   updatePlatformUserValidation,
+  platformSuperAdminStatusValidation,
+  platformUserMfaResetValidation,
   platformRoleAssignmentValidation,
   platformRoleChangeValidation,
   platformUserRoleAssignmentValidation,

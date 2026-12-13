@@ -4,6 +4,8 @@ import { assertActiveTenant } from './tenantLifecycleService';
 import * as membershipService from './membershipService';
 import * as userRoleService from './userRoleService';
 
+const PLATFORM_AUDIT_ORIGIN = { origin: 'platform' } as const;
+
 const toPositiveInteger = (value: unknown): number | null => {
   const parsed = typeof value === 'number' ? value : Number(value);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
@@ -29,21 +31,21 @@ const getMembershipId = async (organizationId: number, userId: number, activeOnl
 export const addMembership = async (organizationId: unknown, userId: unknown, actorUserId: number) => {
   const ids = parseIds(organizationId, userId);
   await assertActiveTenant(ids.parsedOrganizationId);
-  return membershipService.addMembership(ids.parsedOrganizationId, actorUserId, ids.parsedUserId);
+  return membershipService.addMembership(ids.parsedOrganizationId, actorUserId, ids.parsedUserId, PLATFORM_AUDIT_ORIGIN);
 };
 
 export const removeMembership = async (organizationId: unknown, userId: unknown, actorUserId: number) => {
   const ids = parseIds(organizationId, userId);
   await assertActiveTenant(ids.parsedOrganizationId);
   const membershipId = await getMembershipId(ids.parsedOrganizationId, ids.parsedUserId, true);
-  return membershipService.removeMembership(ids.parsedOrganizationId, actorUserId, membershipId);
+  return membershipService.removeMembership(ids.parsedOrganizationId, actorUserId, membershipId, PLATFORM_AUDIT_ORIGIN);
 };
 
 export const setPrimaryMembership = async (organizationId: unknown, userId: unknown, actorUserId: number) => {
   const ids = parseIds(organizationId, userId);
   await assertActiveTenant(ids.parsedOrganizationId);
   const membershipId = await getMembershipId(ids.parsedOrganizationId, ids.parsedUserId, true);
-  return membershipService.setPrimaryMembership(ids.parsedOrganizationId, actorUserId, membershipId);
+  return membershipService.setPrimaryMembership(ids.parsedOrganizationId, actorUserId, membershipId, PLATFORM_AUDIT_ORIGIN);
 };
 
 export const assignRole = async (
@@ -57,7 +59,8 @@ export const assignRole = async (
   return userRoleService.assignRole(
     ids.parsedOrganizationId,
     { userId: ids.parsedUserId, roleId: payload.roleId, organizationNodeId: payload.organizationNodeId },
-    actorUserId
+    actorUserId,
+    PLATFORM_AUDIT_ORIGIN
   );
 };
 
@@ -77,6 +80,7 @@ export const changeRole = async (
     ids.parsedUserId,
     parsedUserRoleId,
     payload,
-    actorUserId
+    actorUserId,
+    PLATFORM_AUDIT_ORIGIN
   );
 };

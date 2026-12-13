@@ -3,8 +3,36 @@ import { Prisma } from '@prisma/client';
 import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
 import { recordAuditEvent } from './auditService';
-import { countActiveAdmins } from './membershipService';
+import { consumeApprovedRequest } from './approvalService';
+import { countActiveAdmins, lockTenantOrganization } from './membershipService';
+import { getEffectivePlatformPermissions, isPlatformPermission } from './rbacService';
+import { revokeAllSessionsForUser } from './sessionService';
 import { validatePasswordPolicy } from '../validations/passwordPolicy';
+import {
+  assertTargetUserHasNoTenantBindings,
+  countActiveSuperAdmins,
+  extractErrorCode,
+  lockSuperAdminInvariant,
+  lockTargetUserRow,
+  recordBlockedSuperAdminAuditEvent,
+} from './superAdminInvariant';
+
+const assertActorAuthorizedForSuperAdminTarget = async (
+  tx: Prisma.TransactionClient,
+  actorUserId: number,
+  targetIsSuperAdmin: boolean
+): Promise<void> => {
+  if (!targetIsSuperAdmin) return;
+  const actor = await tx.users.findUnique({
+    where: { id: actorUserId },
+    select: { id: true, is_super_admin: true, is_active: true },
+  });
+  if (!actor || !actor.is_active || !Boolean((actor as any).is_super_admin)) {
+    throw new ApiError(403, 'فقط المدير الأعلى النشط للمنصة يملك صلاحية تعديل حساب مدير أعلى محمي', {
+      code: 'PROTECTED_SUPER_ADMIN_REQUIRED',
+    });
+  }
+};
 
 export interface PlatformUserListFilters {
   page?: string | number;
@@ -17,6 +45,10 @@ export interface PlatformUserCreatePayload {
   fullName: string;
   email: string;
   password: string;
+}
+
+export interface PlatformUserProvisionPayload extends PlatformUserCreatePayload {
+  roleId: unknown;
 }
 
 export interface PlatformUserUpdatePayload {
@@ -35,6 +67,7 @@ const USER_FIELDS = {
   full_name: true,
   email: true,
   is_active: true,
+  is_super_admin: true,
   create_date: true,
   write_date: true,
   create_uid: true,
@@ -82,11 +115,48 @@ const toPositiveInteger = (value: unknown): number | null => {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 };
 
-const mapUser = (user: any) => ({
+type PlatformUserRecord = {
+  id: number;
+  full_name: string;
+  email: string;
+  is_active: boolean;
+  is_super_admin?: boolean;
+  create_date: Date;
+  write_date: Date;
+  create_uid: number | null;
+  write_uid: number | null;
+  default_organization_id: number | null;
+  primary_organization_node_id: number | null;
+  primary_organization_node: {
+    id: number;
+    legal_name: string;
+    code: string | null;
+  } | null;
+};
+
+type PlatformRoleAssignmentRecord = {
+  id: number;
+  user_id: number;
+  role_id: number;
+  create_date: Date;
+  write_date: Date;
+  roles: {
+    id: number;
+    code: string;
+    name_ar: string;
+    name_en: string | null;
+    scope: string;
+    organization_id: number | null;
+    is_active: boolean;
+  };
+};
+
+const mapUser = (user: PlatformUserRecord) => ({
   id: user.id,
   fullName: user.full_name,
   email: user.email,
   isActive: user.is_active,
+  isSuperAdmin: Boolean(user.is_super_admin),
   createDate: user.create_date,
   writeDate: user.write_date,
   createUid: user.create_uid ?? null,
@@ -111,6 +181,45 @@ const normalizeCreatePayload = (payload: PlatformUserCreatePayload) => {
   const passwordResult = validatePasswordPolicy(payload.password);
   if (!passwordResult.valid) throw new ApiError(422, passwordResult.message ?? 'كلمة المرور غير صالحة');
   return { fullName, email, password: payload.password };
+};
+
+const isEmailUniqueConstraintError = (error: unknown): boolean => {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') return false;
+
+  const target = error.meta?.target;
+  return target === 'email' || (Array.isArray(target) && target.length === 1 && target[0] === 'email');
+};
+
+const createPlatformUserInTransaction = async (
+  tx: Prisma.TransactionClient,
+  payload: ReturnType<typeof normalizeCreatePayload>,
+  passwordHash: string,
+  actorUserId: number
+) => {
+  const now = new Date();
+  const created = await tx.users.create({
+    data: {
+      full_name: payload.fullName,
+      email: payload.email,
+      password_hash: passwordHash,
+      is_active: true,
+      is_super_admin: false,
+      create_date: now,
+      write_date: now,
+      create_uid: actorUserId,
+      write_uid: actorUserId,
+    },
+    select: USER_FIELDS,
+  });
+  await recordAuditEvent(tx, {
+    organizationId: null,
+    actorUserId,
+    action: 'user.created',
+    entityType: 'user',
+    entityId: created.id,
+    metadata: { source: 'platform' },
+  });
+  return created;
 };
 
 export const listUsers = async (filters: PlatformUserListFilters = {}) => {
@@ -184,6 +293,8 @@ export const listMembershipUserOptions = async (filters: MembershipUserOptionsFi
 
 export interface PlatformUserDetailOptions {
   includeMembershipDetails?: boolean;
+  includeTenantRoleAssignments?: boolean;
+  includePlatformRoles?: boolean;
 }
 
 export const getUserById = async (
@@ -196,17 +307,9 @@ export const getUserById = async (
   const user = await prisma.users.findUnique({ where: { id: parsedUserId }, select: USER_FIELDS });
   if (!user) throw new ApiError(404, 'المستخدم غير موجود');
 
-  if (!options.includeMembershipDetails) {
-    return {
-      ...mapUser(user),
-      memberships: [],
-      tenantRoles: [],
-      platformRoles: [],
-    };
-  }
-
   const [memberships, roles, platformRoles] = await Promise.all([
-    prisma.user_organizations.findMany({
+    options.includeMembershipDetails
+      ? prisma.user_organizations.findMany({
       where: { user_id: parsedUserId },
       orderBy: { organization_id: 'asc' },
       select: {
@@ -216,26 +319,33 @@ export const getUserById = async (
         is_active: true,
         organizations: { select: { id: true, legal_name: true, slug: true, lifecycle_status: true } },
       },
-    }),
-    prisma.user_roles.findMany({
+        })
+      : Promise.resolve([]),
+    options.includeTenantRoleAssignments
+      ? prisma.user_roles.findMany({
       where: { user_id: parsedUserId, roles: { scope: 'tenant' } },
       select: {
         id: true,
         role_id: true,
         organization_id: true,
         organization_node_id: true,
-        roles: { select: { code: true, name_ar: true, name_en: true, scope: true } },
+        roles: { select: { code: true, name_ar: true, name_en: true, scope: true, is_active: true } },
       },
       orderBy: { organization_id: 'asc' },
-    }),
-    prisma.user_platform_roles.findMany({
+        })
+      : Promise.resolve([]),
+    options.includePlatformRoles
+      ? prisma.user_platform_roles.findMany({
       where: { user_id: parsedUserId, roles: { scope: 'platform' } },
-      select: { role_id: true, roles: { select: { code: true, name_ar: true, name_en: true, scope: true } } },
-    }),
+      select: { role_id: true, roles: { select: { code: true, name_ar: true, name_en: true, scope: true, is_active: true } } },
+        })
+      : Promise.resolve([]),
   ]);
 
   return {
     ...mapUser(user),
+    membershipDetailsVisible: options.includeMembershipDetails === true,
+    tenantRoleAssignmentsVisible: options.includeTenantRoleAssignments === true,
     memberships: memberships.map((membership) => ({
       id: membership.id,
       organizationId: membership.organization_id,
@@ -249,8 +359,13 @@ export const getUserById = async (
       organizationId: assignment.organization_id,
       organizationNodeId: assignment.organization_node_id,
       role: assignment.roles,
+      assignmentState: assignment.roles.is_active ? 'active' : 'role_inactive',
     })),
-    platformRoles: platformRoles.map((assignment) => ({ roleId: assignment.role_id, role: assignment.roles })),
+    platformRoles: platformRoles.map((assignment) => ({
+      roleId: assignment.role_id,
+      role: assignment.roles,
+      assignmentState: assignment.roles.is_active ? 'active' : 'role_inactive',
+    })),
   };
 };
 
@@ -259,33 +374,11 @@ export const createUser = async (payload: PlatformUserCreatePayload, actorUserId
   if (!parsedActorUserId) throw new ApiError(403, 'مستخدم المنصة غير صالح');
   const normalized = normalizeCreatePayload(payload);
   const passwordHash = await bcrypt.hash(normalized.password, 10);
-  const now = new Date();
 
   try {
-    const user = await prisma.$transaction(async (tx) => {
-      const created = await tx.users.create({
-        data: {
-          full_name: normalized.fullName,
-          email: normalized.email,
-          password_hash: passwordHash,
-          is_active: true,
-          create_date: now,
-          write_date: now,
-          create_uid: parsedActorUserId,
-          write_uid: parsedActorUserId,
-        },
-        select: USER_FIELDS,
-      });
-      await recordAuditEvent(tx, {
-        organizationId: null,
-        actorUserId: parsedActorUserId,
-        action: 'user.created',
-        entityType: 'user',
-        entityId: created.id,
-        metadata: { source: 'platform' },
-      });
-      return created;
-    });
+    const user = await prisma.$transaction((tx) =>
+      createPlatformUserInTransaction(tx, normalized, passwordHash, parsedActorUserId)
+    );
     return mapUser(user);
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
@@ -301,7 +394,7 @@ const assertUserId = (userId: unknown): number => {
   return parsedUserId;
 };
 
-const mapPlatformRoleAssignment = (assignment: any) => ({
+const mapPlatformRoleAssignment = (assignment: PlatformRoleAssignmentRecord) => ({
   id: assignment.id,
   userId: assignment.user_id,
   roleId: assignment.role_id,
@@ -318,71 +411,155 @@ const mapPlatformRoleAssignment = (assignment: any) => ({
   },
 });
 
+export const assignPlatformRoleInTransaction = async (
+  tx: Prisma.TransactionClient,
+  userId: number,
+  roleId: number,
+  actorUserId: number,
+  options: { isNewUser?: boolean } = {}
+) => {
+  await lockSuperAdminInvariant(tx);
+
+  const role = await tx.roles.findFirst({
+    where: {
+      id: roleId,
+      is_active: true,
+      scope: 'platform',
+      organization_id: null,
+    },
+    select: {
+      id: true,
+      code: true,
+      role_permissions: {
+        select: { permissions: { select: { code: true, module: true } } },
+      },
+    },
+  });
+  if (!role) throw new ApiError(404, 'الدور غير موجود أو غير مفعّل ضمن المنصة');
+
+  const user = options.isNewUser
+    ? await tx.users.findUnique({
+        where: { id: userId },
+        select: { id: true, is_active: true, is_super_admin: true },
+      })
+    : await lockTargetUserRow(tx, userId);
+
+  if (!user) throw new ApiError(404, 'المستخدم غير موجود');
+  if (!user.is_active) {
+    throw new ApiError(400, 'لا يمكن إسناد دور لمستخدم غير مفعّل', {
+      code: 'USER_NOT_ACTIVE',
+    });
+  }
+
+  await assertActorAuthorizedForSuperAdminTarget(tx, actorUserId, Boolean((user as any).is_super_admin));
+
+  const targetPermissions = role.role_permissions.map(({ permissions }) => permissions);
+  if (!targetPermissions.every(isPlatformPermission)) {
+    throw new ApiError(403, 'الدور يحتوي صلاحيات غير صالحة للمنصة');
+  }
+
+  const actorPermissions = new Set(
+    (await getEffectivePlatformPermissions(actorUserId, tx)).map(({ code }) => code)
+  );
+  if (!targetPermissions.every(({ code }) => actorPermissions.has(code))) {
+    throw new ApiError(403, 'لا يمكنك إسناد دور يتضمن صلاحيات لا تملكها');
+  }
+
+  const existing = await tx.user_platform_roles.findUnique({
+    where: { user_id_role_id: { user_id: userId, role_id: roleId } },
+    select: { id: true },
+  });
+  if (existing) throw new ApiError(409, 'هذا الدور مسند للمستخدم بالفعل');
+
+  const now = new Date();
+  const created = await tx.user_platform_roles.create({
+    data: {
+      user_id: userId,
+      role_id: roleId,
+      create_date: now,
+      write_date: now,
+      create_uid: actorUserId,
+      write_uid: actorUserId,
+    },
+    select: PLATFORM_ROLE_ASSIGNMENT_SELECT,
+  });
+
+  await recordAuditEvent(tx, {
+    organizationId: null,
+    actorUserId,
+    action: 'platform_role.assigned',
+    entityType: 'user_platform_role',
+    entityId: created.id,
+    metadata: {
+      source: 'platform',
+      userId,
+      roleId,
+      roleCode: role.code,
+    },
+  });
+  await revokeAllSessionsForUser(tx, userId, actorUserId, 'platform_roles_changed');
+
+  return created;
+};
+
+export interface PlatformApprovalOptions {
+  requireApproval?: boolean;
+  approvalRequestId?: unknown;
+}
+
 export const assignPlatformRole = async (
   userId: unknown,
   roleId: unknown,
-  actorUserId: number
+  actorUserId: number,
+  approvalOptions?: PlatformApprovalOptions
 ) => {
   const parsedUserId = assertUserId(userId);
   const parsedRoleId = assertUserId(roleId);
   const parsedActorUserId = assertUserId(actorUserId);
 
+  if (parsedUserId === parsedActorUserId) {
+    await recordBlockedSuperAdminAuditEvent({
+      actorUserId: parsedActorUserId,
+      action: 'platform_role.self_mutation_blocked',
+      entityType: 'user',
+      entityId: parsedUserId,
+      targetUserId: parsedUserId,
+      reason: 'SELF_PLATFORM_ROLE_MODIFICATION_NOT_ALLOWED',
+      operation: 'platform.role.assign',
+    });
+    throw new ApiError(403, 'لا يمكنك إسناد أدوار المنصة لنفسك', {
+      code: 'SELF_PLATFORM_ROLE_MODIFICATION_NOT_ALLOWED',
+    });
+  }
+
   try {
     const assignment = await prisma.$transaction(async (tx) => {
-      const user = await tx.users.findUnique({
-        where: { id: parsedUserId },
-        select: { id: true, is_active: true },
-      });
-      if (!user) throw new ApiError(404, 'المستخدم غير موجود');
-      if (!user.is_active) throw new ApiError(400, 'لا يمكن إسناد دور لمستخدم غير مفعّل');
-
-      const role = await tx.roles.findFirst({
-        where: {
-          id: parsedRoleId,
-          is_active: true,
-          scope: 'platform',
-          organization_id: null,
-        },
-        select: { id: true, code: true },
-      });
-      if (!role) throw new ApiError(404, 'الدور غير موجود أو غير مفعّل ضمن المنصة');
-
-      const existing = await tx.user_platform_roles.findUnique({
-        where: { user_id_role_id: { user_id: parsedUserId, role_id: parsedRoleId } },
-        select: { id: true },
-      });
-      if (existing) throw new ApiError(409, 'هذا الدور مسند للمستخدم بالفعل');
-
-      const created = await tx.user_platform_roles.create({
-        data: {
-          user_id: parsedUserId,
-          role_id: parsedRoleId,
-          create_date: new Date(),
-          write_date: new Date(),
-          create_uid: parsedActorUserId,
-          write_uid: parsedActorUserId,
-        },
-        select: PLATFORM_ROLE_ASSIGNMENT_SELECT,
-      });
-
-      await recordAuditEvent(tx, {
-        organizationId: null,
-        actorUserId: parsedActorUserId,
-        action: 'platform_role.assigned',
-        entityType: 'user_platform_role',
-        entityId: created.id,
-        metadata: {
-          userId: parsedUserId,
-          roleId: parsedRoleId,
-          roleCode: role.code,
-        },
-      });
-
-      return created;
+      if (approvalOptions?.requireApproval) {
+        await consumeApprovedRequest(tx, {
+          approvalRequestId: approvalOptions.approvalRequestId,
+          expectedAction: 'platform_user.role_change',
+          expectedEntityType: 'user',
+          expectedEntityId: parsedUserId,
+          expectedPayload: { operation: 'assign', roleId: parsedRoleId },
+          executorUserId: parsedActorUserId,
+        });
+      }
+      return assignPlatformRoleInTransaction(tx, parsedUserId, parsedRoleId, parsedActorUserId);
     });
 
     return mapPlatformRoleAssignment(assignment);
   } catch (error) {
+    if (extractErrorCode(error) === 'PROTECTED_SUPER_ADMIN_REQUIRED') {
+      await recordBlockedSuperAdminAuditEvent({
+        actorUserId: parsedActorUserId,
+        action: 'super_admin.role_mutation_blocked',
+        entityType: 'user',
+        entityId: parsedUserId,
+        targetUserId: parsedUserId,
+        reason: 'PROTECTED_SUPER_ADMIN_REQUIRED',
+        operation: 'platform.role.assign',
+      });
+    }
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
       throw new ApiError(409, 'هذا الدور مسند للمستخدم بالفعل');
     }
@@ -390,114 +567,280 @@ export const assignPlatformRole = async (
   }
 };
 
+export const provisionPlatformUser = async (
+  payload: PlatformUserProvisionPayload,
+  actorUserId: number
+) => {
+  const parsedActorUserId = toPositiveInteger(actorUserId);
+  if (!parsedActorUserId) throw new ApiError(403, 'مستخدم المنصة غير صالح');
+  const parsedRoleId = assertUserId(payload.roleId);
+  const normalized = normalizeCreatePayload(payload);
+  const passwordHash = await bcrypt.hash(normalized.password, 10);
+
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+      await lockSuperAdminInvariant(tx);
+      const user = await createPlatformUserInTransaction(tx, normalized, passwordHash, parsedActorUserId);
+      const assignment = await assignPlatformRoleInTransaction(tx, user.id, parsedRoleId, parsedActorUserId, {
+        isNewUser: true,
+      });
+      return { user, assignment };
+    });
+
+    return {
+      user: mapUser(result.user),
+      platformRole: mapPlatformRoleAssignment(result.assignment),
+    };
+  } catch (error) {
+    if (isEmailUniqueConstraintError(error)) {
+      throw new ApiError(409, 'البريد الإلكتروني مستخدم بالفعل');
+    }
+    throw error;
+  }
+};
+
+export const revokePlatformRoleInTransaction = async (
+  tx: Prisma.TransactionClient,
+  parsedUserId: number,
+  parsedRoleId: number,
+  parsedActorUserId: number
+): Promise<void> => {
+  if (parsedUserId === parsedActorUserId) {
+    throw new ApiError(403, 'لا يمكنك سحب أدوار المنصة من نفسك', {
+      code: 'SELF_PLATFORM_ROLE_MODIFICATION_NOT_ALLOWED',
+    });
+  }
+  await lockSuperAdminInvariant(tx);
+  const lockedTarget = await lockTargetUserRow(tx, parsedUserId);
+  if (!lockedTarget) throw new ApiError(404, 'المستخدم غير موجود');
+
+  await assertActorAuthorizedForSuperAdminTarget(tx, parsedActorUserId, lockedTarget.is_super_admin);
+
+  const assignment = await tx.user_platform_roles.findFirst({
+    where: {
+      user_id: parsedUserId,
+      role_id: parsedRoleId,
+      roles: { scope: 'platform', organization_id: null },
+    },
+    select: {
+      ...PLATFORM_ROLE_ASSIGNMENT_SELECT,
+    },
+  });
+  if (!assignment) throw new ApiError(404, 'تعيين دور المنصة غير موجود');
+
+  await tx.user_platform_roles.delete({ where: { id: assignment.id } });
+  await revokeAllSessionsForUser(tx, parsedUserId, parsedActorUserId, 'platform_roles_changed');
+
+  await recordAuditEvent(tx, {
+    organizationId: null,
+    actorUserId: parsedActorUserId,
+    action: 'platform_role.revoked',
+    entityType: 'user_platform_role',
+    entityId: assignment.id,
+    metadata: {
+      source: 'platform',
+      userId: parsedUserId,
+      roleId: parsedRoleId,
+      roleCode: assignment.roles.code,
+    },
+  });
+};
+
 export const revokePlatformRole = async (
   userId: unknown,
   roleId: unknown,
-  actorUserId: number
+  actorUserId: number,
+  approvalOptions?: PlatformApprovalOptions
 ): Promise<void> => {
   const parsedUserId = assertUserId(userId);
   const parsedRoleId = assertUserId(roleId);
   const parsedActorUserId = assertUserId(actorUserId);
 
-  await prisma.$transaction(async (tx) => {
-    const assignment = await tx.user_platform_roles.findFirst({
-      where: {
-        user_id: parsedUserId,
-        role_id: parsedRoleId,
-        roles: { scope: 'platform', organization_id: null },
-      },
-      select: {
-        ...PLATFORM_ROLE_ASSIGNMENT_SELECT,
-      },
-    });
-    if (!assignment) throw new ApiError(404, 'تعيين دور المنصة غير موجود');
-
-    await tx.user_platform_roles.delete({ where: { id: assignment.id } });
-
-    await recordAuditEvent(tx, {
-      organizationId: null,
+  if (parsedUserId === parsedActorUserId) {
+    await recordBlockedSuperAdminAuditEvent({
       actorUserId: parsedActorUserId,
-      action: 'platform_role.revoked',
+      action: 'platform_role.self_mutation_blocked',
       entityType: 'user_platform_role',
-      entityId: assignment.id,
-      metadata: {
-        userId: parsedUserId,
-        roleId: parsedRoleId,
-        roleCode: assignment.roles.code,
-      },
+      entityId: parsedRoleId,
+      targetUserId: parsedUserId,
+      reason: 'SELF_PLATFORM_ROLE_MODIFICATION_NOT_ALLOWED',
+      operation: 'platform.role.revoke',
     });
-  });
+    throw new ApiError(403, 'لا يمكنك سحب أدوار المنصة من نفسك', {
+      code: 'SELF_PLATFORM_ROLE_MODIFICATION_NOT_ALLOWED',
+    });
+  }
+
+  try {
+    await prisma.$transaction(async (tx) => {
+      if (approvalOptions?.requireApproval) {
+        await consumeApprovedRequest(tx, {
+          approvalRequestId: approvalOptions.approvalRequestId,
+          expectedAction: 'platform_user.role_change',
+          expectedEntityType: 'user',
+          expectedEntityId: parsedUserId,
+          expectedPayload: { operation: 'revoke', roleId: parsedRoleId },
+          executorUserId: parsedActorUserId,
+        });
+      }
+      await revokePlatformRoleInTransaction(tx, parsedUserId, parsedRoleId, parsedActorUserId);
+    });
+  } catch (error: unknown) {
+    if (extractErrorCode(error) === 'PROTECTED_SUPER_ADMIN_REQUIRED') {
+      await recordBlockedSuperAdminAuditEvent({
+        actorUserId: parsedActorUserId,
+        action: 'super_admin.role_mutation_blocked',
+        entityType: 'user_platform_role',
+        entityId: parsedRoleId,
+        targetUserId: parsedUserId,
+        reason: 'PROTECTED_SUPER_ADMIN_REQUIRED',
+        operation: 'platform.role.revoke',
+      });
+    }
+    throw error;
+  }
 };
 
 export const deactivateUser = async (userId: unknown, actorUserId: number) => {
   const parsedUserId = assertUserId(userId);
   const parsedActorUserId = assertUserId(actorUserId);
-  if (parsedUserId === parsedActorUserId) throw new ApiError(400, 'لا يمكنك إلغاء تفعيل حسابك بنفسك');
-
-  return prisma.$transaction(async (tx) => {
-    const user = await tx.users.findUnique({ where: { id: parsedUserId }, select: { id: true, is_active: true } });
-    if (!user) throw new ApiError(404, 'المستخدم غير موجود');
-    if (!user.is_active) throw new ApiError(400, 'المستخدم غير مفعّل أصلاً');
-
-    const activeMemberships = await tx.user_organizations.findMany({
-      where: { user_id: parsedUserId, is_active: true },
-      select: { organization_id: true },
-    });
-    const adminAssignments = await tx.user_roles.findMany({
-      where: {
-        user_id: parsedUserId,
-        organization_id: { in: activeMemberships.map((membership) => membership.organization_id) },
-        roles: { code: 'admin', scope: 'tenant' },
-      },
-      select: { organization_id: true },
-    });
-    for (const organizationId of new Set(adminAssignments.map((assignment) => assignment.organization_id))) {
-      if (await countActiveAdmins(tx, organizationId) <= 1) {
-        throw new ApiError(400, 'لا يمكن إلغاء تفعيل المستخدم لأنه آخر مدير نشط في إحدى المؤسسات');
-      }
-    }
-
-    const updated = await tx.users.update({
-      where: { id: parsedUserId },
-      data: { is_active: false, write_date: new Date(), write_uid: parsedActorUserId },
-      select: USER_FIELDS,
-    });
-    await recordAuditEvent(tx, {
-      organizationId: null,
+  if (parsedUserId === parsedActorUserId) {
+    await recordBlockedSuperAdminAuditEvent({
       actorUserId: parsedActorUserId,
-      action: 'user.deactivated',
+      action: 'user.deactivation_blocked',
       entityType: 'user',
       entityId: parsedUserId,
-      metadata: { source: 'platform' },
+      targetUserId: parsedUserId,
+      reason: 'SELF_DEACTIVATION_NOT_ALLOWED',
+      operation: 'platform.user.deactivate',
     });
-    return mapUser(updated);
-  });
+    throw new ApiError(400, 'لا يمكنك إلغاء تفعيل حسابك بنفسك', {
+      code: 'SELF_DEACTIVATION_NOT_ALLOWED',
+    });
+  }
+
+  try {
+    return await prisma.$transaction(async (tx) => {
+      await lockSuperAdminInvariant(tx);
+
+      const initialMemberships = await tx.user_organizations.findMany({
+        where: { user_id: parsedUserId, is_active: true },
+        select: { organization_id: true },
+      });
+      const membershipOrgIds = [...new Set(initialMemberships.map((membership) => membership.organization_id))].sort((a, b) => a - b);
+      for (const organizationId of membershipOrgIds) {
+        await lockTenantOrganization(tx, organizationId);
+      }
+
+      const targetUser = await lockTargetUserRow(tx, parsedUserId);
+      if (!targetUser) throw new ApiError(404, 'المستخدم غير موجود');
+      if (!targetUser.is_active) throw new ApiError(400, 'المستخدم غير مفعّل أصلاً');
+
+      await assertActorAuthorizedForSuperAdminTarget(tx, parsedActorUserId, targetUser.is_super_admin);
+
+      if (targetUser.is_super_admin) {
+        const activeSuperAdmins = await countActiveSuperAdmins(tx, { excludeUserId: parsedUserId });
+        if (activeSuperAdmins < 1) {
+          throw new ApiError(400, 'لا يمكن إلغاء تفعيل آخر مدير أعلى نشط للمنصة', {
+            code: 'LAST_ACTIVE_SUPER_ADMIN',
+          });
+        }
+      }
+
+      const activeOrgIds = membershipOrgIds;
+      const adminAssignments = activeOrgIds.length > 0
+        ? await tx.user_roles.findMany({
+            where: {
+              user_id: parsedUserId,
+              organization_id: { in: activeOrgIds },
+              organization_node_id: null,
+              roles: { code: 'admin', scope: 'tenant', is_active: true },
+            },
+            select: { organization_id: true },
+          })
+        : [];
+      const adminOrgIds = [...new Set(adminAssignments.map((assignment) => assignment.organization_id))].sort((a, b) => a - b);
+      for (const organizationId of adminOrgIds) {
+        if ((await countActiveAdmins(tx, organizationId, { excludeUserId: parsedUserId })) < 1) {
+          throw new ApiError(400, 'لا يمكن إلغاء تفعيل المستخدم لأنه آخر مدير نشط في إحدى المؤسسات');
+        }
+      }
+
+      const updated = await tx.users.update({
+        where: { id: parsedUserId },
+        data: { is_active: false, write_date: new Date(), write_uid: parsedActorUserId },
+        select: USER_FIELDS,
+      });
+      await revokeAllSessionsForUser(tx, parsedUserId, parsedActorUserId, 'account_deactivated');
+      await recordAuditEvent(tx, {
+        organizationId: null,
+        actorUserId: parsedActorUserId,
+        action: 'user.deactivated',
+        entityType: 'user',
+        entityId: parsedUserId,
+        metadata: { source: 'platform' },
+      });
+      return mapUser(updated);
+    });
+  } catch (error: unknown) {
+    const code = extractErrorCode(error);
+    if (code === 'LAST_ACTIVE_SUPER_ADMIN' || code === 'PROTECTED_SUPER_ADMIN_REQUIRED') {
+      await recordBlockedSuperAdminAuditEvent({
+        actorUserId: parsedActorUserId,
+        action: 'user.deactivation_blocked',
+        entityType: 'user',
+        entityId: parsedUserId,
+        targetUserId: parsedUserId,
+        reason: code,
+        operation: 'platform.user.deactivate',
+      });
+    }
+    throw error;
+  }
 };
 
 export const activateUser = async (userId: unknown, actorUserId: number) => {
   const parsedUserId = assertUserId(userId);
   const parsedActorUserId = assertUserId(actorUserId);
 
-  return prisma.$transaction(async (tx) => {
-    const user = await tx.users.findUnique({ where: { id: parsedUserId }, select: { id: true, is_active: true } });
-    if (!user) throw new ApiError(404, 'المستخدم غير موجود');
-    if (user.is_active) throw new ApiError(400, 'المستخدم مفعّل بالفعل');
+  try {
+    return await prisma.$transaction(async (tx) => {
+      await lockSuperAdminInvariant(tx);
+      const targetUser = await lockTargetUserRow(tx, parsedUserId);
+      if (!targetUser) throw new ApiError(404, 'المستخدم غير موجود');
+      if (targetUser.is_active) throw new ApiError(400, 'المستخدم مفعّل بالفعل');
 
-    const updated = await tx.users.update({
-      where: { id: parsedUserId },
-      data: { is_active: true, write_date: new Date(), write_uid: parsedActorUserId },
-      select: USER_FIELDS,
+      await assertActorAuthorizedForSuperAdminTarget(tx, parsedActorUserId, targetUser.is_super_admin);
+
+      const updated = await tx.users.update({
+        where: { id: parsedUserId },
+        data: { is_active: true, write_date: new Date(), write_uid: parsedActorUserId },
+        select: USER_FIELDS,
+      });
+      await recordAuditEvent(tx, {
+        organizationId: null,
+        actorUserId: parsedActorUserId,
+        action: 'user.activated',
+        entityType: 'user',
+        entityId: parsedUserId,
+        metadata: { source: 'platform' },
+      });
+      return mapUser(updated);
     });
-    await recordAuditEvent(tx, {
-      organizationId: null,
-      actorUserId: parsedActorUserId,
-      action: 'user.activated',
-      entityType: 'user',
-      entityId: parsedUserId,
-      metadata: { source: 'platform' },
-    });
-    return mapUser(updated);
-  });
+  } catch (error: unknown) {
+    if (extractErrorCode(error) === 'PROTECTED_SUPER_ADMIN_REQUIRED') {
+      await recordBlockedSuperAdminAuditEvent({
+        actorUserId: parsedActorUserId,
+        action: 'super_admin.update_blocked',
+        entityType: 'user',
+        entityId: parsedUserId,
+        targetUserId: parsedUserId,
+        reason: 'PROTECTED_SUPER_ADMIN_REQUIRED',
+        operation: 'platform.user.activate',
+      });
+    }
+    throw error;
+  }
 };
 
 export const updateUser = async (
@@ -508,51 +851,222 @@ export const updateUser = async (
   const parsedUserId = assertUserId(userId);
   const parsedActorUserId = assertUserId(actorUserId);
 
-  return prisma.$transaction(async (tx) => {
-    const user = await tx.users.findUnique({ where: { id: parsedUserId }, select: { id: true } });
-    if (!user) throw new ApiError(404, 'المستخدم غير موجود');
+  try {
+    return await prisma.$transaction(async (tx) => {
+      await lockSuperAdminInvariant(tx);
+      const targetUser = await lockTargetUserRow(tx, parsedUserId);
+      if (!targetUser) throw new ApiError(404, 'المستخدم غير موجود');
 
-    const data: Record<string, unknown> = { write_date: new Date(), write_uid: parsedActorUserId };
-    const updatedFields: Record<string, unknown> = {};
+      await assertActorAuthorizedForSuperAdminTarget(tx, parsedActorUserId, targetUser.is_super_admin);
 
-    if (payload.fullName !== undefined) {
-      const trimmedName = payload.fullName.trim();
-      if (trimmedName.length < 2 || trimmedName.length > 150) {
-        throw new ApiError(422, 'الاسم الكامل يجب أن يكون بين 2 و 150 حرفاً');
+      const data: Prisma.usersUncheckedUpdateInput = { write_date: new Date(), write_uid: parsedActorUserId };
+      const updatedFields: Record<string, unknown> = {};
+
+      if (payload.fullName !== undefined) {
+        const trimmedName = payload.fullName.trim();
+        if (trimmedName.length < 2 || trimmedName.length > 150) {
+          throw new ApiError(422, 'الاسم الكامل يجب أن يكون بين 2 و 150 حرفاً');
+        }
+        data.full_name = trimmedName;
+        updatedFields.fullName = trimmedName;
       }
-      data.full_name = trimmedName;
-      updatedFields.fullName = trimmedName;
-    }
 
-    if (payload.email !== undefined) {
-      const trimmedEmail = payload.email.trim().toLowerCase();
-      if (!/^\S+@\S+\.\S+$/.test(trimmedEmail)) {
-        throw new ApiError(422, 'البريد الإلكتروني غير صالح');
+      if (payload.email !== undefined) {
+        const trimmedEmail = payload.email.trim().toLowerCase();
+        if (!/^\S+@\S+\.\S+$/.test(trimmedEmail)) {
+          throw new ApiError(422, 'البريد الإلكتروني غير صالح');
+        }
+        const existing = await tx.users.findFirst({
+          where: { email: trimmedEmail, id: { not: parsedUserId } },
+          select: { id: true },
+        });
+        if (existing) throw new ApiError(409, 'البريد الإلكتروني مستخدم بالفعل');
+        data.email = trimmedEmail;
+        updatedFields.email = trimmedEmail;
       }
-      const existing = await tx.users.findFirst({
-        where: { email: trimmedEmail, id: { not: parsedUserId } },
-        select: { id: true },
+
+      const updated = await tx.users.update({
+        where: { id: parsedUserId },
+        data,
+        select: USER_FIELDS,
       });
-      if (existing) throw new ApiError(409, 'البريد الإلكتروني مستخدم بالفعل');
-      data.email = trimmedEmail;
-      updatedFields.email = trimmedEmail;
-    }
 
-    const updated = await tx.users.update({
-      where: { id: parsedUserId },
-      data: data as any,
-      select: USER_FIELDS,
+      if (payload.email !== undefined) {
+        await revokeAllSessionsForUser(tx, parsedUserId, parsedActorUserId, 'email_changed');
+      }
+
+      await recordAuditEvent(tx, {
+        organizationId: null,
+        actorUserId: parsedActorUserId,
+        action: 'user.updated',
+        entityType: 'user',
+        entityId: parsedUserId,
+        metadata: { source: 'platform', fields: Object.keys(updatedFields) },
+      });
+
+      return mapUser(updated);
     });
+  } catch (error: unknown) {
+    if (extractErrorCode(error) === 'PROTECTED_SUPER_ADMIN_REQUIRED') {
+      await recordBlockedSuperAdminAuditEvent({
+        actorUserId: parsedActorUserId,
+        action: 'super_admin.update_blocked',
+        entityType: 'user',
+        entityId: parsedUserId,
+        targetUserId: parsedUserId,
+        reason: 'PROTECTED_SUPER_ADMIN_REQUIRED',
+        operation: 'platform.user.update',
+      });
+    }
+    throw error;
+  }
+};
 
-    await recordAuditEvent(tx, {
-      organizationId: null,
+export const updateSuperAdminStatusInTransaction = async (
+  tx: Prisma.TransactionClient,
+  parsedUserId: number,
+  isSuperAdmin: boolean,
+  parsedActorUserId: number
+) => {
+  if (!isSuperAdmin && parsedUserId === parsedActorUserId) {
+    throw new ApiError(400, 'لا يمكنك إلغاء صفة المدير الأعلى عن حسابك بنفسك', {
+      code: 'SELF_SUPER_ADMIN_REVOCATION_NOT_ALLOWED',
+    });
+  }
+
+  await lockSuperAdminInvariant(tx);
+
+  const actor = await tx.users.findUnique({
+    where: { id: parsedActorUserId },
+    select: { id: true, is_super_admin: true, is_active: true },
+  });
+  if (!actor || !actor.is_active || !Boolean((actor as any).is_super_admin)) {
+    throw new ApiError(403, 'فقط المدير الأعلى النشط للمنصة يملك صلاحية إدارة صفة المدير الأعلى', {
+      code: 'PROTECTED_SUPER_ADMIN_REQUIRED',
+    });
+  }
+
+  const targetUser = await lockTargetUserRow(tx, parsedUserId);
+  if (!targetUser) throw new ApiError(404, 'المستخدم غير موجود');
+
+  if (isSuperAdmin) {
+    if (!targetUser.is_active) {
+      throw new ApiError(400, 'لا يمكن ترقية مستخدم معطّل إلى مدير أعلى للمنصة', {
+        code: 'USER_NOT_ACTIVE',
+      });
+    }
+    if (targetUser.is_super_admin) {
+      throw new ApiError(409, 'المستخدم يحمل صفة المدير الأعلى للمنصة بالفعل');
+    }
+    await assertTargetUserHasNoTenantBindings(tx, parsedUserId, targetUser);
+  } else {
+    if (!targetUser.is_super_admin) {
+      throw new ApiError(400, 'المستخدم لا يحمل صفة المدير الأعلى للمنصة');
+    }
+    if (targetUser.is_active) {
+      const remaining = await countActiveSuperAdmins(tx, { excludeUserId: parsedUserId });
+      if (remaining < 1) {
+        throw new ApiError(400, 'لا يمكن إلغاء صفة آخر مدير أعلى نشط للمنصة', {
+          code: 'LAST_ACTIVE_SUPER_ADMIN',
+        });
+      }
+    }
+  }
+
+  const updated = await tx.users.update({
+    where: { id: parsedUserId },
+    data: {
+      is_super_admin: isSuperAdmin,
+      write_date: new Date(),
+      write_uid: parsedActorUserId,
+    },
+    select: USER_FIELDS,
+  });
+
+  await revokeAllSessionsForUser(
+    tx,
+    parsedUserId,
+    parsedActorUserId,
+    isSuperAdmin ? 'super_admin_granted' : 'super_admin_revoked'
+  );
+
+  await recordAuditEvent(tx, {
+    organizationId: null,
+    actorUserId: parsedActorUserId,
+    action: isSuperAdmin ? 'super_admin.granted' : 'super_admin.revoked',
+    entityType: 'user',
+    entityId: parsedUserId,
+    metadata: {
+      source: 'platform',
+      operation: isSuperAdmin ? 'platform.super_admin.grant' : 'platform.super_admin.revoke',
+      outcome: 'success',
+      targetUserId: parsedUserId,
+      previousIsSuperAdmin: targetUser.is_super_admin,
+      nextIsSuperAdmin: isSuperAdmin,
+    },
+  });
+
+  return mapUser(updated);
+};
+
+export const updateSuperAdminStatus = async (
+  userId: unknown,
+  isSuperAdmin: unknown,
+  actorUserId: number,
+  approvalOptions?: PlatformApprovalOptions
+) => {
+  const parsedUserId = assertUserId(userId);
+  const parsedActorUserId = assertUserId(actorUserId);
+  if (typeof isSuperAdmin !== 'boolean') {
+    throw new ApiError(422, 'قيمة isSuperAdmin غير صالحة');
+  }
+
+  if (!isSuperAdmin && parsedUserId === parsedActorUserId) {
+    await recordBlockedSuperAdminAuditEvent({
       actorUserId: parsedActorUserId,
-      action: 'user.updated',
+      action: 'super_admin.demotion_blocked',
       entityType: 'user',
       entityId: parsedUserId,
-      metadata: { source: 'platform', fields: Object.keys(updatedFields) },
+      targetUserId: parsedUserId,
+      reason: 'SELF_SUPER_ADMIN_REVOCATION_NOT_ALLOWED',
+      operation: 'platform.super_admin.revoke',
     });
+    throw new ApiError(400, 'لا يمكنك إلغاء صفة المدير الأعلى عن حسابك بنفسك', {
+      code: 'SELF_SUPER_ADMIN_REVOCATION_NOT_ALLOWED',
+    });
+  }
 
-    return mapUser(updated);
-  });
+  try {
+    return await prisma.$transaction(async (tx) => {
+      if (approvalOptions?.requireApproval) {
+        await consumeApprovedRequest(tx, {
+          approvalRequestId: approvalOptions.approvalRequestId,
+          expectedAction: 'super_admin.status_change',
+          expectedEntityType: 'user',
+          expectedEntityId: parsedUserId,
+          expectedPayload: { isSuperAdmin },
+          executorUserId: parsedActorUserId,
+        });
+      }
+      return updateSuperAdminStatusInTransaction(tx, parsedUserId, isSuperAdmin, parsedActorUserId);
+    });
+  } catch (error: unknown) {
+    const code = extractErrorCode(error);
+    if (
+      code === 'LAST_ACTIVE_SUPER_ADMIN' ||
+      code === 'PROTECTED_SUPER_ADMIN_REQUIRED' ||
+      code === 'SUPER_ADMIN_TENANT_CONFLICT'
+    ) {
+      await recordBlockedSuperAdminAuditEvent({
+        actorUserId: parsedActorUserId,
+        action: isSuperAdmin ? 'super_admin.promotion_blocked' : 'super_admin.demotion_blocked',
+        entityType: 'user',
+        entityId: parsedUserId,
+        targetUserId: parsedUserId,
+        reason: code,
+        operation: isSuperAdmin ? 'platform.super_admin.grant' : 'platform.super_admin.revoke',
+      });
+    }
+    throw error;
+  }
 };

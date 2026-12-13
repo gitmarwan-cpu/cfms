@@ -10,6 +10,7 @@
     "node_modules",
     "src/migrations",
     "src/seeders",
+    "src/prisma/isolatedLifecycle.ts",
     "tests",
     "prisma"
   ]

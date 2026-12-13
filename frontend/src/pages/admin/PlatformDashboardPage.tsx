@@ -31,7 +31,7 @@ import {
   type PlatformDashboardData,
 } from '../../api/platformApi';
 import { ConfirmDialog, DataState, Dialog, FormDialog } from '../../components/admin/AdminUi';
-import ApprovalReviewDetails from '../../components/admin/platform/ApprovalReviewDetails';
+import ApprovalReviewDetails, { detectReviewLocale, type ReviewLocale } from '../../components/admin/platform/ApprovalReviewDetails';
 import { PLATFORM_NOTIFICATIONS_REFRESH_EVENT } from '../../components/admin/NotificationCenter';
 import { PageHeader } from '../../components/patterns/PageHeader';
 import { Textarea } from '../../components/ui/FormField';
@@ -50,13 +50,135 @@ const APPROVAL_ACTION_LABELS: Record<string, string> = {
   'user.mfa_reset': 'إعادة تعيين المصادقة متعددة العوامل (MFA)',
 };
 
-const APPROVAL_STATUS_META: Record<string, { label: string; tone: StatusTone }> = {
-  pending: { label: 'بانتظار الموافقة', tone: 'warning' },
-  approved: { label: 'معتمد (جاهز للتنفيذ)', tone: 'info' },
-  executed: { label: 'منفّذ', tone: 'success' },
-  rejected: { label: 'مرفوض', tone: 'danger' },
-  cancelled: { label: 'ملغى', tone: 'neutral' },
-  expired: { label: 'منتهي الصلاحية', tone: 'neutral' },
+const EXECUTABLE_APPROVAL_ACTIONS = new Set([
+  'tenant.archive',
+  'super_admin.status_change',
+  'platform_user.role_change',
+  'platform_role.update',
+  'role_template.update',
+  'user.mfa_reset',
+]);
+
+const REVIEW_DIALOG_COPY: Record<
+  ReviewLocale,
+  {
+    modalTitle: (id?: number) => string;
+    loading: string;
+    requester: string;
+    createdAt: string;
+    expiresAt: string;
+    approvedBy: string;
+    rejectedBy: string;
+    readOnlyNotice: string;
+    selfPendingNotice: string;
+    selfMfaNotice: string;
+    manualExecutionNotice: string;
+    confirmApproveTitle: (id: number) => string;
+    confirmApproveDesc: string;
+    confirmApproveBtn: string;
+    approvingBtn: string;
+    confirmCancelTitle: (id: number) => string;
+    confirmCancelDesc: string;
+    confirmCancelBtn: string;
+    cancellingBtn: string;
+    confirmExecuteTitle: (id: number) => string;
+    confirmExecuteDesc: string;
+    confirmExecuteBtn: string;
+    executingBtn: string;
+    rejectTitle: (id: number) => string;
+    rejectReasonLabel: string;
+    rejectReasonHint: string;
+    confirmRejectBtn: string;
+    rejectingBtn: string;
+    backBtn: string;
+    closeBtn: string;
+    approveBtn: string;
+    rejectBtn: string;
+    cancelBtn: string;
+    executeBtn: string;
+  }
+> = {
+  ar: {
+    modalTitle: (id) => (id ? `مراجعة طلب الاعتماد #${id}` : 'مراجعة طلب الاعتماد'),
+    loading: 'جارٍ تحميل أحدث بيانات الطلب…',
+    requester: 'مقدم الطلب',
+    createdAt: 'تاريخ الطلب',
+    expiresAt: 'ينتهي في',
+    approvedBy: 'اعتمد بواسطة',
+    rejectedBy: 'رُفض بواسطة',
+    readOnlyNotice: 'عرض للقراءة فقط: اعتماد طلبات الموافقة المزدوجة أو رفضها أو تنفيذها محصور بحساب المدير الأعلى النشط للمنصة.',
+    selfPendingNotice: 'قاعدة الموافقة المزدوجة: لا يمكنك اعتماد أو رفض طلبك بنفسك؛ بانتظار مراجع مخوّل آخر أو يمكنك إلغاء الطلب.',
+    selfMfaNotice: 'لا يمكنك اعتماد أو تنفيذ طلب إعادة تعيين المصادقة متعددة العوامل لحسابك بنفسك.',
+    manualExecutionNotice: 'تم اعتماد الطلب؛ تُنفّذ هذه العملية عبر الإجراء المختص المرتبط بمعرّف الاعتماد.',
+    confirmApproveTitle: (id) => `تأكيد اعتماد الطلب #${id}`,
+    confirmApproveDesc: 'سينتقل الطلب إلى حالة الاعتماد ويُسجّل القرار باسمك في سجل التدقيق.',
+    confirmApproveBtn: 'تأكيد الاعتماد',
+    approvingBtn: 'جارٍ الاعتماد…',
+    confirmCancelTitle: (id) => `تأكيد إلغاء الطلب #${id}`,
+    confirmCancelDesc: 'سيُلغى هذا الطلب نهائياً ولن يتمكن أي مراجع من اعتماده أو تنفيذه لاحقاً.',
+    confirmCancelBtn: 'تأكيد الإلغاء',
+    cancellingBtn: 'جارٍ الإلغاء…',
+    confirmExecuteTitle: (id) => `تأكيد تنفيذ الطلب #${id}`,
+    confirmExecuteDesc: 'سيُطبَّق التغيير المعتمد فوراً في النظام ويُسجَّل التنفيذ في سجل التدقيق.',
+    confirmExecuteBtn: 'تأكيد التنفيذ',
+    executingBtn: 'جارٍ التنفيذ…',
+    rejectTitle: (id) => `تأكيد رفض الطلب #${id}`,
+    rejectReasonLabel: 'سبب الرفض (اختياري)',
+    rejectReasonHint: 'يُحفظ السبب في سجل التدقيق الأمني للمنصة.',
+    confirmRejectBtn: 'تأكيد الرفض',
+    rejectingBtn: 'جارٍ الرفض…',
+    backBtn: 'تراجع',
+    closeBtn: 'إغلاق',
+    approveBtn: 'اعتماد الطلب',
+    rejectBtn: 'رفض الطلب',
+    cancelBtn: 'إلغاء الطلب',
+    executeBtn: 'تنفيذ الآن',
+  },
+  en: {
+    modalTitle: (id) => (id ? `Approval Review #${id}` : 'Approval Review'),
+    loading: 'Loading latest request details…',
+    requester: 'Requested by',
+    createdAt: 'Created',
+    expiresAt: 'Expires',
+    approvedBy: 'Approved by',
+    rejectedBy: 'Rejected by',
+    readOnlyNotice: 'Read-only view: approving, rejecting, or executing Four-Eyes requests requires an active Platform Super Admin.',
+    selfPendingNotice: 'Four-Eyes rule: you cannot approve or reject your own request; wait for another authorized reviewer or cancel it.',
+    selfMfaNotice: 'You cannot approve or execute an MFA reset request targeting your own account.',
+    manualExecutionNotice: 'Approved; complete this operation through its dedicated workflow using this approval reference.',
+    confirmApproveTitle: (id) => `Confirm approval of request #${id}`,
+    confirmApproveDesc: 'The request will move to Approved status and your decision will be recorded in the audit log.',
+    confirmApproveBtn: 'Confirm Approval',
+    approvingBtn: 'Approving…',
+    confirmCancelTitle: (id) => `Confirm cancellation of request #${id}`,
+    confirmCancelDesc: 'This request will be permanently cancelled and can no longer be approved or executed.',
+    confirmCancelBtn: 'Confirm Cancellation',
+    cancellingBtn: 'Cancelling…',
+    confirmExecuteTitle: (id) => `Confirm execution of request #${id}`,
+    confirmExecuteDesc: 'The approved change will be applied immediately and logged in the audit trail.',
+    confirmExecuteBtn: 'Confirm Execution',
+    executingBtn: 'Executing…',
+    rejectTitle: (id) => `Confirm rejection of request #${id}`,
+    rejectReasonLabel: 'Rejection reason (optional)',
+    rejectReasonHint: 'Recorded in the platform security audit log.',
+    confirmRejectBtn: 'Confirm Rejection',
+    rejectingBtn: 'Rejecting…',
+    backBtn: 'Back',
+    closeBtn: 'Close',
+    approveBtn: 'Approve Request',
+    rejectBtn: 'Reject Request',
+    cancelBtn: 'Cancel Request',
+    executeBtn: 'Execute Now',
+  },
+};
+
+const APPROVAL_STATUS_META: Record<string, { label: string; labelEn: string; tone: StatusTone }> = {
+  pending: { label: 'بانتظار الموافقة', labelEn: 'Pending Review', tone: 'warning' },
+  approved: { label: 'معتمد (جاهز للتنفيذ)', labelEn: 'Approved', tone: 'info' },
+  executed: { label: 'منفّذ', labelEn: 'Executed', tone: 'success' },
+  rejected: { label: 'مرفوض', labelEn: 'Rejected', tone: 'danger' },
+  cancelled: { label: 'ملغى', labelEn: 'Cancelled', tone: 'neutral' },
+  expired: { label: 'منتهي الصلاحية', labelEn: 'Expired', tone: 'neutral' },
 };
 
 const ALERT_TONE: Record<'info' | 'warning' | 'danger', StatusTone> = {
@@ -94,9 +216,11 @@ export default function PlatformDashboardPage() {
   const [reviewLoading, setReviewLoading] = useState(false);
   const [reviewError, setReviewError] = useState('');
   const [reviewNotice, setReviewNotice] = useState('');
-  const [reviewRejectOpen, setReviewRejectOpen] = useState(false);
+  const [reviewConfirmAction, setReviewConfirmAction] = useState<'approve' | 'reject' | 'cancel' | 'execute' | null>(null);
   const [reviewRejectReason, setReviewRejectReason] = useState('');
   const [reviewBusy, setReviewBusy] = useState(false);
+  const uiLocale = detectReviewLocale();
+  const reviewCopy = REVIEW_DIALOG_COPY[uiLocale];
 
   const formatPayloadSummary = (item: PlatformApprovalRequest): string | null => {
     const snap = item.payloadSnapshot;
@@ -183,7 +307,7 @@ export default function PlatformDashboardPage() {
     setReviewLoading(true);
     setReviewError('');
     setReviewNotice('');
-    setReviewRejectOpen(false);
+    setReviewConfirmAction(null);
     setReviewRejectReason('');
     try {
       const fresh = await fetchPlatformApproval(approvalId);
@@ -240,7 +364,7 @@ export default function PlatformDashboardPage() {
     setReviewItem(null);
     setReviewError('');
     setReviewNotice('');
-    setReviewRejectOpen(false);
+    setReviewConfirmAction(null);
     setReviewRejectReason('');
     if (new URLSearchParams(location.search).has('approvalId')) {
       navigate('/admin/platform#approvals', { replace: true });
@@ -248,7 +372,7 @@ export default function PlatformDashboardPage() {
   };
 
   const executeReviewAction = async (type: 'approve' | 'reject' | 'execute' | 'cancel') => {
-    if (!reviewItem) return;
+    if (!reviewItem || reviewBusy) return;
     setReviewBusy(true);
     setReviewError('');
     setReviewNotice('');
@@ -258,19 +382,27 @@ export default function PlatformDashboardPage() {
       let successMessage = '';
       if (type === 'approve') {
         await approvePlatformApproval(reviewItem.id);
-        successMessage = `تم اعتماد طلب الموافقة المزدوجة رقم #${reviewItem.id}. يمكن الآن تنفيذه.`;
+        successMessage = uiLocale === 'en'
+          ? `Approval request #${reviewItem.id} approved.`
+          : `تم اعتماد الطلب #${reviewItem.id} بنجاح.`;
       } else if (type === 'reject') {
         await rejectPlatformApproval(reviewItem.id, reviewRejectReason.trim() || undefined);
-        successMessage = `تم رفض طلب الموافقة المزدوجة رقم #${reviewItem.id} وتحديث حالته.`;
+        successMessage = uiLocale === 'en'
+          ? `Approval request #${reviewItem.id} rejected.`
+          : `تم رفض الطلب #${reviewItem.id} وتحديث حالته.`;
       } else if (type === 'execute') {
         await executePlatformApproval(reviewItem.id);
-        successMessage = `تم تنفيذ طلب الموافقة المزدوجة رقم #${reviewItem.id} بنجاح.`;
+        successMessage = uiLocale === 'en'
+          ? `Approval request #${reviewItem.id} executed successfully.`
+          : `تم تنفيذ الطلب #${reviewItem.id} بنجاح.`;
       } else {
         await cancelPlatformApproval(reviewItem.id);
-        successMessage = `تم إلغاء طلب الموافقة رقم #${reviewItem.id}.`;
+        successMessage = uiLocale === 'en'
+          ? `Approval request #${reviewItem.id} cancelled.`
+          : `تم إلغاء الطلب #${reviewItem.id}.`;
       }
 
-      setReviewRejectOpen(false);
+      setReviewConfirmAction(null);
       setReviewRejectReason('');
       setNotice(successMessage);
       setReviewNotice(successMessage);
@@ -285,8 +417,10 @@ export default function PlatformDashboardPage() {
       load();
     } catch (err) {
       const apiErr = err as ApiClientError;
-      setReviewError(apiErr.message || 'تعذر تنفيذ قرار الموافقة.');
+      setReviewError(apiErr.message || (uiLocale === 'en' ? 'Unable to complete approval decision.' : 'تعذر تنفيذ قرار الموافقة.'));
       if (apiErr.status === 409 || apiErr.status === 410) {
+        setReviewConfirmAction(null);
+        window.dispatchEvent(new CustomEvent(PLATFORM_NOTIFICATIONS_REFRESH_EVENT));
         try {
           const refreshed = await fetchPlatformApproval(reviewItem.id);
           setReviewItem(refreshed);
@@ -728,8 +862,18 @@ export default function PlatformDashboardPage() {
                       </thead>
                       <tbody>
                         {approvals.map((item) => {
-                          const meta = APPROVAL_STATUS_META[item.status] ?? { label: item.status, tone: 'neutral' as StatusTone };
+                          const meta = APPROVAL_STATUS_META[item.status] ?? {
+                            label: item.status,
+                            labelEn: item.status,
+                            tone: 'neutral' as StatusTone,
+                          };
                           const isOwn = item.requestedByUserId === user?.id;
+                          const isSelfMfa = item.action === 'user.mfa_reset' && item.entityId === user?.id;
+                          const canExecuteItem =
+                            isSuperAdmin
+                            && item.status === 'approved'
+                            && !isSelfMfa
+                            && EXECUTABLE_APPROVAL_ACTIONS.has(item.action);
                           const payloadSummary = formatPayloadSummary(item);
                           return (
                             <tr key={item.id}>
@@ -770,7 +914,7 @@ export default function PlatformDashboardPage() {
                                 >
                                   مراجعة
                                 </button>
-                                {isSuperAdmin && item.status === 'pending' && !isOwn && (
+                                {isSuperAdmin && item.status === 'pending' && !isOwn && !isSelfMfa && (
                                   <>
                                     <button
                                       type="button"
@@ -793,13 +937,15 @@ export default function PlatformDashboardPage() {
                                 )}
                                 {isSuperAdmin && item.status === 'approved' && (
                                   <>
-                                    <button
-                                      type="button"
-                                      className="btn btn-primary"
-                                      onClick={() => setPendingDecision({ item, type: 'execute' })}
-                                    >
-                                      تنفيذ الآن
-                                    </button>
+                                    {canExecuteItem && (
+                                      <button
+                                        type="button"
+                                        className="btn btn-primary"
+                                        onClick={() => setPendingDecision({ item, type: 'execute' })}
+                                      >
+                                        تنفيذ الآن
+                                      </button>
+                                    )}
                                     {isOwn && (
                                       <button
                                         type="button"
@@ -884,12 +1030,12 @@ export default function PlatformDashboardPage() {
 
       {reviewOpen && (
         <Dialog
-          title={reviewItem ? `مراجعة طلب الموافقة المزدوجة #${reviewItem.id}` : 'مراجعة طلب الموافقة المزدوجة'}
+          title={reviewCopy.modalTitle(reviewItem?.id)}
           onClose={closeReviewModal}
         >
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
             {reviewLoading && !reviewItem && (
-              <p className="admin-muted" style={{ margin: 0 }}>جارٍ تحميل أحدث بيانات الطلب من الخادم…</p>
+              <p className="admin-muted" style={{ margin: 0 }}>{reviewCopy.loading}</p>
             )}
             {reviewNotice && (
               <div className="admin-success" role="status">
@@ -904,109 +1050,130 @@ export default function PlatformDashboardPage() {
             {reviewItem && (() => {
               const statusMeta = APPROVAL_STATUS_META[reviewItem.status] ?? {
                 label: reviewItem.status,
+                labelEn: reviewItem.status,
                 tone: 'neutral' as StatusTone,
               };
               const isOwn = reviewItem.requestedByUserId === user?.id;
+              const isSelfMfaTarget = reviewItem.action === 'user.mfa_reset' && reviewItem.entityId === user?.id;
+              const isTerminal =
+                reviewItem.status === 'executed'
+                || reviewItem.status === 'rejected'
+                || reviewItem.status === 'cancelled'
+                || reviewItem.status === 'expired';
+              const canApproveOrReject = isSuperAdmin && reviewItem.status === 'pending' && !isOwn && !isSelfMfaTarget;
+              const canCancel = isSuperAdmin && isOwn && (reviewItem.status === 'pending' || reviewItem.status === 'approved');
+              const hasSeparateExecutor = EXECUTABLE_APPROVAL_ACTIONS.has(reviewItem.action);
+              const canExecute = isSuperAdmin && reviewItem.status === 'approved' && !isSelfMfaTarget && hasSeparateExecutor;
               const payloadSummary = formatPayloadSummary(reviewItem);
+              const requesterLabel =
+                reviewItem.requester?.fullName || reviewItem.requester?.email || `#${reviewItem.requestedByUserId}`;
+
               return (
                 <>
-                  <div className="admin-detail-fields" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '10px' }}>
-                    <div>
-                      <span className="admin-detail-label">العملية</span>
-                      <span className="admin-detail-value">
-                        <strong>{APPROVAL_ACTION_LABELS[reviewItem.action] ?? reviewItem.action}</strong>
+                  {/* Compact Context Strip */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '10px',
+                      padding: '8px 12px',
+                      borderRadius: 'var(--radius-sm, 6px)',
+                      border: '1px solid var(--color-border)',
+                      background: 'var(--color-surface)',
+                      fontSize: '0.84rem',
+                    }}
+                  >
+                    <StatusBadge tone={statusMeta.tone}>
+                      {uiLocale === 'en' ? statusMeta.labelEn : statusMeta.label}
+                    </StatusBadge>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', color: 'var(--color-text-muted)' }}>
+                      <span>
+                        {reviewCopy.requester}: <strong style={{ color: 'var(--color-text)' }}>{requesterLabel}</strong>
                       </span>
-                    </div>
-                    <div>
-                      <span className="admin-detail-label">الحالة الحالية</span>
-                      <span className="admin-detail-value">
-                        <StatusBadge tone={statusMeta.tone}>{statusMeta.label}</StatusBadge>
+                      <span>
+                        {reviewCopy.createdAt}: {formatDateTime(reviewItem.createdAt)}
                       </span>
-                    </div>
-                    <div>
-                      <span className="admin-detail-label">الكيان المستهدف</span>
-                      <span className="admin-detail-value" dir="ltr">
-                        {reviewItem.entityType}
-                        {reviewItem.entityId !== null ? ` #${reviewItem.entityId}` : ''}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="admin-detail-label">مقدم الطلب</span>
-                      <span className="admin-detail-value">
-                        {reviewItem.requester?.fullName || reviewItem.requester?.email || `#${reviewItem.requestedByUserId}`}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="admin-detail-label">تاريخ الإنشاء</span>
-                      <span className="admin-detail-value">{formatDateTime(reviewItem.createdAt)}</span>
-                    </div>
-                    <div>
-                      <span className="admin-detail-label">صلاحية الطلب حتى</span>
-                      <span className="admin-detail-value">{formatDateTime(reviewItem.expiresAt)}</span>
-                    </div>
-                    {reviewItem.approver && (
-                      <div>
-                        <span className="admin-detail-label">الموافق</span>
-                        <span className="admin-detail-value">
-                          {reviewItem.approver.fullName || reviewItem.approver.email}
+                      {reviewItem.status === 'pending' && (
+                        <span>
+                          {reviewCopy.expiresAt}: {formatDateTime(reviewItem.expiresAt)}
                         </span>
-                      </div>
-                    )}
-                    {reviewItem.rejecter && (
-                      <div>
-                        <span className="admin-detail-label">الرافض</span>
-                        <span className="admin-detail-value">
-                          {reviewItem.rejecter.fullName || reviewItem.rejecter.email}
+                      )}
+                      {reviewItem.approver && (
+                        <span>
+                          {reviewCopy.approvedBy}: <strong style={{ color: 'var(--color-text)' }}>{reviewItem.approver.fullName || reviewItem.approver.email}</strong>
                         </span>
-                      </div>
-                    )}
-                  </div>
-
-                  {reviewItem.reason && (
-                    <div>
-                      <span className="admin-detail-label">سبب الطلب</span>
-                      <p style={{ margin: '4px 0 0' }}>{reviewItem.reason}</p>
-                    </div>
-                  )}
-
-                  <div>
-                    <span className="admin-detail-label">تفاصيل العملية المطلوبة · Operation Review</span>
-                    <div style={{ marginTop: '6px' }}>
-                      <ApprovalReviewDetails
-                        reviewSummary={reviewItem.reviewSummary}
-                        fallbackSummary={payloadSummary}
-                        isSuperAdmin={isSuperAdmin}
-                      />
+                      )}
+                      {reviewItem.rejecter && (
+                        <span>
+                          {reviewCopy.rejectedBy}: <strong style={{ color: 'var(--color-text)' }}>{reviewItem.rejecter.fullName || reviewItem.rejecter.email}</strong>
+                        </span>
+                      )}
                     </div>
                   </div>
 
+                  {/* Structured Decision Details */}
+                  <ApprovalReviewDetails
+                    reviewSummary={reviewItem.reviewSummary}
+                    fallbackSummary={payloadSummary || APPROVAL_ACTION_LABELS[reviewItem.action] || reviewItem.action}
+                    requesterReason={reviewItem.reason}
+                    isSuperAdmin={isSuperAdmin}
+                    locale={uiLocale}
+                  />
+
+                  {/* Contextual Permission & Stage Notices */}
                   {!isSuperAdmin && (
                     <div className="admin-notice" role="status">
-                      عرض للقراءة فقط: اعتماد طلبات الموافقة المزدوجة أو رفضها أو تنفيذها محصور بحساب المدير الأعلى النشط للمنصة.
+                      {reviewCopy.readOnlyNotice}
                     </div>
                   )}
 
                   {isSuperAdmin && reviewItem.status === 'pending' && isOwn && (
                     <div className="admin-notice" role="status">
-                      قاعدة الموافقة المزدوجة (Four-Eyes): لا يمكنك اعتماد أو رفض طلبك بنفسك؛ يجب أن يراجعه مدير أعلى آخر، أو يمكنك إلغاؤه.
+                      {reviewCopy.selfPendingNotice}
                     </div>
                   )}
 
-                  {isSuperAdmin && reviewItem.status === 'pending' && !isOwn && reviewRejectOpen && (
+                  {isSuperAdmin && !isOwn && isSelfMfaTarget && !isTerminal && (
+                    <div className="admin-notice" role="status">
+                      {reviewCopy.selfMfaNotice}
+                    </div>
+                  )}
+
+                  {isSuperAdmin && reviewItem.status === 'approved' && !hasSeparateExecutor && (
+                    <div className="admin-notice" role="status">
+                      {reviewCopy.manualExecutionNotice}
+                    </div>
+                  )}
+
+                  {/* Inline Confirmation Steps */}
+                  {!isTerminal && reviewConfirmAction === 'reject' && canApproveOrReject && (
                     <form
                       onSubmit={(event) => {
                         event.preventDefault();
                         void executeReviewAction('reject');
                       }}
-                      style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
+                      style={{
+                        padding: '12px',
+                        borderRadius: 'var(--radius-sm, 6px)',
+                        border: '1px solid var(--color-danger-border)',
+                        background: 'var(--color-danger-bg)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '10px',
+                      }}
                     >
+                      <strong style={{ color: 'var(--color-danger)', fontSize: '0.92rem' }}>
+                        {reviewCopy.rejectTitle(reviewItem.id)}
+                      </strong>
                       <Textarea
-                        label="سبب الرفض (اختياري)"
+                        label={reviewCopy.rejectReasonLabel}
                         value={reviewRejectReason}
                         onChange={(event) => setReviewRejectReason(event.target.value)}
                         maxLength={500}
                         disabled={reviewBusy}
-                        hint="سيُحفظ القرار في سجل التدقيق الأمني للمنصة."
+                        hint={reviewCopy.rejectReasonHint}
                       />
                       <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
                         <button
@@ -1014,76 +1181,207 @@ export default function PlatformDashboardPage() {
                           className="btn btn-outline"
                           disabled={reviewBusy}
                           onClick={() => {
-                            setReviewRejectOpen(false);
+                            setReviewConfirmAction(null);
                             setReviewRejectReason('');
                           }}
                         >
-                          تراجع
+                          {reviewCopy.backBtn}
                         </button>
                         <button type="submit" className="btn admin-btn-danger" disabled={reviewBusy}>
-                          {reviewBusy ? 'جارٍ الرفض…' : 'تأكيد الرفض'}
+                          {reviewBusy ? reviewCopy.rejectingBtn : reviewCopy.confirmRejectBtn}
                         </button>
                       </div>
                     </form>
                   )}
 
-                  <footer style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap', paddingTop: '8px', borderTop: '1px solid var(--color-border)' }}>
-                    <button type="button" className="btn btn-outline" onClick={closeReviewModal} disabled={reviewBusy}>
-                      إغلاق
-                    </button>
-                    {isSuperAdmin && reviewItem.status === 'pending' && !isOwn && !reviewRejectOpen && (
-                      <>
+                  {!isTerminal && reviewConfirmAction === 'approve' && canApproveOrReject && (
+                    <div
+                      role="region"
+                      aria-label={reviewCopy.confirmApproveTitle(reviewItem.id)}
+                      style={{
+                        padding: '12px',
+                        borderRadius: 'var(--radius-sm, 6px)',
+                        border: '1px solid var(--color-primary)',
+                        background: 'var(--color-primary-light)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '10px',
+                      }}
+                    >
+                      <div>
+                        <strong style={{ display: 'block', color: 'var(--color-primary-dark)' }}>
+                          {reviewCopy.confirmApproveTitle(reviewItem.id)}
+                        </strong>
+                        <p style={{ margin: '4px 0 0', fontSize: '0.88rem' }}>{reviewCopy.confirmApproveDesc}</p>
+                      </div>
+                      <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
                         <button
                           type="button"
-                          className="btn admin-btn-danger"
-                          disabled={reviewBusy || reviewLoading}
-                          onClick={() => setReviewRejectOpen(true)}
+                          className="btn btn-outline"
+                          disabled={reviewBusy}
+                          onClick={() => setReviewConfirmAction(null)}
                         >
-                          رفض
+                          {reviewCopy.backBtn}
                         </button>
                         <button
                           type="button"
                           className="btn btn-primary"
-                          disabled={reviewBusy || reviewLoading}
+                          disabled={reviewBusy}
                           onClick={() => void executeReviewAction('approve')}
                         >
-                          {reviewBusy ? 'جارٍ الاعتماد…' : 'اعتماد'}
+                          {reviewBusy ? reviewCopy.approvingBtn : reviewCopy.confirmApproveBtn}
                         </button>
-                      </>
-                    )}
-                    {isSuperAdmin && reviewItem.status === 'approved' && (
-                      <>
-                        {isOwn && (
+                      </div>
+                    </div>
+                  )}
+
+                  {!isTerminal && reviewConfirmAction === 'execute' && canExecute && (
+                    <div
+                      role="region"
+                      aria-label={reviewCopy.confirmExecuteTitle(reviewItem.id)}
+                      style={{
+                        padding: '12px',
+                        borderRadius: 'var(--radius-sm, 6px)',
+                        border: '1px solid var(--color-warning-border)',
+                        background: 'var(--color-warning-bg)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '10px',
+                      }}
+                    >
+                      <div>
+                        <strong style={{ display: 'block', color: 'var(--color-warning)' }}>
+                          {reviewCopy.confirmExecuteTitle(reviewItem.id)}
+                        </strong>
+                        <p style={{ margin: '4px 0 0', fontSize: '0.88rem' }}>{reviewCopy.confirmExecuteDesc}</p>
+                      </div>
+                      <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn btn-outline"
+                          disabled={reviewBusy}
+                          onClick={() => setReviewConfirmAction(null)}
+                        >
+                          {reviewCopy.backBtn}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          disabled={reviewBusy}
+                          onClick={() => void executeReviewAction('execute')}
+                        >
+                          {reviewBusy ? reviewCopy.executingBtn : reviewCopy.confirmExecuteBtn}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {!isTerminal && reviewConfirmAction === 'cancel' && canCancel && (
+                    <div
+                      role="region"
+                      aria-label={reviewCopy.confirmCancelTitle(reviewItem.id)}
+                      style={{
+                        padding: '12px',
+                        borderRadius: 'var(--radius-sm, 6px)',
+                        border: '1px solid var(--color-danger-border)',
+                        background: 'var(--color-danger-bg)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '10px',
+                      }}
+                    >
+                      <div>
+                        <strong style={{ display: 'block', color: 'var(--color-danger)' }}>
+                          {reviewCopy.confirmCancelTitle(reviewItem.id)}
+                        </strong>
+                        <p style={{ margin: '4px 0 0', fontSize: '0.88rem' }}>{reviewCopy.confirmCancelDesc}</p>
+                      </div>
+                      <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn btn-outline"
+                          disabled={reviewBusy}
+                          onClick={() => setReviewConfirmAction(null)}
+                        >
+                          {reviewCopy.backBtn}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn admin-btn-danger"
+                          disabled={reviewBusy}
+                          onClick={() => void executeReviewAction('cancel')}
+                        >
+                          {reviewBusy ? reviewCopy.cancellingBtn : reviewCopy.confirmCancelBtn}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Footer Decision Action Bar */}
+                  {reviewConfirmAction === null && (
+                    <footer
+                      style={{
+                        display: 'flex',
+                        gap: '10px',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        paddingTop: '12px',
+                        borderTop: '1px solid var(--color-border)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                        <button type="button" className="btn btn-outline" onClick={closeReviewModal} disabled={reviewBusy}>
+                          {reviewCopy.closeBtn}
+                        </button>
+                        {!isTerminal && canCancel && (
                           <button
                             type="button"
                             className="btn btn-outline"
                             disabled={reviewBusy || reviewLoading}
-                            onClick={() => void executeReviewAction('cancel')}
+                            onClick={() => setReviewConfirmAction('cancel')}
                           >
-                            إلغاء طلبي
+                            {reviewCopy.cancelBtn}
                           </button>
                         )}
-                        <button
-                          type="button"
-                          className="btn btn-primary"
-                          disabled={reviewBusy || reviewLoading}
-                          onClick={() => void executeReviewAction('execute')}
-                        >
-                          {reviewBusy ? 'جارٍ التنفيذ…' : 'تنفيذ الآن'}
-                        </button>
-                      </>
-                    )}
-                    {isSuperAdmin && reviewItem.status === 'pending' && isOwn && (
-                      <button
-                        type="button"
-                        className="btn btn-outline"
-                        disabled={reviewBusy || reviewLoading}
-                        onClick={() => void executeReviewAction('cancel')}
-                      >
-                        {reviewBusy ? 'جارٍ الإلغاء…' : 'إلغاء طلبي'}
-                      </button>
-                    )}
-                  </footer>
+                      </div>
+
+                      {!isTerminal && (canApproveOrReject || canExecute) && (
+                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                          {canApproveOrReject && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn admin-btn-danger"
+                                disabled={reviewBusy || reviewLoading}
+                                onClick={() => setReviewConfirmAction('reject')}
+                              >
+                                {reviewCopy.rejectBtn}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                disabled={reviewBusy || reviewLoading}
+                                onClick={() => setReviewConfirmAction('approve')}
+                              >
+                                {reviewCopy.approveBtn}
+                              </button>
+                            </>
+                          )}
+                          {canExecute && (
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              disabled={reviewBusy || reviewLoading}
+                              onClick={() => setReviewConfirmAction('execute')}
+                            >
+                              {reviewCopy.executeBtn}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </footer>
+                  )}
                 </>
               );
             })()}

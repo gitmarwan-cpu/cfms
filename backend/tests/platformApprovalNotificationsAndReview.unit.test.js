@@ -535,9 +535,10 @@ describe('Platform Approval Notifications & Structured Four-Eyes Review', () => 
         status: 'pending',
         payload_snapshot: {
           nameAr: 'مشغل المنصة المحدث',
+          description: '',
           isActive: true,
           permissionIds: [10, 12],
-          // nameEn and description omitted intentionally
+          // nameEn omitted intentionally
         },
         payload_hash: 'hash',
         reason: 'تحديث صلاحيات المشغل',
@@ -619,6 +620,14 @@ describe('Platform Approval Notifications & Structured Four-Eyes Review', () => 
       expect(nameEnField.status).toBe('omitted');
       expect(nameEnField.previousValue).toBe('Platform Operator');
       expect(nameEnField.newValue).toBeNull();
+
+      const descField = summary.fieldChanges.find((f) => f.key === 'description');
+      expect(descField.status).toBe('changed');
+      expect(descField.newValue).toBeNull();
+      expect(descField.isEmptyCleared).toBe(true);
+
+      expect(summary.decisionSummaryAr).toContain('مشغل المنصة');
+      expect(summary.decisionSummaryEn).toContain('Platform Operator');
     });
 
     it('explains role template policies, scopes, permission diffs, and omitted policy fields for role_template.update', async () => {
@@ -770,10 +779,14 @@ describe('Platform Approval Notifications & Structured Four-Eyes Review', () => 
         .set('Authorization', `Bearer ${signToken(2)}`);
       expect(saRes.status).toBe(200);
       expect(saRes.body.data.reviewSummary.operationMode).toBe('state_change');
+      expect(saRes.body.data.reviewSummary.decisionSummaryAr).toContain('Nadia Platform');
+      expect(saRes.body.data.reviewSummary.decisionSummaryEn).toContain('Nadia Platform');
       const saField = saRes.body.data.reviewSummary.fieldChanges.find((f) => f.key === 'isSuperAdmin');
       expect(saField.status).toBe('changed');
-      expect(saField.previousValue).toContain('بدون Super Admin');
-      expect(saField.newValue).toContain('Super Admin');
+      expect(saField.previousValueAr).toBe('حساب منصة عادي');
+      expect(saField.newValueAr).toBe('مدير أعلى للمنصة');
+      expect(saField.previousValueEn).toBe('Standard Account');
+      expect(saField.newValueEn).toBe('Platform Super Admin');
 
       // 2) tenant.archive
       mockPrisma.organizations.findUnique.mockResolvedValueOnce({
@@ -810,7 +823,8 @@ describe('Platform Approval Notifications & Structured Four-Eyes Review', () => 
         .set('Authorization', `Bearer ${signToken(2)}`);
       expect(archiveRes.status).toBe(200);
       expect(archiveRes.body.data.reviewSummary.targetSummary.titleAr).toContain('ALPHA');
-      expect(archiveRes.body.data.reviewSummary.expectedImpactAr).toContain('مؤرشفة');
+      expect(archiveRes.body.data.reviewSummary.decisionSummaryAr).toContain('الأرشفة');
+      expect(archiveRes.body.data.reviewSummary.decisionSummaryEn).toContain('archived');
 
       // 3) user.mfa_reset
       mockPrisma.users.findUnique.mockImplementation(async ({ where }) => {
@@ -858,13 +872,136 @@ describe('Platform Approval Notifications & Structured Four-Eyes Review', () => 
         .set('Authorization', `Bearer ${signToken(2)}`);
       expect(mfaRes.status).toBe(200);
       expect(mfaRes.body.data.reviewSummary.action).toBe('user.mfa_reset');
-      expect(mfaRes.body.data.reviewSummary.fieldChanges.some((f) => f.key === 'mfaEnabled')).toBe(true);
+      const mfaField = mfaRes.body.data.reviewSummary.fieldChanges.find((f) => f.key === 'mfaEnabled');
+      expect(mfaField.previousValueAr).toBe('مفعّلة');
+      expect(mfaField.previousValueEn).toBe('Enabled');
       expect(mfaRes.body.data.reviewSummary.fieldChanges.some((f) => f.key === 'reason')).toBe(true);
+
+      // 4) platform_user.role_change
+      mockPrisma.roles.findUnique.mockResolvedValueOnce({
+        id: 15,
+        code: 'platform_auditor',
+        name_ar: 'مدقق المنصة',
+        name_en: 'Platform Auditor',
+        is_active: true,
+        role_permissions: [
+          { permissions: { id: 31, code: 'platform.audit.view', module: 'platform', description_ar: 'عرض سجلات التدقيق' } },
+        ],
+      });
+      mockPrisma.approval_requests.findUnique.mockResolvedValueOnce({
+        id: 807,
+        organization_id: null,
+        action: 'platform_user.role_change',
+        entity_type: 'user',
+        entity_id: 9,
+        requested_by_user_id: 1,
+        approved_by_user_id: null,
+        status: 'pending',
+        payload_snapshot: { operation: 'assign', roleId: 15 },
+        payload_hash: 'hash',
+        reason: 'تكليف مراجعة ربع سنوية',
+        decision_notes: null,
+        expires_at: new Date(Date.now() + 3600000),
+        decided_at: null,
+        created_at: new Date(),
+        updated_at: new Date(),
+        requested_by: { id: 1, full_name: 'Admin 1', email: 'a1@cfms.local' },
+        approved_by: null,
+      });
+
+      const roleChangeRes = await request(app)
+        .get('/api/platform/approvals/807')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(roleChangeRes.status).toBe(200);
+      expect(roleChangeRes.body.data.reviewSummary.decisionSummaryAr).toContain('مدقق المنصة');
+      expect(roleChangeRes.body.data.reviewSummary.decisionSummaryEn).toContain('Platform Auditor');
+      expect(roleChangeRes.body.data.reviewSummary.permissionDiff.added.map((p) => p.code)).toEqual(['platform.audit.view']);
+
+      // 5) tenant.delete
+      mockPrisma.organizations.findUnique.mockResolvedValueOnce({
+        id: 7,
+        legal_name: 'Alpha Org',
+        short_name: 'Alpha',
+        slug: 'ALPHA',
+        lifecycle_status: 'suspended',
+        deleted_at: null,
+      });
+      mockPrisma.approval_requests.findUnique.mockResolvedValueOnce({
+        id: 808,
+        organization_id: 7,
+        action: 'tenant.delete',
+        entity_type: 'organization',
+        entity_id: 7,
+        requested_by_user_id: 1,
+        approved_by_user_id: null,
+        status: 'pending',
+        payload_snapshot: { reason: 'انتهاء فترة الاحتفاظ' },
+        payload_hash: 'hash',
+        reason: 'انتهاء فترة الاحتفاظ',
+        decision_notes: null,
+        expires_at: new Date(Date.now() + 3600000),
+        decided_at: null,
+        created_at: new Date(),
+        updated_at: new Date(),
+        requested_by: { id: 1, full_name: 'Admin 1', email: 'a1@cfms.local' },
+        approved_by: null,
+      });
+
+      const deleteRes = await request(app)
+        .get('/api/platform/approvals/808')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(deleteRes.status).toBe(200);
+      expect(deleteRes.body.data.reviewSummary.actionTitleAr).toContain('حذف مؤسسة');
+      expect(deleteRes.body.data.reviewSummary.actionTitleEn).toBe('Delete Organization');
+      const deletionField = deleteRes.body.data.reviewSummary.fieldChanges.find((f) => f.key === 'deletionState');
+      expect(deletionField.status).toBe('removed');
+      expect(deletionField.newValueEn).toBe('Deleted');
+
+      // 6) tenant.data_export
+      mockPrisma.organizations.findUnique.mockResolvedValueOnce({
+        id: 7,
+        legal_name: 'Alpha Org',
+        short_name: 'Alpha',
+        slug: 'ALPHA',
+        lifecycle_status: 'active',
+      });
+      mockPrisma.approval_requests.findUnique.mockResolvedValueOnce({
+        id: 809,
+        organization_id: 7,
+        action: 'tenant.data_export',
+        entity_type: 'organization',
+        entity_id: 7,
+        requested_by_user_id: 1,
+        approved_by_user_id: null,
+        status: 'pending',
+        payload_snapshot: { format: 'csv', scope: 'audit', reason: 'تدقيق خارجي' },
+        payload_hash: 'hash',
+        reason: 'تدقيق خارجي',
+        decision_notes: null,
+        expires_at: new Date(Date.now() + 3600000),
+        decided_at: null,
+        created_at: new Date(),
+        updated_at: new Date(),
+        requested_by: { id: 1, full_name: 'Admin 1', email: 'a1@cfms.local' },
+        approved_by: null,
+      });
+
+      const exportRes = await request(app)
+        .get('/api/platform/approvals/809')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(exportRes.status).toBe(200);
+      expect(exportRes.body.data.reviewSummary.actionTitleAr).toContain('تصدير بيانات');
+      expect(exportRes.body.data.reviewSummary.actionTitleEn).toBe('Export Tenant Data');
+      const scopeField = exportRes.body.data.reviewSummary.fieldChanges.find((f) => f.key === 'scope');
+      expect(scopeField.newValueAr).toBe('سجلات التدقيق');
+      expect(scopeField.newValueEn).toBe('Audit Logs');
+      const formatField = exportRes.body.data.reviewSummary.fieldChanges.find((f) => f.key === 'format');
+      expect(formatField.newValue).toBe('CSV');
     });
   });
 
   describe('Frontend review & notifications integration contract', () => {
-    it('replaces raw JSON.stringify payload rendering and wires platform NotificationCenter', () => {
+    it('replaces raw JSON.stringify payload rendering, supports AR/EN decision UI, and wires action controls + notifications', () => {
       const dashboardPath = path.resolve(__dirname, '../../frontend/src/pages/admin/PlatformDashboardPage.tsx');
       const reviewDetailsPath = path.resolve(__dirname, '../../frontend/src/components/admin/platform/ApprovalReviewDetails.tsx');
       const notificationCenterPath = path.resolve(__dirname, '../../frontend/src/components/admin/NotificationCenter.tsx');
@@ -878,7 +1015,31 @@ describe('Platform Approval Notifications & Structured Four-Eyes Review', () => 
       expect(dashboardSource).not.toContain('JSON.stringify');
       expect(reviewDetailsSource).not.toContain('JSON.stringify');
       expect(dashboardSource).toContain('<ApprovalReviewDetails');
+      expect(dashboardSource).toContain('requesterReason={reviewItem.reason}');
+      expect(dashboardSource).toContain('locale={uiLocale}');
       expect(dashboardSource).toContain('PLATFORM_NOTIFICATIONS_REFRESH_EVENT');
+
+      // Verify decision action guards & confirmations in PlatformDashboardPage
+      expect(dashboardSource).toContain('EXECUTABLE_APPROVAL_ACTIONS');
+      expect(dashboardSource).toContain('canApproveOrReject');
+      expect(dashboardSource).toContain('canCancel');
+      expect(dashboardSource).toContain('canExecute');
+      expect(dashboardSource).toContain('!isTerminal');
+      expect(dashboardSource).toContain('if (!reviewItem || reviewBusy) return');
+      expect(dashboardSource).toContain('reviewConfirmAction');
+      expect(dashboardSource).toContain('approvePlatformApproval');
+      expect(dashboardSource).toContain('rejectPlatformApproval');
+      expect(dashboardSource).toContain('cancelPlatformApproval');
+      expect(dashboardSource).toContain('executePlatformApproval');
+
+      // Verify ApprovalReviewDetails supports AR & EN locales, collapsible unchanged items, and cleared vs omitted distinction
+      expect(reviewDetailsSource).toContain('detectReviewLocale');
+      expect(reviewDetailsSource).toContain("dir={locale === 'en' ? 'ltr' : 'rtl'}");
+      expect(reviewDetailsSource).toContain('secondaryOpen');
+      expect(reviewDetailsSource).toContain('secondaryFields');
+      expect(reviewDetailsSource).toContain('unchangedPermissions');
+      expect(reviewDetailsSource).toContain('isEmptyCleared');
+      expect(reviewDetailsSource).toContain('decisionSummary');
 
       expect(notificationCenterSource).toContain("scope?: 'tenant' | 'platform'");
       expect(notificationCenterSource).toContain('fetchPlatformNotifications');

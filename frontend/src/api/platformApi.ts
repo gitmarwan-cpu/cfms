@@ -789,6 +789,11 @@ export interface ReviewFieldChange {
   labelEn: string;
   previousValue: string | null;
   newValue: string | null;
+  previousValueAr?: string | null;
+  previousValueEn?: string | null;
+  newValueAr?: string | null;
+  newValueEn?: string | null;
+  isEmptyCleared?: boolean;
   status: 'changed' | 'unchanged' | 'added' | 'removed' | 'omitted' | 'info';
   explanationAr?: string;
   explanationEn?: string;
@@ -805,6 +810,8 @@ export interface ReviewPolicyItem {
   newCode: string | null;
   newLabelAr: string | null;
   newLabelEn: string | null;
+  shortImpactAr?: string;
+  shortImpactEn?: string;
   explanationAr: string;
   explanationEn: string;
   changed: boolean;
@@ -816,12 +823,15 @@ export interface ApprovalReviewSummary {
   operationMode: 'update' | 'create' | 'state_change' | 'action';
   actionTitleAr: string;
   actionTitleEn: string;
+  decisionSummaryAr?: string;
+  decisionSummaryEn?: string;
   targetSummary: {
     entityType: string;
     entityId: number | null;
     titleAr: string;
     titleEn: string;
     subtitle?: string | null;
+    subtitleEn?: string | null;
     currentStatusLabelAr?: string | null;
     currentStatusLabelEn?: string | null;
   };

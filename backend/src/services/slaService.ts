@@ -3,8 +3,9 @@ import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
 import { recordAuditEvent } from './auditService';
 import { enqueueNotificationOutbox } from './notificationService';
-import { findTenantWideUsersWithPermissions } from './rbacService';
-import { parseSlaEscalationPolicy } from './slaEscalationPolicy';
+import { runWithRlsContext } from '../utils/rlsContext';
+import { findTenantWideUsersWithPermissions, userHasEffectiveTenantPermissionAtScope } from './rbacService';
+import { parseSlaEscalationPolicy, mergeNotificationSettings, SLA_ESCALATION_POLICY_KEY } from './slaEscalationPolicy';
 import { assertComplaintActorScopeTenant, ComplaintActorScope, hasNodePermission } from './complaintService';
 
 type DatabaseClient = typeof prisma | Prisma.TransactionClient;
@@ -31,6 +32,8 @@ export interface SlaRulePayload {
   resolutionHours: number;
   escalationIntervalHours: number;
   maxEscalationLevel?: number;
+  escalationTargetUserId?: IdInput;
+  escalationTargetOrganizationId?: IdInput;
   isActive?: boolean;
 }
 
@@ -44,6 +47,8 @@ export interface SlaRuleUpdatePayload {
   resolutionHours?: number;
   escalationIntervalHours?: number;
   maxEscalationLevel?: number;
+  escalationTargetUserId?: IdInput;
+  escalationTargetOrganizationId?: IdInput;
   isActive?: boolean;
 }
 
@@ -67,6 +72,8 @@ const SLA_RULE_SELECT = {
   resolution_hours: true,
   escalation_interval_hours: true,
   max_escalation_level: true,
+  escalation_target_user_id: true,
+  escalation_target_organization_id: true,
   is_active: true,
   create_date: true,
   write_date: true,
@@ -172,6 +179,8 @@ const mapSlaRule = (rule: SlaRuleRecord) => ({
   resolutionHours: rule.resolution_hours,
   escalationIntervalHours: rule.escalation_interval_hours,
   maxEscalationLevel: rule.max_escalation_level,
+  escalationTargetUserId: rule.escalation_target_user_id ?? null,
+  escalationTargetOrganizationId: rule.escalation_target_organization_id ?? null,
   isActive: rule.is_active,
   createDate: rule.create_date,
   writeDate: rule.write_date,
@@ -347,28 +356,123 @@ export const resolveComplaintSlaFields = async (
   };
 };
 
-export const listSlaRules = async (organizationId: IdInput) => {
+const optionalNullablePositiveId = (value: IdInput, label: string): number | null | undefined => {
+  if (value === undefined) return undefined;
+  if (value === null || value === '') return null;
+  const parsed = toPositiveInteger(value);
+  if (parsed === null) throw new ApiError(422, `${label} غير صالح`);
+  return parsed;
+};
+
+const validateEscalationDestinationAndActorScope = async (
+  client: DatabaseClient,
+  organizationId: number,
+  targetUserId: number | null,
+  targetOrganizationId: number | null,
+  actorScope?: ComplaintActorScope
+): Promise<void> => {
+  if (actorScope) {
+    assertComplaintActorScopeTenant(organizationId, actorScope);
+    if (!hasNodePermission(actorScope, 'complaints.escalation.manage', targetOrganizationId)) {
+      throw new ApiError(403, 'لا تملك صلاحية إدارة إعدادات التصعيد ضمن نطاق هذه الوجهة');
+    }
+  }
+
+  if (targetOrganizationId !== null) {
+    const node = await client.organizations.findFirst({
+      where: {
+        id: targetOrganizationId,
+        is_active: true,
+        deleted_at: null,
+        OR: [{ id: organizationId }, { root_organization_id: organizationId }],
+      },
+      select: { id: true },
+    });
+    if (!node) {
+      throw new ApiError(422, 'الوحدة التنظيمية لوجهة التصعيد غير موجودة أو غير مفعّلة ضمن مؤسستك');
+    }
+  }
+
+  if (targetUserId !== null) {
+    const user = await client.users.findFirst({
+      where: {
+        id: targetUserId,
+        is_active: true,
+        is_super_admin: false,
+        user_organizations: {
+          some: { organization_id: organizationId, is_active: true },
+        },
+        user_platform_roles: {
+          none: { roles: { is_active: true, scope: 'platform' } },
+        },
+      },
+      select: { id: true },
+    });
+    if (!user) {
+      throw new ApiError(422, 'الموظف المحدد كوجهة للتصعيد غير نشط أو لا ينتمي إلى هذه المؤسسة');
+    }
+
+    const eligible = await userHasEffectiveTenantPermissionAtScope(
+      client,
+      organizationId,
+      targetUserId,
+      ['complaints.view_own', 'complaints.view_all', 'complaints.assign'],
+      targetOrganizationId
+    );
+    if (!eligible) {
+      throw new ApiError(422, 'الموظف المحدد كوجهة للتصعيد لا يملك صلاحية معالجة أو استلام الشكاوى ضمن هذا النطاق');
+    }
+  }
+};
+
+export const listSlaRules = async (organizationId: IdInput, actorScope?: ComplaintActorScope) => {
   const parsedOrganizationId = requireOrganizationId(organizationId);
   const rules = await prisma.sla_rules.findMany({
     where: { organization_id: parsedOrganizationId },
     select: SLA_RULE_SELECT,
     orderBy: [{ is_active: 'desc' }, { id: 'asc' }],
   });
+
+  if (
+    actorScope
+    && !hasNodePermission(actorScope, 'complaints.escalation.manage', null)
+    && !hasNodePermission(actorScope, 'organization.view', null)
+  ) {
+    const scopedRules = rules.filter((rule) =>
+      hasNodePermission(actorScope, 'complaints.escalation.manage', rule.escalation_target_organization_id ?? null)
+      || hasNodePermission(actorScope, 'organization.view', rule.escalation_target_organization_id ?? null)
+    );
+    return scopedRules.map(mapSlaRule);
+  }
+
   return rules.map(mapSlaRule);
 };
 
 export const createSlaRule = async (
   organizationId: IdInput,
   payload: SlaRulePayload,
-  actorUserId: IdInput
+  actorUserId: IdInput,
+  actorScope?: ComplaintActorScope
 ) => {
   const parsedOrganizationId = requireOrganizationId(organizationId);
   const parsedActorUserId = toPositiveInteger(actorUserId);
   assertHours(payload.firstResponseHours, payload.resolutionHours, payload.escalationIntervalHours);
   const maxEscalationLevel = payload.maxEscalationLevel ?? DEFAULT_MAX_ESCALATION_LEVEL;
   assertMaxLevel(maxEscalationLevel);
+  const targetUserId = optionalNullablePositiveId(payload.escalationTargetUserId, 'معرّف موظف وجهة التصعيد') ?? null;
+  const targetOrganizationId = optionalNullablePositiveId(
+    payload.escalationTargetOrganizationId,
+    'معرّف الوحدة التنظيمية لوجهة التصعيد'
+  ) ?? null;
 
   return prisma.$transaction(async (tx) => {
+    await validateEscalationDestinationAndActorScope(
+      tx,
+      parsedOrganizationId,
+      targetUserId,
+      targetOrganizationId,
+      actorScope
+    );
     const match = await normalizeMatchFields(tx, parsedOrganizationId, payload);
     await assertNoActiveMatchConflict(tx, parsedOrganizationId, match);
     const now = new Date();
@@ -385,6 +489,8 @@ export const createSlaRule = async (
           resolution_hours: payload.resolutionHours,
           escalation_interval_hours: payload.escalationIntervalHours,
           max_escalation_level: maxEscalationLevel,
+          escalation_target_user_id: targetUserId,
+          escalation_target_organization_id: targetOrganizationId,
           is_active: payload.isActive !== false,
           create_date: now,
           write_date: now,
@@ -403,6 +509,8 @@ export const createSlaRule = async (
           name: created.name,
           firstResponseHours: created.first_response_hours,
           resolutionHours: created.resolution_hours,
+          escalationTargetUserId: created.escalation_target_user_id,
+          escalationTargetOrganizationId: created.escalation_target_organization_id,
         },
       });
       return mapSlaRule(created);
@@ -417,7 +525,8 @@ export const updateSlaRule = async (
   organizationId: IdInput,
   id: IdInput,
   payload: SlaRuleUpdatePayload,
-  actorUserId: IdInput
+  actorUserId: IdInput,
+  actorScope?: ComplaintActorScope
 ) => {
   const parsedOrganizationId = requireOrganizationId(organizationId);
   const parsedId = requireRuleId(id);
@@ -430,12 +539,40 @@ export const updateSlaRule = async (
     });
     if (!existing) throw new ApiError(404, 'قاعدة مهلة المعالجة غير موجودة');
 
+    if (actorScope) {
+      assertComplaintActorScopeTenant(parsedOrganizationId, actorScope);
+      if (
+        !hasNodePermission(
+          actorScope,
+          'complaints.escalation.manage',
+          existing.escalation_target_organization_id ?? null
+        )
+      ) {
+        throw new ApiError(403, 'لا تملك صلاحية تعديل قاعدة تصعيد خارج نطاق تفويضك');
+      }
+    }
+
     const firstResponseHours = payload.firstResponseHours ?? existing.first_response_hours;
     const resolutionHours = payload.resolutionHours ?? existing.resolution_hours;
     const escalationIntervalHours = payload.escalationIntervalHours ?? existing.escalation_interval_hours;
     const maxEscalationLevel = payload.maxEscalationLevel ?? existing.max_escalation_level;
     assertHours(firstResponseHours, resolutionHours, escalationIntervalHours);
     assertMaxLevel(maxEscalationLevel);
+
+    const nextTargetUserId = payload.escalationTargetUserId === undefined
+      ? existing.escalation_target_user_id
+      : (optionalNullablePositiveId(payload.escalationTargetUserId, 'معرّف موظف وجهة التصعيد') ?? null);
+    const nextTargetOrganizationId = payload.escalationTargetOrganizationId === undefined
+      ? existing.escalation_target_organization_id
+      : (optionalNullablePositiveId(payload.escalationTargetOrganizationId, 'معرّف الوحدة التنظيمية لوجهة التصعيد') ?? null);
+
+    await validateEscalationDestinationAndActorScope(
+      tx,
+      parsedOrganizationId,
+      nextTargetUserId,
+      nextTargetOrganizationId,
+      actorScope
+    );
 
     const match = await normalizeMatchFields(tx, parsedOrganizationId, {
       complaintType: payload.complaintType === undefined ? existing.complaint_type : payload.complaintType,
@@ -459,6 +596,8 @@ export const updateSlaRule = async (
           resolution_hours: resolutionHours,
           escalation_interval_hours: escalationIntervalHours,
           max_escalation_level: maxEscalationLevel,
+          escalation_target_user_id: nextTargetUserId,
+          escalation_target_organization_id: nextTargetOrganizationId,
           is_active: nextActive,
           write_date: new Date(),
           write_uid: parsedActorUserId,
@@ -468,13 +607,15 @@ export const updateSlaRule = async (
       await recordAuditEvent(tx, {
         organizationId: parsedOrganizationId,
         actorUserId: parsedActorUserId,
-        action: 'sla_rule.updated',
+        action: existing.is_active && !updated.is_active ? 'sla_rule.disabled' : 'sla_rule.updated',
         entityType: 'sla_rule',
         entityId: updated.id,
         metadata: {
           isActive: updated.is_active,
           firstResponseHours: updated.first_response_hours,
           resolutionHours: updated.resolution_hours,
+          escalationTargetUserId: updated.escalation_target_user_id,
+          escalationTargetOrganizationId: updated.escalation_target_organization_id,
         },
       });
       return mapSlaRule(updated);
@@ -485,6 +626,93 @@ export const updateSlaRule = async (
   });
 };
 
+export const getSlaEscalationPolicy = async (organizationId: IdInput) => {
+  const parsedOrganizationId = requireOrganizationId(organizationId);
+  const organization = await prisma.organizations.findUnique({
+    where: { id: parsedOrganizationId },
+    select: { notification_settings: true },
+  });
+  if (!organization) throw new ApiError(404, 'المؤسسة غير موجودة');
+  const settings = organization.notification_settings;
+  const policyValue = settings && typeof settings === 'object' && !Array.isArray(settings)
+    ? (settings as Record<string, unknown>)[SLA_ESCALATION_POLICY_KEY]
+    : undefined;
+  return { slaEscalation: policyValue ?? null };
+};
+
+export const updateSlaEscalationPolicy = async (
+  organizationId: IdInput,
+  policyValue: unknown,
+  actorUserId: IdInput,
+  actorScope?: ComplaintActorScope
+) => {
+  const parsedOrganizationId = requireOrganizationId(organizationId);
+  const parsedActorUserId = toPositiveInteger(actorUserId);
+  if (actorScope) {
+    assertComplaintActorScopeTenant(parsedOrganizationId, actorScope);
+    if (!hasNodePermission(actorScope, 'complaints.escalation.manage', null)) {
+      throw new ApiError(403, 'يتطلب تعديل سياسة التصعيد صلاحية إدارة إعدادات التصعيد على مستوى المؤسسة');
+    }
+  }
+
+  if (policyValue !== null) {
+    const parsed = parseSlaEscalationPolicy(policyValue);
+    if (parsed.kind === 'missing') {
+      throw new ApiError(422, 'إعداد سياسة تصعيد مهلة المعالجة مطلوب');
+    }
+    if (parsed.kind === 'invalid') {
+      throw new ApiError(422, `إعداد سياسة تصعيد مهلة المعالجة غير صالح: ${parsed.reason}`);
+    }
+    const permissionRows = await prisma.permissions.findMany({
+      where: { code: { in: parsed.policy.permissionCodes } },
+      select: { code: true, module: true },
+    });
+    const validCodes = new Set(
+      permissionRows
+        .filter((permission) => permission.module !== 'platform' && !permission.code.startsWith('platform.'))
+        .map((permission) => permission.code)
+    );
+    if (validCodes.size !== parsed.policy.permissionCodes.length) {
+      throw new ApiError(422, 'تحتوي سياسة تصعيد مهلة المعالجة على صلاحية غير معروفة أو خاصة بالمنصة');
+    }
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const org = await tx.organizations.findUnique({
+      where: { id: parsedOrganizationId },
+      select: { id: true, notification_settings: true },
+    });
+    if (!org) throw new ApiError(404, 'المؤسسة غير موجودة');
+
+    const merged = mergeNotificationSettings(org.notification_settings, {
+      [SLA_ESCALATION_POLICY_KEY]: policyValue as Prisma.InputJsonValue,
+    } as Prisma.InputJsonValue);
+
+    await tx.organizations.update({
+      where: { id: parsedOrganizationId },
+      data: {
+        notification_settings: merged,
+        write_date: new Date(),
+        write_uid: parsedActorUserId,
+      },
+      select: { id: true },
+    });
+
+    await recordAuditEvent(tx, {
+      organizationId: parsedOrganizationId,
+      actorUserId: parsedActorUserId,
+      action: 'sla_escalation_policy.updated',
+      entityType: 'organization',
+      entityId: parsedOrganizationId,
+      metadata: {
+        slaEscalation: (merged[SLA_ESCALATION_POLICY_KEY] ?? null) as Prisma.InputJsonValue,
+      },
+    });
+
+    return { slaEscalation: merged[SLA_ESCALATION_POLICY_KEY] ?? null };
+  });
+};
+
 export const notifyEscalation = async (
   client: DatabaseClient,
   organizationId: number,
@@ -492,6 +720,10 @@ export const notifyEscalation = async (
     id: number;
     assigned_to_user_id: number | null;
     assigned_to_organization_id?: number | null;
+    sla_rules?: {
+      escalation_target_user_id?: number | null;
+      escalation_target_organization_id?: number | null;
+    } | null;
   },
   toLevel: number,
   reason: EscalationReason,
@@ -501,72 +733,48 @@ export const notifyEscalation = async (
   let assignedUnresolvedReason: string | null = null;
   let actorRecipientId: number | null = null;
   let actorUnresolvedReason: string | null = null;
+  let destinationRecipientId: number | null = null;
   let policyRecipientIds: number[] = [];
   let policyUnresolvedReason: string | null = null;
 
+  const targetNodeId = complaint.assigned_to_organization_id ?? null;
+  const ruleTargetUserId = complaint.sla_rules?.escalation_target_user_id ?? null;
+  const ruleTargetOrgId = complaint.sla_rules?.escalation_target_organization_id ?? null;
+
+  if (ruleTargetUserId !== null) {
+    const isDestEligible = await userHasEffectiveTenantPermissionAtScope(
+      client,
+      organizationId,
+      ruleTargetUserId,
+      ['complaints.view_own', 'complaints.view_all', 'complaints.assign'],
+      ruleTargetOrgId ?? targetNodeId
+    );
+    if (isDestEligible) destinationRecipientId = ruleTargetUserId;
+  }
+
   if (complaint.assigned_to_user_id !== null) {
-    const assignedUser = await client.users.findFirst({
-      where: {
-        id: complaint.assigned_to_user_id,
-        is_active: true,
-        user_organizations: {
-          some: { organization_id: organizationId, is_active: true },
-        },
-        user_roles: {
-          some: {
-            organization_id: organizationId,
-            OR: [
-              { organization_node_id: complaint.assigned_to_organization_id ?? null },
-              { organization_node_id: null },
-            ],
-            roles: {
-              is_active: true,
-              OR: [{ organization_id: organizationId }, { organization_id: null }],
-              role_permissions: {
-                some: {
-                  permissions: { code: { in: ['complaints.view_own', 'complaints.view_all'] } },
-                },
-              },
-            },
-          },
-        },
-      },
-      select: { id: true },
-    });
-    if (assignedUser) assignedRecipientId = assignedUser.id;
+    const isAssignedEligible = await userHasEffectiveTenantPermissionAtScope(
+      client,
+      organizationId,
+      complaint.assigned_to_user_id,
+      ['complaints.view_own', 'complaints.view_all'],
+      targetNodeId
+    );
+    if (isAssignedEligible) assignedRecipientId = complaint.assigned_to_user_id;
     else assignedUnresolvedReason = 'assigned_user_ineligible';
   } else {
     assignedUnresolvedReason = 'no_assigned_user';
   }
 
   if (actorUserId !== null) {
-    const actorUser = await client.users.findFirst({
-      where: {
-        id: actorUserId,
-        is_active: true,
-        user_organizations: {
-          some: { organization_id: organizationId, is_active: true },
-        },
-        user_roles: {
-          some: {
-            organization_id: organizationId,
-            OR: [
-              { organization_node_id: complaint.assigned_to_organization_id ?? null },
-              { organization_node_id: null },
-            ],
-            roles: {
-              is_active: true,
-              OR: [{ organization_id: organizationId }, { organization_id: null }],
-              role_permissions: {
-                some: { permissions: { code: 'complaints.escalate' } },
-              },
-            },
-          },
-        },
-      },
-      select: { id: true },
-    });
-    if (actorUser) actorRecipientId = actorUser.id;
+    const isActorEligible = await userHasEffectiveTenantPermissionAtScope(
+      client,
+      organizationId,
+      actorUserId,
+      ['complaints.escalate'],
+      targetNodeId
+    );
+    if (isActorEligible) actorRecipientId = actorUserId;
     else actorUnresolvedReason = 'escalation_actor_ineligible';
   } else {
     actorUnresolvedReason = 'escalation_actor_missing';
@@ -574,7 +782,7 @@ export const notifyEscalation = async (
 
   // Existing behavior uses the configured policy recipient set as a fallback
   // when no eligible assigned employee exists. It is not the escalation actor.
-  if (assignedRecipientId === null) {
+  if (assignedRecipientId === null && destinationRecipientId === null) {
     const organization = await client.organizations.findUnique({
       where: { id: organizationId },
       select: { notification_settings: true },
@@ -601,6 +809,7 @@ export const notifyEscalation = async (
 
   const recipientUserIds = [...new Set([
     ...(assignedRecipientId === null ? [] : [assignedRecipientId]),
+    ...(destinationRecipientId === null ? [] : [destinationRecipientId]),
     ...(actorRecipientId === null ? [] : [actorRecipientId]),
     ...policyRecipientIds,
   ])];
@@ -635,6 +844,7 @@ export const notifyEscalation = async (
 
   for (const userId of [...new Set(recipientUserIds)]) {
     const isAssignedRecipient = assignedRecipientId === userId;
+    const isDestinationRecipient = destinationRecipientId === userId;
     const isActorRecipient = actorRecipientId === userId;
     const isPolicyRecipient = policyRecipientIds.includes(userId);
     await enqueueNotificationOutbox(client, {
@@ -652,13 +862,15 @@ export const notifyEscalation = async (
         reason,
         recipientRole: isAssignedRecipient && isActorRecipient
           ? 'assigned_and_escalation_actor'
-          : isActorRecipient && isPolicyRecipient
-            ? 'escalation_actor_and_policy_recipient'
-            : isActorRecipient
-              ? 'escalation_actor'
-              : isAssignedRecipient
-            ? 'assigned_employee'
-            : 'escalation_policy_recipient',
+          : isDestinationRecipient && !isAssignedRecipient && !isActorRecipient
+            ? 'escalation_destination_user'
+            : isActorRecipient && isPolicyRecipient
+              ? 'escalation_actor_and_policy_recipient'
+              : isActorRecipient
+                ? 'escalation_actor'
+                : isAssignedRecipient
+                  ? 'assigned_employee'
+                  : 'escalation_policy_recipient',
       },
     });
   }
@@ -673,6 +885,10 @@ const persistEscalation = async (
     write_date: Date;
     assigned_to_user_id: number | null;
     assigned_to_organization_id: number | null;
+    sla_rules?: {
+      escalation_target_user_id?: number | null;
+      escalation_target_organization_id?: number | null;
+    } | null;
   },
   fromLevel: number,
   toLevel: number,
@@ -697,6 +913,8 @@ const persistEscalation = async (
     },
   });
   if (updated.count === 0) return false;
+  const effectiveTargetUserId = complaint.assigned_to_user_id ?? complaint.sla_rules?.escalation_target_user_id ?? null;
+  const effectiveTargetOrgId = complaint.assigned_to_organization_id ?? complaint.sla_rules?.escalation_target_organization_id ?? null;
   await client.complaint_escalation_events.create({
     data: {
       organization_id: organizationId,
@@ -707,8 +925,8 @@ const persistEscalation = async (
       reason,
       note,
       triggered_by_user_id: actorUserId,
-      assigned_to_user_id: complaint.assigned_to_user_id ?? null,
-      assigned_to_organization_id: complaint.assigned_to_organization_id ?? null,
+      assigned_to_user_id: effectiveTargetUserId,
+      assigned_to_organization_id: effectiveTargetOrgId,
       created_at: now,
     },
   });
@@ -718,7 +936,13 @@ const persistEscalation = async (
     action: 'complaint.escalated',
     entityType: 'complaint',
     entityId: complaint.id,
-    metadata: { fromLevel, toLevel, reason },
+    metadata: {
+      fromLevel,
+      toLevel,
+      reason,
+      escalationTargetUserId: effectiveTargetUserId,
+      escalationTargetOrganizationId: effectiveTargetOrgId,
+    },
   });
   await notifyEscalation(client, organizationId, complaint, toLevel, reason, actorUserId);
   return true;
@@ -732,7 +956,8 @@ export const evaluateOrganizationSla = async (
   const now = options.now || new Date();
   const actorUserId = toPositiveInteger(options.actorUserId);
 
-  return prisma.$transaction(async (tx) => {
+  return runWithRlsContext({ mode: 'tenant', organizationId: parsedOrganizationId }, () =>
+    prisma.$transaction(async (tx) => {
     const complaints = await tx.complaints.findMany({
       where: {
         organization_id: parsedOrganizationId,
@@ -750,7 +975,12 @@ export const evaluateOrganizationSla = async (
         assigned_to_user_id: true,
         assigned_to_organization_id: true,
         sla_rules: {
-          select: { escalation_interval_hours: true, max_escalation_level: true },
+          select: {
+            escalation_interval_hours: true,
+            max_escalation_level: true,
+            escalation_target_user_id: true,
+            escalation_target_organization_id: true,
+          },
         },
       },
     });
@@ -818,7 +1048,8 @@ export const evaluateOrganizationSla = async (
     }
 
     return { evaluated: complaints.length, overdue, escalated, complaints: results };
-  });
+    })
+  );
 };
 
 export const escalateComplaint = async (
@@ -847,7 +1078,13 @@ export const escalateComplaint = async (
         escalation_level: true,
         assigned_to_user_id: true,
         assigned_to_organization_id: true,
-        sla_rules: { select: { max_escalation_level: true } },
+        sla_rules: {
+          select: {
+            max_escalation_level: true,
+            escalation_target_user_id: true,
+            escalation_target_organization_id: true,
+          },
+        },
       },
     });
     if (!complaint) throw new ApiError(404, 'الطلب غير موجود');

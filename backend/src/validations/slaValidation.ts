@@ -13,6 +13,8 @@ const createSlaRuleValidation = [
   body('resolutionHours').isInt({ min: 1, max: 8760 }).withMessage('ساعات الحل غير صالحة'),
   body('escalationIntervalHours').isInt({ min: 1, max: 8760 }).withMessage('فترة التصعيد بالساعات غير صالحة'),
   body('maxEscalationLevel').optional().isInt({ min: 1, max: 10 }).withMessage('الحد الأقصى لمستوى التصعيد غير صالح'),
+  body('escalationTargetUserId').optional({ nullable: true }).isInt({ min: 1 }).withMessage('معرّف موظف وجهة التصعيد غير صالح'),
+  body('escalationTargetOrganizationId').optional({ nullable: true }).isInt({ min: 1 }).withMessage('معرّف الوحدة التنظيمية لوجهة التصعيد غير صالح'),
   body('isActive').optional().isBoolean().toBoolean(),
 ];
 
@@ -27,7 +29,18 @@ const updateSlaRuleValidation = [
   body('resolutionHours').optional().isInt({ min: 1, max: 8760 }).withMessage('ساعات الحل غير صالحة'),
   body('escalationIntervalHours').optional().isInt({ min: 1, max: 8760 }).withMessage('فترة التصعيد بالساعات غير صالحة'),
   body('maxEscalationLevel').optional().isInt({ min: 1, max: 10 }).withMessage('الحد الأقصى لمستوى التصعيد غير صالح'),
+  body('escalationTargetUserId').optional({ nullable: true }).isInt({ min: 1 }).withMessage('معرّف موظف وجهة التصعيد غير صالح'),
+  body('escalationTargetOrganizationId').optional({ nullable: true }).isInt({ min: 1 }).withMessage('معرّف الوحدة التنظيمية لوجهة التصعيد غير صالح'),
   body('isActive').optional().isBoolean().toBoolean(),
 ];
 
-export { slaRuleIdParamValidation, createSlaRuleValidation, updateSlaRuleValidation };
+const updateEscalationPolicyValidation = [
+  body('slaEscalation').optional({ nullable: true }),
+];
+
+export {
+  slaRuleIdParamValidation,
+  createSlaRuleValidation,
+  updateSlaRuleValidation,
+  updateEscalationPolicyValidation,
+};

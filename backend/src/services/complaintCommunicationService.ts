@@ -210,12 +210,17 @@ const IDEMPOTENCY_UNIQUE_FIELDS = [
 
 const isOutcomeIdempotencyConflict = (error: unknown): boolean => {
   if (!error || typeof error !== 'object' || (error as { code?: unknown }).code !== 'P2002') return false;
-  const meta = (error as { meta?: { target?: unknown; constraint?: unknown } }).meta;
+  const meta = (error as { meta?: { modelName?: unknown; target?: unknown; constraint?: unknown } }).meta;
   const target = meta?.target ?? meta?.constraint;
   if (target === IDEMPOTENCY_UNIQUE_CONSTRAINT) return true;
-  return Array.isArray(target)
-    && target.length === IDEMPOTENCY_UNIQUE_FIELDS.length
-    && IDEMPOTENCY_UNIQUE_FIELDS.every((field) => target.includes(field));
+  if (Array.isArray(target)) {
+    return target.length === IDEMPOTENCY_UNIQUE_FIELDS.length
+      && IDEMPOTENCY_UNIQUE_FIELDS.every((field) => target.includes(field));
+  }
+  // Prisma/PostgreSQL omits meta.target (reports null) for this unique constraint in concurrent races;
+  // allow verifying against the committed idempotency key while rejecting explicit mismatched targets/models.
+  return (target === undefined || target === null)
+    && (meta?.modelName === undefined || meta?.modelName === null || meta.modelName === 'complaint_communication_outcomes');
 };
 
 const auditMetadata = (metadata: Record<string, unknown>): Prisma.InputJsonValue => metadata as Prisma.InputJsonValue;

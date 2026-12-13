@@ -3,7 +3,7 @@ import { param, query } from 'express-validator';
 import * as complaintController from '../controllers/complaintController';
 import validate from '../middlewares/validate';
 import upload, { cleanupUploadedFilesOnError, validateUploadedFileSignatures } from '../middlewares/upload';
-import { authenticate, authorizeAnyPermission, authorizePermission, authorizePermissionForBodyValue } from '../middlewares/auth';
+import { authenticate, authorizeAnyPermissionAtAnyScope, authorizePermission, authorizePermissionForBodyValue } from '../middlewares/auth';
 import { resolveAuthenticatedTenant } from '../middlewares/tenant';
 import { createComplaintValidation, listComplaintsValidation, complaintIdParamValidation, reclassificationValidation, updateStatusValidation, assignmentValidation, escalateComplaintValidation, internalNoteValidation, complainantMessageValidation, informationRequestValidation, reopenComplaintValidation, communicationOutcomeValidation } from '../validations/complaintValidation';
 
@@ -21,10 +21,10 @@ const COMPLAINT_READ_PERMISSIONS = ['complaints.view_all', 'complaints.view_own'
 const router = express.Router();
 router.use(authenticate, resolveAuthenticatedTenant);
 router.post('/', authorizePermission('complaints.create'), upload.array('attachments', 3), validateUploadedFileSignatures, validate(createComplaintValidation), complaintController.createStaffComplaint);
-router.get('/', authorizeAnyPermission(...COMPLAINT_READ_PERMISSIONS), validate(listComplaintsValidation), complaintController.listComplaints);
+router.get('/', authorizeAnyPermissionAtAnyScope(...COMPLAINT_READ_PERMISSIONS), validate(listComplaintsValidation), complaintController.listComplaints);
 router.get(
   '/:complaintId/attachments/:attachmentId',
-  authorizeAnyPermission(...COMPLAINT_READ_PERMISSIONS),
+  authorizeAnyPermissionAtAnyScope(...COMPLAINT_READ_PERMISSIONS),
   validate([
     param('complaintId').isInt({ min: 1 }).withMessage('معرّف الشكوى غير صالح'),
     param('attachmentId').isInt({ min: 1 }).withMessage('معرّف المرفق غير صالح'),
@@ -33,7 +33,7 @@ router.get(
 );
 router.get(
   '/:id/assignable-users',
-  authorizeAnyPermission('complaints.assign', 'complaints.transfer'),
+  authorizeAnyPermissionAtAnyScope('complaints.assign', 'complaints.transfer'),
   validate([
     ...complaintIdParamValidation,
     query('organizationNodeId').optional().isInt({ min: 1 }).withMessage('الوحدة التنظيمية المحددة غير صالحة'),
@@ -43,33 +43,33 @@ router.get(
   ]),
   complaintController.listComplaintAssignees
 );
-router.get('/:id/transitions', authorizePermission('complaints.assign'), validate(complaintIdParamValidation), complaintController.listComplaintTransitions);
-router.get('/:id', authorizeAnyPermission(...COMPLAINT_READ_PERMISSIONS), validate(complaintIdParamValidation), complaintController.getComplaint);
-router.get('/:id/timeline', authorizeAnyPermission(...COMPLAINT_READ_PERMISSIONS), validate(complaintIdParamValidation), complaintController.listComplaintTimeline);
-router.post('/:id/notes', authorizePermission('complaints.assign'), validate(internalNoteValidation), complaintController.createInternalNote);
-router.post('/:id/messages', authorizePermission('complaints.assign'), validate(complainantMessageValidation), complaintController.createComplainantMessage);
-router.post('/:id/information-requests', authorizePermission('complaints.assign'), validate(informationRequestValidation), complaintController.createInformationRequest);
-router.post('/:id/communication-outcomes', authorizePermission('complaints.assign'), validate(communicationOutcomeValidation), complaintController.createCommunicationOutcome);
-router.post('/:id/reopen', authorizePermission('complaints.assign'), validate(reopenComplaintValidation), complaintController.reopenComplaint);
+router.get('/:id/transitions', authorizeAnyPermissionAtAnyScope('complaints.assign'), validate(complaintIdParamValidation), complaintController.listComplaintTransitions);
+router.get('/:id', authorizeAnyPermissionAtAnyScope(...COMPLAINT_READ_PERMISSIONS), validate(complaintIdParamValidation), complaintController.getComplaint);
+router.get('/:id/timeline', authorizeAnyPermissionAtAnyScope(...COMPLAINT_READ_PERMISSIONS), validate(complaintIdParamValidation), complaintController.listComplaintTimeline);
+router.post('/:id/notes', authorizeAnyPermissionAtAnyScope('complaints.assign'), validate(internalNoteValidation), complaintController.createInternalNote);
+router.post('/:id/messages', authorizeAnyPermissionAtAnyScope('complaints.assign'), validate(complainantMessageValidation), complaintController.createComplainantMessage);
+router.post('/:id/information-requests', authorizeAnyPermissionAtAnyScope('complaints.assign'), validate(informationRequestValidation), complaintController.createInformationRequest);
+router.post('/:id/communication-outcomes', authorizeAnyPermissionAtAnyScope('complaints.assign'), validate(communicationOutcomeValidation), complaintController.createCommunicationOutcome);
+router.post('/:id/reopen', authorizeAnyPermissionAtAnyScope('complaints.assign'), validate(reopenComplaintValidation), complaintController.reopenComplaint);
 // Closing requires `complaints.close` in addition to the base `complaints.assign` permission;
 // rejection transitions remain governed by `complaints.assign` alone.
 router.patch(
   '/:id/status',
-  authorizePermission('complaints.assign'),
-  authorizePermissionForBodyValue('status', CLOSED_TARGET_STATUSES, 'complaints.close'),
+  authorizeAnyPermissionAtAnyScope('complaints.assign'),
+  authorizePermissionForBodyValue('status', CLOSED_TARGET_STATUSES, 'complaints.close', true),
   validate(updateStatusValidation),
   complaintController.updateComplaintStatus
 );
-router.patch('/:id/assignment', authorizeAnyPermission('complaints.assign', 'complaints.transfer'), validate(assignmentValidation), complaintController.assignComplaint);
-router.patch('/:id/reclassification', authorizePermission('complaints.reclassify'), validate(reclassificationValidation), complaintController.reclassifyComplaint);
-router.post('/:id/escalate', authorizePermission('complaints.escalate'), validate(escalateComplaintValidation), complaintController.escalateComplaint);
-router.post('/:id/regenerate-pin', authorizePermission('complaints.assign'), validate(complaintIdParamValidation), complaintController.regenerateTrackingPin);
+router.patch('/:id/assignment', authorizeAnyPermissionAtAnyScope('complaints.assign', 'complaints.transfer'), validate(assignmentValidation), complaintController.assignComplaint);
+router.patch('/:id/reclassification', authorizeAnyPermissionAtAnyScope('complaints.reclassify'), validate(reclassificationValidation), complaintController.reclassifyComplaint);
+router.post('/:id/escalate', authorizeAnyPermissionAtAnyScope('complaints.escalate'), validate(escalateComplaintValidation), complaintController.escalateComplaint);
+router.post('/:id/regenerate-pin', authorizeAnyPermissionAtAnyScope('complaints.assign'), validate(complaintIdParamValidation), complaintController.regenerateTrackingPin);
 // Post-creation attachment upload (GAP-02 / PADR-02): caseworkers with assign or view_own may
 // supplement an existing complaint with additional files. Tenant-filtered lookup plus explicit
 // read-scope and node-aware assignment authorization are enforced in the service layer (never from request params).
 router.post(
   '/:id/attachments',
-  authorizeAnyPermission('complaints.assign', 'complaints.view_own'),
+  authorizeAnyPermissionAtAnyScope('complaints.assign', 'complaints.view_own'),
   upload.array('attachments', 3),
   validateUploadedFileSignatures,
   validate(complaintIdParamValidation),

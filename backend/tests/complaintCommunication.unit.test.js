@@ -10,6 +10,8 @@ const makeClient = ({ organizationId = 7, complaintExists = true } = {}) => {
   const outcomes = [];
   const committedConcurrentOutcomes = [];
   let forceOutcomeConflict = false;
+  let forceNullTargetOutcomeConflict = false;
+  let forceNullTargetUnrelatedConflict = false;
   let forceOtherConflict = false;
   let failAuditCreate = false;
   const client = {
@@ -78,6 +80,21 @@ const makeClient = ({ organizationId = 7, complaintExists = true } = {}) => {
           error.meta = { target: ['organization_id', 'complaint_id', 'recorded_by_user_id', 'idempotency_key'] };
           throw error;
         }
+        if (forceNullTargetOutcomeConflict) {
+          forceNullTargetOutcomeConflict = false;
+          committedConcurrentOutcomes.push({ id: outcomes.length + committedConcurrentOutcomes.length + 1, ...data });
+          const error = new Error('Unique constraint failed on the (not available)');
+          error.code = 'P2002';
+          error.meta = { modelName: 'complaint_communication_outcomes', target: null };
+          throw error;
+        }
+        if (forceNullTargetUnrelatedConflict) {
+          forceNullTargetUnrelatedConflict = false;
+          const error = new Error('Unique constraint failed on the (not available)');
+          error.code = 'P2002';
+          error.meta = { modelName: 'complaint_communication_outcomes', target: null };
+          throw error;
+        }
         const existing = outcomes.find((entry) => entry.organization_id === data.organization_id
           && entry.complaint_id === data.complaint_id
           && entry.recorded_by_user_id === data.recorded_by_user_id
@@ -114,6 +131,8 @@ const makeClient = ({ organizationId = 7, complaintExists = true } = {}) => {
     outcomes,
     committedConcurrentOutcomes,
     simulateOutcomeConflict: () => { forceOutcomeConflict = true; },
+    simulateNullTargetOutcomeConflict: () => { forceNullTargetOutcomeConflict = true; },
+    simulateNullTargetUnrelatedConflict: () => { forceNullTargetUnrelatedConflict = true; },
     simulateOtherConflict: () => { forceOtherConflict = true; },
     simulateAuditFailure: () => { failAuditCreate = true; },
   };
@@ -131,11 +150,23 @@ describe('complaint communication lifecycle without a database', () => {
   let outcomes;
   let committedConcurrentOutcomes;
   let simulateOutcomeConflict;
+  let simulateNullTargetOutcomeConflict;
+  let simulateNullTargetUnrelatedConflict;
   let simulateOtherConflict;
   let simulateAuditFailure;
 
   beforeEach(() => {
-    ({ client, audits, outcomes, committedConcurrentOutcomes, simulateOutcomeConflict, simulateOtherConflict, simulateAuditFailure } = makeClient());
+    ({
+      client,
+      audits,
+      outcomes,
+      committedConcurrentOutcomes,
+      simulateOutcomeConflict,
+      simulateNullTargetOutcomeConflict,
+      simulateNullTargetUnrelatedConflict,
+      simulateOtherConflict,
+      simulateAuditFailure,
+    } = makeClient());
     const prisma = require('../src/prisma/client.ts').default;
     Object.assign(prisma, client);
   });
@@ -238,6 +269,16 @@ describe('complaint communication lifecycle without a database', () => {
       .rejects.toMatchObject({ code: 'P2002', meta: { target: ['different_constraint'] } });
     expect(outcomes).toHaveLength(0);
     expect(audits).toHaveLength(0);
+  });
+
+  it('resolves concurrent P2002 when Prisma omits meta.target only if the idempotency key actually exists', async () => {
+    simulateNullTargetOutcomeConflict();
+    const concurrentRetry = await createCommunicationOutcome(7, 42, 'phone', 'no_answer', null, scope(), 'null-target-race');
+    expect(concurrentRetry).toMatchObject({ duplicate: true, channel: 'phone', outcome: 'no_answer' });
+
+    simulateNullTargetUnrelatedConflict();
+    await expect(createCommunicationOutcome(7, 42, 'phone', 'no_answer', null, scope(), 'null-target-missing'))
+      .rejects.toMatchObject({ code: 'P2002', meta: { modelName: 'complaint_communication_outcomes', target: null } });
   });
 
   it('keeps assignment and reclassification audit events in the staff timeline only', async () => {

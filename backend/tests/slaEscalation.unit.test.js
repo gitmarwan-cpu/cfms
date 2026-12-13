@@ -6,7 +6,9 @@ const { notifyEscalation } = require('../src/services/slaService.ts');
 
 const makeClient = ({
   eligibleUserIds = [],
+  activeUserIds = eligibleUserIds,
   policyRecipients = [],
+  overrides = [],
   policyValue,
 } = {}) => {
   const outbox = new Map();
@@ -14,7 +16,7 @@ const makeClient = ({
   const client = {
     users: {
       findFirst: jest.fn(async ({ where }) => (
-        eligibleUserIds.includes(where.id) ? { id: where.id } : null
+        activeUserIds.includes(where.id) ? { id: where.id } : null
       )),
     },
     organizations: {
@@ -25,12 +27,38 @@ const makeClient = ({
       }),
     },
     user_roles: {
-      findMany: jest.fn().mockResolvedValue(policyRecipients.map(({ userId, permissions }) => ({
-        user_id: userId,
-        roles: {
-          role_permissions: permissions.map((code) => ({ permissions: { code } })),
-        },
-      }))),
+      findMany: jest.fn(async ({ where } = {}) => {
+        if (where?.user_id?.in) {
+          return where.user_id.in
+            .filter((id) => eligibleUserIds.includes(id))
+            .map((userId) => ({
+              user_id: userId,
+              roles: {
+                role_permissions: ['complaints.view_own', 'complaints.view_all', 'complaints.escalate']
+                  .map((code) => ({ permissions: { code } })),
+              },
+            }));
+        }
+        return policyRecipients.map(({ userId, permissions }) => ({
+          user_id: userId,
+          roles: {
+            role_permissions: permissions.map((code) => ({ permissions: { code } })),
+          },
+        }));
+      }),
+    },
+    user_permission_overrides: {
+      findMany: jest.fn(async ({ where } = {}) => {
+        const requestedUsers = where?.user_id?.in;
+        return overrides
+          .filter((entry) => !requestedUsers || requestedUsers.includes(entry.userId))
+          .map((entry) => ({
+            user_id: entry.userId,
+            effect: entry.effect,
+            organization_node_id: entry.organizationNodeId ?? null,
+            permissions: { code: entry.code },
+          }));
+      }),
     },
     audit_logs: {
       create: jest.fn(async ({ data }) => {
@@ -98,9 +126,24 @@ describe('SLA escalation recipient identity', () => {
       .map(([args]) => args)
       .find((args) => args.where.id === actorId);
     expect(actorQuery.where.user_organizations.some).toEqual({ organization_id: 7, is_active: true });
-    expect(actorQuery.where.user_roles.some.organization_id).toBe(7);
-    expect(actorQuery.where.user_roles.some.roles.role_permissions.some.permissions.code)
-      .toBe('complaints.escalate');
+    expect(actorQuery.where.is_active).toBe(true);
+  });
+
+  it('honors direct permission grants and enforces explicit denials for assigned and actor recipients', async () => {
+    const { client, outbox, audits } = makeClient({
+      eligibleUserIds: [10], // 10 has role permissions; 20 does not
+      activeUserIds: [10, 20],
+      overrides: [
+        { userId: 10, effect: 'deny', code: 'complaints.view_own', organizationNodeId: null },
+        { userId: 10, effect: 'deny', code: 'complaints.view_all', organizationNodeId: null },
+        { userId: 20, effect: 'grant', code: 'complaints.escalate', organizationNodeId: null },
+      ],
+    });
+
+    await notifyEscalation(client, 7, complaint(10), 1, 'manual', 20);
+
+    expect([...outbox.values()].map((row) => row.recipient_user_id)).toEqual([20]);
+    expect(audits[0].metadata.recipientIssues.assignedEmployee).toBe('assigned_user_ineligible');
   });
 
   it('preserves an eligible actor when the assigned employee is ineligible', async () => {

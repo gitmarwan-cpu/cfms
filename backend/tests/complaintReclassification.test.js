@@ -3,6 +3,7 @@
 require('./setup');
 const complaintService = require('../src/services/complaintService.ts');
 const slaService = require('../src/services/slaService.ts');
+const { runWithRlsContext } = require('../src/utils/rlsContext.ts');
 const { prisma, createUserWithRole, createOrganization, getSeedGovernorateId } = require('./setup');
 const request = require('supertest');
 const { default: app } = require('../src/app');
@@ -18,6 +19,11 @@ describe('Complaint reclassification (P0-1 C)', () => {
   let priorityHigh;
   let channelWebsite;
   let apiToken;
+
+  const asTenant = (fn) => runWithRlsContext(
+    { mode: 'tenant', organizationId: organization.id },
+    fn
+  );
 
   const actorScope = () => ({
     userId: actor.user.id,
@@ -37,7 +43,7 @@ describe('Complaint reclassification (P0-1 C)', () => {
     grants: [{ code: 'complaints.escalate', orgUnitId: null }],
   });
 
-  const makeComplaint = async (overrides = {}) => {
+  const makeComplaint = async (overrides = {}) => asTenant(async () => {
     const created = await complaintService.createComplaint(
       organization.id,
       {
@@ -56,7 +62,7 @@ describe('Complaint reclassification (P0-1 C)', () => {
       actor.user.id
     );
     return prisma.complaints.findUnique({ where: { id: created.complaint.id } });
-  };
+  });
 
   beforeAll(async () => {
     organization = await createOrganization({ legalName: 'مؤسسة اختبار إعادة التصنيف' });
@@ -80,7 +86,7 @@ describe('Complaint reclassification (P0-1 C)', () => {
     priorityHigh = await item('priority', 'high');
     channelWebsite = await item('channel', 'website');
 
-    await prisma.sla_rules.createMany({
+    await asTenant(() => prisma.sla_rules.createMany({
       data: [
         {
           organization_id: organization.id,
@@ -125,10 +131,10 @@ describe('Complaint reclassification (P0-1 C)', () => {
           write_date: new Date(),
         },
       ],
-    });
+    }));
   });
 
-  it('reclassifies atomically, recalculates from create_date, preserves evidence, and writes one audit/history row', async () => {
+  it('reclassifies atomically, recalculates from create_date, preserves evidence, and writes one audit/history row', async () => asTenant(async () => {
     const complaint = await makeComplaint();
     const firstRespondedAt = new Date(Date.now() - 60 * 60 * 1000);
     const lastEscalatedAt = new Date(Date.now() - 30 * 60 * 1000);
@@ -170,9 +176,9 @@ describe('Complaint reclassification (P0-1 C)', () => {
     expect(history[0].previous_resolution_outcome).toBe('pending');
     expect(history[0].new_resolution_outcome).toBe('pending');
     expect(afterAudit - beforeAudit).toBe(1);
-  });
+  }));
 
-  it('stores pending and breached outcomes from the same original cycle without fabricating timestamps', async () => {
+  it('stores pending and breached outcomes from the same original cycle without fabricating timestamps', async () => asTenant(async () => {
     const complaint = await makeComplaint();
     const cycleStart = new Date(Date.now() - 6 * 60 * 60 * 1000);
     await prisma.complaints.update({
@@ -200,9 +206,9 @@ describe('Complaint reclassification (P0-1 C)', () => {
     expect(history.new_resolution_outcome).toBe('breached');
     expect(history.actual_first_response_at).toBeNull();
     expect(history.actual_resolution_at).toBeNull();
-  });
+  }));
 
-  it('rejects a no-rule classification and final complaints without writing history', async () => {
+  it('rejects a no-rule classification and final complaints without writing history', async () => asTenant(async () => {
     const complaint = await makeComplaint();
     await expect(
       complaintService.reclassifyComplaint(organization.id, complaint.id, { category: 'corruption_fraud' }, actor.user.id, actorScope())
@@ -213,9 +219,9 @@ describe('Complaint reclassification (P0-1 C)', () => {
     await expect(
       complaintService.reclassifyComplaint(organization.id, complaint.id, { category: 'staff_behavior' }, actor.user.id, actorScope())
     ).rejects.toMatchObject({ statusCode: 409 });
-  });
+  }));
 
-  it('allows explicit priority clearing only when the final classification has an active SLA rule', async () => {
+  it('allows explicit priority clearing only when the final classification has an active SLA rule', async () => asTenant(async () => {
     const complaint = await makeComplaint();
     const result = await complaintService.reclassifyComplaint(
       organization.id,
@@ -228,9 +234,9 @@ describe('Complaint reclassification (P0-1 C)', () => {
     expect(result.priority).toBeNull();
     expect(updated.priority_item_id).toBeNull();
     expect(updated.sla_due_at.getTime()).toBe(complaint.create_date.getTime() + 12 * 60 * 60 * 1000);
-  });
+  }));
 
-  it('evaluates a resolved complaint against its actual resolved timestamp', async () => {
+  it('evaluates a resolved complaint against its actual resolved timestamp', async () => asTenant(async () => {
     const complaint = await makeComplaint();
     const cycleStart = new Date(Date.now() - 10 * 60 * 60 * 1000);
     const resolvedAt = new Date(Date.now() - 9 * 60 * 60 * 1000);
@@ -252,9 +258,9 @@ describe('Complaint reclassification (P0-1 C)', () => {
     const history = await prisma.complaint_sla_history.findFirst({ where: { complaint_id: complaint.id } });
     expect(history.new_resolution_outcome).toBe('met');
     expect(history.actual_resolution_at.getTime()).toBe(resolvedAt.getTime());
-  });
+  }));
 
-  it('uses the earliest valid resolution timestamp when multiple resolution records exist', async () => {
+  it('uses the earliest valid resolution timestamp when multiple resolution records exist', async () => asTenant(async () => {
     const complaint = await makeComplaint();
     const cycleStart = new Date(Date.now() - 10 * 60 * 60 * 1000);
     const earliestResolvedAt = new Date(Date.now() - 9 * 60 * 60 * 1000);
@@ -287,9 +293,9 @@ describe('Complaint reclassification (P0-1 C)', () => {
     expect(history.actual_resolution_at.getTime()).toBe(earliestResolvedAt.getTime());
     expect(history.actual_resolution_at.getTime()).not.toBe(laterResolvedAt.getTime());
     expect(history.new_resolution_outcome).toBe('met');
-  });
+  }));
 
-  it('rolls back the complaint update when SLA snapshot creation fails', async () => {
+  it('rolls back the complaint update when SLA snapshot creation fails', async () => asTenant(async () => {
     const complaint = await makeComplaint();
     const before = await prisma.complaints.findUnique({ where: { id: complaint.id } });
     const beforeAudit = await prisma.audit_logs.count({
@@ -332,9 +338,9 @@ describe('Complaint reclassification (P0-1 C)', () => {
     expect(await prisma.audit_logs.count({
       where: { entity_type: 'complaint', entity_id: complaint.id, action: 'complaint.reclassified' },
     })).toBe(beforeAudit);
-  });
+  }));
 
-  it('rejects physical deletion of a referenced SLA rule while allowing deactivation', async () => {
+  it('rejects physical deletion of a referenced SLA rule while allowing deactivation', async () => asTenant(async () => {
     const complaint = await makeComplaint();
     await complaintService.reclassifyComplaint(
       organization.id,
@@ -351,7 +357,9 @@ describe('Complaint reclassification (P0-1 C)', () => {
       data: { sla_rule_id: null, write_date: new Date() },
     });
 
-    await expect(prisma.sla_rules.delete({ where: { id: referencedRuleId } })).rejects.toMatchObject({ code: 'P2003' });
+    await expect(prisma.sla_rules.delete({ where: { id: referencedRuleId } })).rejects.toThrow(
+      /(?=[\s\S]*42501)(?=[\s\S]*permission denied for table sla_rules)/i
+    );
 
     const deactivated = await prisma.sla_rules.update({
       where: { id: referencedRuleId },
@@ -362,9 +370,9 @@ describe('Complaint reclassification (P0-1 C)', () => {
       where: { id: referencedRuleId },
       data: { is_active: true, write_date: new Date() },
     });
-  });
+  }));
 
-  it('rejects a resolved complaint without resolution evidence without writing state, history, or audit', async () => {
+  it('rejects a resolved complaint without resolution evidence without writing state, history, or audit', async () => asTenant(async () => {
     const complaint = await makeComplaint();
     await prisma.complaints.update({
       where: { id: complaint.id },
@@ -390,27 +398,29 @@ describe('Complaint reclassification (P0-1 C)', () => {
     expect(await prisma.audit_logs.count({
       where: { entity_type: 'complaint', entity_id: complaint.id, action: 'complaint.reclassified' },
     })).toBe(beforeAudit);
-  });
+  }));
 
   it('enforces the dedicated permission and exact node scope', async () => {
     const complaint = await makeComplaint();
-    await expect(
+    await asTenant(() => expect(
       complaintService.reclassifyComplaint(organization.id, complaint.id, { priority: 'high' }, actor.user.id, {
         userId: actor.user.id,
         tenantId: organization.id,
         grants: [{ code: 'complaints.assign', orgUnitId: null }],
       })
-    ).rejects.toMatchObject({ statusCode: 404 });
+    ).rejects.toMatchObject({ statusCode: 404 }));
 
     const node = await createOrganization({ legalName: 'عقدة اختبار التصنيف', parent_id: organization.id });
-    await prisma.complaints.update({ where: { id: complaint.id }, data: { assigned_to_organization_id: node.id, write_date: new Date() } });
-    await expect(
-      complaintService.reclassifyComplaint(organization.id, complaint.id, { priority: 'high' }, actor.user.id, {
-        userId: actor.user.id,
-        tenantId: organization.id,
-        grants: [{ code: 'complaints.reclassify', orgUnitId: node.id + 1 }],
-      })
-    ).rejects.toMatchObject({ statusCode: 404 });
+    await asTenant(async () => {
+      await prisma.complaints.update({ where: { id: complaint.id }, data: { assigned_to_organization_id: node.id, write_date: new Date() } });
+      await expect(
+        complaintService.reclassifyComplaint(organization.id, complaint.id, { priority: 'high' }, actor.user.id, {
+          userId: actor.user.id,
+          tenantId: organization.id,
+          grants: [{ code: 'complaints.reclassify', orgUnitId: node.id + 1 }],
+        })
+      ).rejects.toMatchObject({ statusCode: 404 });
+    });
   });
 
   it('exposes the scoped HTTP contract and rejects unknown fields before mutation', async () => {
@@ -431,7 +441,7 @@ describe('Complaint reclassification (P0-1 C)', () => {
     expect(success.body.data.category).toBe('staff_behavior');
   });
 
-  it('rejects a stale concurrent reclassification with 409 and one history row', async () => {
+  it('rejects a stale concurrent reclassification with 409 and one history row', async () => asTenant(async () => {
     const complaint = await makeComplaint();
     const attempts = await Promise.allSettled([
       complaintService.reclassifyComplaint(organization.id, complaint.id, { category: 'staff_behavior' }, actor.user.id, actorScope()),
@@ -441,9 +451,9 @@ describe('Complaint reclassification (P0-1 C)', () => {
     const rejected = attempts.find((attempt) => attempt.status === 'rejected');
     expect(rejected.reason.statusCode).toBe(409);
     expect(await prisma.complaint_sla_history.count({ where: { complaint_id: complaint.id } })).toBe(1);
-  });
+  }));
 
-  it('prevents a stale manual escalation from writing after reclassification', async () => {
+  it('prevents a stale manual escalation from writing after reclassification', async () => asTenant(async () => {
     const complaint = await makeComplaint();
     const attempts = await Promise.allSettled([
       complaintService.reclassifyComplaint(organization.id, complaint.id, { category: 'staff_behavior' }, actor.user.id, actorScope()),
@@ -463,9 +473,9 @@ describe('Complaint reclassification (P0-1 C)', () => {
       expect(historyCount).toBe(0);
       expect(escalationCount).toBe(1);
     }
-  });
+  }));
 
-  it('prevents a stale organization SLA evaluation from writing after reclassification', async () => {
+  it('prevents a stale organization SLA evaluation from writing after reclassification', async () => asTenant(async () => {
     const complaint = await makeComplaint();
     const now = new Date();
     await prisma.complaints.update({
@@ -493,9 +503,9 @@ describe('Complaint reclassification (P0-1 C)', () => {
       expect(escalationCount).toBe(1);
       expect(updated.sla_rule_id).toBe(complaint.sla_rule_id);
     }
-  });
+  }));
 
-  it('prevents a stale status transition from invalidating reclassification SLA state', async () => {
+  it('prevents a stale status transition from invalidating reclassification SLA state', async () => asTenant(async () => {
     const complaint = await makeComplaint();
     const attempts = await Promise.allSettled([
       complaintService.reclassifyComplaint(organization.id, complaint.id, { category: 'staff_behavior' }, actor.user.id, actorScope()),
@@ -514,5 +524,5 @@ describe('Complaint reclassification (P0-1 C)', () => {
       expect(updated.status).toBe('in_review');
       expect(historyCount).toBe(0);
     }
-  });
+  }));
 });

@@ -11,6 +11,7 @@ import generateReferenceCode from '../utils/generateReferenceCode';
 import { generatePin, hashPin, verifyPin } from '../utils/pin';
 import { resolveActiveItem, resolveActiveItemWithClient } from './referenceDataService';
 import { cleanupUploadedFiles, resolveStoredUploadPath } from '../middlewares/upload';
+import { findTenantWideUsersWithPermissions, userHasEffectiveTenantPermissionAtScope } from './rbacService';
 
 type DatabaseClient = typeof prisma | Prisma.TransactionClient;
 type IdInput = string | number | null | undefined;
@@ -76,6 +77,8 @@ export interface ComplaintVisibility {
   viewOwn: boolean;
   /** Distinct organization nodes carried by complaint read permissions → their assigned complaints. */
   allowedNodeIds: number[];
+  /** Explicit user-level denials applied to a tenant-wide read grant. */
+  deniedNodeIds: number[];
   /** Authenticated user id used by the `viewOwn` scope. */
   viewerUserId: number | null;
 }
@@ -87,6 +90,7 @@ export interface ComplaintVisibilitySource {
     code?: string;
     organizationId?: number;
     orgUnitId?: number | null;
+    deniedOrgUnitIds?: number[];
   }> | null;
 }
 
@@ -114,16 +118,21 @@ export const resolveComplaintVisibility = (source: ComplaintVisibilitySource): C
     viewAll: false,
     viewOwn: false,
     allowedNodeIds: [],
+    deniedNodeIds: [],
     viewerUserId: toScopeId(source.userId),
   };
   if (organizationId === null) return visibility;
 
   const nodeIds = new Set<number>();
+  const deniedNodeIds = new Set<number>();
   for (const permission of source.permissions ?? []) {
     if (permission?.organizationId !== organizationId) continue;
     const nodeId = toScopeId(permission.orgUnitId);
     if (permission.code === VIEW_ALL_PERMISSION) {
-      if (nodeId === null) visibility.viewAll = true;
+      if (nodeId === null) {
+        visibility.viewAll = true;
+        for (const deniedNodeId of permission.deniedOrgUnitIds ?? []) deniedNodeIds.add(deniedNodeId);
+      }
       else nodeIds.add(nodeId);
       continue;
     }
@@ -134,12 +143,14 @@ export const resolveComplaintVisibility = (source: ComplaintVisibilitySource): C
   }
 
   visibility.allowedNodeIds = [...nodeIds].sort((left, right) => left - right);
+  visibility.deniedNodeIds = [...deniedNodeIds].sort((left, right) => left - right);
   return visibility;
 };
 
 export interface PermissionGrant {
   code: string;
   orgUnitId: number | null;
+  deniedOrgUnitIds?: number[];
 }
 
 export interface ComplaintActorScope {
@@ -170,7 +181,7 @@ export const assertComplaintActorScopeTenant = (
 
 export const resolveComplaintActorScope = (
   tenantId: IdInput,
-  user?: { id?: number; permissions?: Array<{ code?: string; organizationId?: number; orgUnitId?: number | null }> | null } | null
+  user?: { id?: number; permissions?: Array<{ code?: string; organizationId?: number; orgUnitId?: number | null; deniedOrgUnitIds?: number[] }> | null } | null
 ): ComplaintActorScope => {
   const parsedTenantId = requireOrganizationId(tenantId);
   const userId = toPositiveInteger(user?.id);
@@ -182,7 +193,7 @@ export const resolveComplaintActorScope = (
   for (const p of user.permissions) {
     if (p && p.organizationId === parsedTenantId && typeof p.code === 'string') {
       const orgUnitId = toScopeId(p.orgUnitId);
-      grants.push({ code: p.code, orgUnitId });
+      grants.push({ code: p.code, orgUnitId, deniedOrgUnitIds: p.deniedOrgUnitIds ?? [] });
     }
   }
 
@@ -201,11 +212,40 @@ export const hasNodePermission = (
   if (!scope || !scope.grants || !Array.isArray(scope.grants)) return false;
 
   if (nodeId === null) {
-    return scope.grants.some((g) => g.code === permissionCode && g.orgUnitId === null);
+    return scope.grants.some(
+      (g) => g.code === permissionCode && g.orgUnitId === null && (g.deniedOrgUnitIds?.length ?? 0) === 0
+    );
   }
 
   return scope.grants.some(
-    (g) => g.code === permissionCode && (g.orgUnitId === null || g.orgUnitId === nodeId)
+    (g) => g.code === permissionCode
+      && !g.deniedOrgUnitIds?.includes(nodeId)
+      && (g.orgUnitId === null || g.orgUnitId === nodeId)
+  );
+};
+
+const hasTenantWideGrantCoveringTargetNode = (
+  scope: ComplaintActorScope,
+  permissionCode: string,
+  targetNodeId: number | null
+): boolean => {
+  if (!scope || !scope.grants || !Array.isArray(scope.grants)) return false;
+  if (targetNodeId === null) return hasNodePermission(scope, permissionCode, null);
+  return scope.grants.some(
+    (g) => g.code === permissionCode
+      && g.orgUnitId === null
+      && !g.deniedOrgUnitIds?.includes(targetNodeId)
+  );
+};
+
+const isNodeDenied = (
+  scope: ComplaintActorScope,
+  permissionCode: string,
+  nodeId: number | null
+): boolean => {
+  if (nodeId === null || !scope || !Array.isArray(scope.grants)) return false;
+  return scope.grants.some(
+    (g) => g.code === permissionCode && g.deniedOrgUnitIds?.includes(nodeId)
   );
 };
 
@@ -247,17 +287,18 @@ export const assertComplaintAssignmentAccess = async (
     throw new ApiError(404, NOT_FOUND_ERROR);
   }
 
-  const hasTenantWideAssignment = hasNodePermission(actorScope, 'complaints.assign', null);
-  let authorized = hasTenantWideAssignment;
-
-  if (!authorized && sourceNodeId === null) {
-    // An unassigned complaint can only be routed by a tenant-wide assignment grant.
-    authorized = false;
-  } else if (!authorized && sourceNodeId !== null && targetNodeId === sourceNodeId) {
+  let authorized = false;
+  if (sourceNodeId === null) {
+    authorized = hasTenantWideGrantCoveringTargetNode(actorScope, 'complaints.assign', targetNodeId);
+  } else if (targetNodeId === sourceNodeId) {
     authorized = hasNodePermission(actorScope, 'complaints.assign', sourceNodeId);
-  } else if (!authorized && sourceNodeId !== null) {
-    // Cross-node transfer and return to central triage require transfer authority on the source.
-    authorized = hasNodePermission(actorScope, 'complaints.transfer', sourceNodeId);
+  } else {
+    authorized =
+      (hasTenantWideGrantCoveringTargetNode(actorScope, 'complaints.assign', sourceNodeId)
+        && hasTenantWideGrantCoveringTargetNode(actorScope, 'complaints.assign', targetNodeId))
+      || (hasNodePermission(actorScope, 'complaints.transfer', sourceNodeId)
+        && !isNodeDenied(actorScope, 'complaints.transfer', targetNodeId)
+        && !isNodeDenied(actorScope, 'complaints.assign', targetNodeId));
   }
 
   if (!authorized) throw new ApiError(404, NOT_FOUND_ERROR);
@@ -293,7 +334,11 @@ const buildComplaintVisibilityFilter = (
   visibility?: ComplaintVisibility
 ): Prisma.complaintsWhereInput | null => {
   if (!visibility) return null;
-  if (visibility.viewAll) return null;
+  if (visibility.viewAll) {
+    return visibility.deniedNodeIds.length > 0
+      ? { OR: [{ assigned_to_organization_id: null }, { assigned_to_organization_id: { notIn: visibility.deniedNodeIds } }] }
+      : null;
+  }
 
   const clauses: Prisma.complaintsWhereInput[] = [];
   if (visibility.viewOwn && visibility.viewerUserId !== null) {
@@ -880,30 +925,14 @@ export const createComplaint = async (
       metadata: { referenceCode, type: payload.type, status: 'new' },
     });
 
-    const staffMembers = await tx.user_roles.findMany({
-      where: {
-        organization_id: parsedOrganizationId,
-        users: {
-          is_active: true,
-          user_organizations: {
-            some: { organization_id: parsedOrganizationId, is_active: true },
-          },
-        },
-        roles: {
-          is_active: true,
-          OR: [{ organization_id: parsedOrganizationId }, { organization_id: null }],
-          role_permissions: {
-            some: {
-              // A newly created complaint is unassigned, so only tenant-wide inbox viewers
-              // are eligible; view_own alone cannot see it until assignment.
-              permissions: { code: 'complaints.view_all' },
-            },
-          },
-        },
-      },
-      select: { user_id: true },
-    });
-    const recipientIds = [...new Set(staffMembers.map((r) => r.user_id))];
+    // A newly created complaint is unassigned, so only tenant-wide inbox viewers
+    // (including direct permission grants and excluding explicit denials) are eligible.
+    const recipientIds = await findTenantWideUsersWithPermissions(
+      tx,
+      parsedOrganizationId,
+      ['complaints.view_all'],
+      'any'
+    );
     
     await Promise.all(
       recipientIds.map((userId) =>
@@ -1269,40 +1298,19 @@ export const updateComplaintStatus = async (
       });
     }
     if (complaint.assigned_to_user_id !== null) {
-      const assignedUser = await tx.users.findFirst({
-        where: {
-          id: complaint.assigned_to_user_id,
-          is_active: true,
-          user_organizations: {
-            some: { organization_id: parsedOrganizationId, is_active: true },
-          },
-          user_roles: {
-            some: {
-              organization_id: parsedOrganizationId,
-              OR: [
-                { organization_node_id: complaint.assigned_to_organization_id ?? null },
-                { organization_node_id: null },
-              ],
-              roles: {
-                is_active: true,
-                OR: [{ organization_id: parsedOrganizationId }, { organization_id: null }],
-                role_permissions: {
-                  some: {
-                    permissions: { code: { in: ['complaints.view_own', 'complaints.view_all'] } },
-                  },
-                },
-              },
-            },
-          },
-        },
-        select: { id: true },
-      });
-      if (assignedUser) {
+      const isAssignedEligible = await userHasEffectiveTenantPermissionAtScope(
+        tx,
+        parsedOrganizationId,
+        complaint.assigned_to_user_id,
+        ['complaints.view_own', 'complaints.view_all'],
+        complaint.assigned_to_organization_id ?? null
+      );
+      if (isAssignedEligible) {
         await enqueueNotificationOutbox(tx, {
           organizationId: parsedOrganizationId,
-          userId: assignedUser.id,
+          userId: complaint.assigned_to_user_id,
           complaintId: complaint.id,
-          idempotencyKey: `complaint-status:${parsedOrganizationId}:${complaint.id}:${statusAuditId}:${assignedUser.id}`,
+          idempotencyKey: `complaint-status:${parsedOrganizationId}:${complaint.id}:${statusAuditId}:${complaint.assigned_to_user_id}`,
           notificationType: 'complaint.status_changed',
           title: 'تحديث حالة الشكوى',
           message: `تم تغيير حالة الشكوى إلى ${newStatus}`,
@@ -1642,12 +1650,11 @@ export const assignComplaint = async (
 
     // 1. Source complaint in-scope validation (existence-hiding contract)
     if (sourceNodeId === null) {
-      if (!hasNodePermission(actorScope, 'complaints.assign', null)) {
+      if (!hasTenantWideGrantCoveringTargetNode(actorScope, 'complaints.assign', parsedAssigneeOrgNodeId)) {
         throw new ApiError(404, NOT_FOUND_ERROR);
       }
     } else {
       const hasSourceAccess =
-        hasNodePermission(actorScope, 'complaints.assign', null) ||
         hasNodePermission(actorScope, 'complaints.assign', sourceNodeId) ||
         hasNodePermission(actorScope, 'complaints.transfer', sourceNodeId);
       if (!hasSourceAccess) {
@@ -1683,47 +1690,31 @@ export const assignComplaint = async (
       parsedAssigneeUserId = null;
     } else if (isCrossNodeTransfer) {
       const canTransfer =
-        hasNodePermission(actorScope, 'complaints.assign', null) ||
-        hasNodePermission(actorScope, 'complaints.transfer', sourceNodeId);
+        (hasTenantWideGrantCoveringTargetNode(actorScope, 'complaints.assign', sourceNodeId)
+          && hasTenantWideGrantCoveringTargetNode(actorScope, 'complaints.assign', parsedAssigneeOrgNodeId))
+        || (hasNodePermission(actorScope, 'complaints.transfer', sourceNodeId)
+          && !isNodeDenied(actorScope, 'complaints.transfer', parsedAssigneeOrgNodeId)
+          && !isNodeDenied(actorScope, 'complaints.assign', parsedAssigneeOrgNodeId));
       if (!canTransfer) {
         throw new ApiError(403, 'لا تملك صلاحية تحويل الشكوى بين الوحدات التنظيمية');
       }
     } else if (isSameNodeAssignment) {
-      const canAssignInNode =
-        hasNodePermission(actorScope, 'complaints.assign', null) ||
-        hasNodePermission(actorScope, 'complaints.assign', sourceNodeId);
+      const canAssignInNode = hasNodePermission(actorScope, 'complaints.assign', sourceNodeId);
       if (!canAssignInNode) {
         throw new ApiError(403, 'لا تملك صلاحية إسناد الشكاوى في هذه الوحدة التنظيمية');
       }
     }
 
     if (parsedAssigneeUserId !== null) {
-      const assigneeNodeRoleScope = parsedAssigneeOrgNodeId === null
-        ? { organization_node_id: null }
-        : { OR: [{ organization_node_id: parsedAssigneeOrgNodeId }, { organization_node_id: null }] };
-      const assignee = await tx.users.findFirst({
-        where: {
-          id: parsedAssigneeUserId,
-          is_active: true,
-          user_organizations: { some: { organization_id: parsedOrganizationId, is_active: true } },
-          user_roles: {
-            some: {
-              organization_id: parsedOrganizationId,
-              ...assigneeNodeRoleScope,
-              roles: {
-                is_active: true,
-                OR: [{ organization_id: parsedOrganizationId }, { organization_id: null }],
-                role_permissions: {
-                  some: { permissions: { code: { in: ['complaints.view_own', 'complaints.view_all'] } } },
-                },
-              },
-            },
-          },
-        },
-        select: { id: true },
-      });
-      if (!assignee) {
-        throw new ApiError(422, 'الموظف غير نشط أو لا يملك عضوية ودوراً فعالاً يتيح له الاطلاع على الشكاوى في نطاق التعيين المحدد');
+      const isEligibleAssignee = await userHasEffectiveTenantPermissionAtScope(
+        tx,
+        parsedOrganizationId,
+        parsedAssigneeUserId,
+        ['complaints.view_own', 'complaints.view_all'],
+        parsedAssigneeOrgNodeId
+      );
+      if (!isEligibleAssignee) {
+        throw new ApiError(422, 'الموظف غير نشط أو لا يملك عضوية وصلاحية فعالة تتيح له الاطلاع على الشكاوى في نطاق التعيين المحدد');
       }
     }
 
@@ -1811,28 +1802,12 @@ export const assignComplaint = async (
     }
 
     if (isReturningToCentralTriage && auditAction !== null && assignmentAuditId !== null) {
-      const adminAssignments = await tx.user_roles.findMany({
-        where: {
-          organization_id: parsedOrganizationId,
-          organization_node_id: null,
-          roles: {
-            code: 'admin',
-            is_active: true,
-            scope: 'tenant',
-          },
-          users: {
-            is_active: true,
-            user_organizations: {
-              some: {
-                organization_id: parsedOrganizationId,
-                is_active: true,
-              },
-            },
-          },
-        },
-        select: { user_id: true },
-      });
-      const recipientUserIds = [...new Set(adminAssignments.map((a) => a.user_id))];
+      const recipientUserIds = await findTenantWideUsersWithPermissions(
+        tx,
+        parsedOrganizationId,
+        ['complaints.view_all', 'complaints.assign'],
+        'all'
+      );
       for (const recipientUserId of recipientUserIds) {
         await enqueueNotificationOutbox(tx, {
           organizationId: parsedOrganizationId,
@@ -1973,7 +1948,9 @@ export const addComplaintAttachments = async (
     });
     if (!complaint) throw new ApiError(404, NOT_FOUND_ERROR);
 
-    const visibleByReadScope = visibility.viewAll
+    const visibleByReadScope = (visibility.viewAll
+      && (complaint.assigned_to_organization_id === null
+        || !visibility.deniedNodeIds.includes(complaint.assigned_to_organization_id)))
       || (visibility.viewOwn && visibility.viewerUserId === complaint.assigned_to_user_id)
       || (complaint.assigned_to_organization_id !== null
         && visibility.allowedNodeIds.includes(complaint.assigned_to_organization_id));

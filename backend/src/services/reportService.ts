@@ -40,7 +40,15 @@ const toNullableRoundedNumber = (value: unknown): number | null => {
   return Number.isFinite(parsed) ? Math.round(parsed * 10) / 10 : null;
 };
 
-export const getComplaintSummary = async (organizationId: number, filters: ComplaintReportFilters = {}) => {
+export interface ComplaintReportScope {
+  deniedNodeIds?: number[];
+}
+
+export const getComplaintSummary = async (
+  organizationId: number,
+  filters: ComplaintReportFilters = {},
+  scope: ComplaintReportScope = {}
+) => {
   const from = parseDate(filters.from);
   const to = parseDate(filters.to, true);
   if (from && to && from.getTime() > to.getTime()) {
@@ -73,10 +81,26 @@ export const getComplaintSummary = async (organizationId: number, filters: Compl
   if (from) createDate.gte = from;
   if (to) createDate.lte = to;
 
+  const deniedNodeIds = [...new Set((scope.deniedNodeIds ?? []).filter((id) => Number.isSafeInteger(id) && id > 0))];
+  if (organizationNodeId !== null && deniedNodeIds.includes(organizationNodeId)) {
+    throw new ApiError(403, 'لا تملك صلاحية الوصول لهذا المورد ضمن هذه المؤسسة');
+  }
+  const applyDeniedFilter = organizationNodeId === null && deniedNodeIds.length > 0;
+  const deniedSqlFilter = applyDeniedFilter
+    ? Prisma.sql`AND (c.assigned_to_organization_id IS NULL OR c.assigned_to_organization_id NOT IN (${Prisma.join(deniedNodeIds)}))`
+    : Prisma.empty;
+  const deniedMonthlySqlFilter = applyDeniedFilter
+    ? Prisma.sql`AND (assigned_to_organization_id IS NULL OR assigned_to_organization_id NOT IN (${Prisma.join(deniedNodeIds)}))`
+    : Prisma.empty;
+
   const where: Prisma.complaintsWhereInput = {
     organization_id: organizationId,
     ...(Object.keys(createDate).length ? { create_date: createDate } : {}),
-    ...(organizationNodeId !== null ? { assigned_to_organization_id: organizationNodeId } : {}),
+    ...(organizationNodeId !== null
+      ? { assigned_to_organization_id: organizationNodeId }
+      : applyDeniedFilter
+        ? { OR: [{ assigned_to_organization_id: null }, { assigned_to_organization_id: { notIn: deniedNodeIds } }] }
+        : {}),
   };
 
   const [metricRows, assigned, assignedToUser, assignedToOrganization, sensitive, statusGroups, typeGroups, priorityGroups, categoryGroups, unitGroups, monthRows] = await Promise.all([
@@ -115,6 +139,7 @@ export const getComplaintSummary = async (organizationId: number, filters: Compl
         ${from ? Prisma.sql`AND c.create_date >= ${from}` : Prisma.empty}
         ${to ? Prisma.sql`AND c.create_date <= ${to}` : Prisma.empty}
         ${organizationNodeId !== null ? Prisma.sql`AND c.assigned_to_organization_id = ${organizationNodeId}` : Prisma.empty}
+        ${deniedSqlFilter}
     `),
     prisma.complaints.count({
       where: {
@@ -140,6 +165,7 @@ export const getComplaintSummary = async (organizationId: number, filters: Compl
         ${from ? Prisma.sql`AND create_date >= ${from}` : Prisma.empty}
         ${to ? Prisma.sql`AND create_date <= ${to}` : Prisma.empty}
         ${organizationNodeId !== null ? Prisma.sql`AND assigned_to_organization_id = ${organizationNodeId}` : Prisma.empty}
+        ${deniedMonthlySqlFilter}
       GROUP BY date_trunc('month', create_date)
       ORDER BY period ASC
     `),

@@ -1,4 +1,5 @@
 import ApiError from '../utils/ApiError';
+import { DecryptionError } from '../utils/encryption';
 import type { AppNext, AppRequest, AppResponse } from '../types/http';
 
 interface ApplicationError {
@@ -10,7 +11,10 @@ interface ApplicationError {
 export const errorHandler = (err: ApplicationError, req: AppRequest, res: AppResponse, next: AppNext): void => {
   let { statusCode, message } = err;
 
-  if (!(err instanceof ApiError)) {
+  if (err instanceof DecryptionError) {
+    statusCode = 503;
+    message = 'فشل فك تشفير البيانات المحفوظة: يرجى التحقق من مفتاح التشفير أو إعادة تعيين كلمة المرور من لوحة الإدارة';
+  } else if (!(err instanceof ApiError)) {
     statusCode = 500;
     message = process.env.NODE_ENV === 'production' ? 'خطأ داخلي في الخادم' : err.message;
   }

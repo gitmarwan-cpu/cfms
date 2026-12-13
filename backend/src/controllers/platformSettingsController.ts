@@ -1,6 +1,7 @@
 import type { AppRequest, AppResponse } from '../types/http';
 import catchAsync from '../utils/catchAsync';
 import * as platformSettingsService from '../services/platformSettingsService';
+import * as encryptionKeyService from '../services/encryptionKeyService';
 import * as emailService from '../services/emailService';
 
 const getEmailSettings = catchAsync(async (_req: AppRequest, res: AppResponse) => {
@@ -26,4 +27,24 @@ const testEmailSettings = catchAsync(async (req: AppRequest, res: AppResponse) =
   });
 });
 
-export { getEmailSettings, updateEmailSettings, testEmailSettings };
+const getEncryptionKeyStatus = catchAsync(async (_req: AppRequest, res: AppResponse) => {
+  const status = await encryptionKeyService.getEncryptionKeyStatus();
+  res.status(200).json({ success: true, data: status });
+});
+
+const initializeEncryptionKey = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const status = await encryptionKeyService.initializeEncryptionKey(req.user?.id);
+  res.status(201).json({
+    success: true,
+    message: 'تم توليد وتهيئة مفتاح التشفير بنجاح على الخادم الخلفي',
+    data: status,
+  });
+});
+
+export {
+  getEmailSettings,
+  updateEmailSettings,
+  testEmailSettings,
+  getEncryptionKeyStatus,
+  initializeEncryptionKey,
+};

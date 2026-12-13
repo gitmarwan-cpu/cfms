@@ -14,6 +14,19 @@ export interface EmailSettings {
   updatedAt: string | null;
 }
 
+export interface EncryptionKeyStatus {
+  status: 'valid' | 'missing' | 'invalid' | 'provider_unavailable';
+  configured: boolean;
+  valid: boolean;
+  provider: 'deployment_env' | 'secret_file' | 'local_env_file';
+  providerLabel: string;
+  persistenceMode: 'deployment_secret' | 'secret_file' | 'local_env_file';
+  canInitialize: boolean;
+  writable: boolean;
+  lastConfiguredAt: string | null;
+  guidance: string;
+}
+
 export interface UpdateEmailSettingsPayload {
   host: string;
   port: number;
@@ -41,4 +54,18 @@ export const updateEmailSettings = (payload: UpdateEmailSettingsPayload): Promis
 export const sendTestEmail = async (): Promise<{ message: string }> => {
   const response = await axiosClient.post<{ success: boolean; message: string }>('/platform/settings/email/test', {});
   return { message: response.data.message };
+};
+
+export const fetchEncryptionKeyStatus = (): Promise<EncryptionKeyStatus> =>
+  unwrap<EncryptionKeyStatus>(axiosClient.get('/platform/settings/encryption-key'));
+
+export const initializeEncryptionKey = async (): Promise<{ status: EncryptionKeyStatus; message: string }> => {
+  const response = await axiosClient.post<ApiEnvelope<EncryptionKeyStatus>>(
+    '/platform/settings/encryption-key/initialize',
+    { confirmInitialize: true }
+  );
+  return {
+    status: response.data.data,
+    message: response.data.message || 'تم توليد وتهيئة مفتاح التشفير بنجاح على الخادم الخلفي',
+  };
 };

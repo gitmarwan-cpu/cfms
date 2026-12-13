@@ -1019,14 +1019,16 @@ describe('Platform Approval Notifications & Structured Four-Eyes Review', () => 
       expect(dashboardSource).toContain('locale={uiLocale}');
       expect(dashboardSource).toContain('PLATFORM_NOTIFICATIONS_REFRESH_EVENT');
 
-      // Verify decision action guards & confirmations in PlatformDashboardPage
-      expect(dashboardSource).toContain('EXECUTABLE_APPROVAL_ACTIONS');
+      // Verify decision action guards & sticky footer in PlatformDashboardPage
+      expect(dashboardSource).toContain('resolveReviewActionState');
       expect(dashboardSource).toContain('canApproveOrReject');
       expect(dashboardSource).toContain('canCancel');
       expect(dashboardSource).toContain('canExecute');
       expect(dashboardSource).toContain('!isTerminal');
       expect(dashboardSource).toContain('if (!reviewItem || reviewBusy) return');
       expect(dashboardSource).toContain('reviewConfirmAction');
+      expect(dashboardSource).toContain("position: 'sticky'");
+      expect(dashboardSource).toContain('bottom: 0');
       expect(dashboardSource).toContain('approvePlatformApproval');
       expect(dashboardSource).toContain('rejectPlatformApproval');
       expect(dashboardSource).toContain('cancelPlatformApproval');
@@ -1048,6 +1050,279 @@ describe('Platform Approval Notifications & Structured Four-Eyes Review', () => 
       expect(notificationCenterSource).toContain('PLATFORM_NOTIFICATIONS_REFRESH_EVENT');
 
       expect(headerSource).toContain("scope={isPlatformRoute ? 'platform' : 'tenant'}");
+    });
+
+    it('resolves UI action visibility strictly by role, requester identity, MFA target, and request state', () => {
+      const { resolveReviewActionState } = require('../../frontend/src/components/admin/platform/approvalReviewActions.ts');
+
+      const pendingTemplateReq = {
+        action: 'role_template.update',
+        status: 'pending',
+        entityId: null,
+        requestedByUserId: 1,
+      };
+
+      // 1) Independent active Super Admin reviewer sees Approve + Reject, not Cancel/Execute
+      expect(
+        resolveReviewActionState({
+          isSuperAdmin: true,
+          isActive: true,
+          currentUserId: 2,
+          request: pendingTemplateReq,
+        })
+      ).toMatchObject({
+        isOwn: false,
+        isTerminal: false,
+        canApprove: true,
+        canReject: true,
+        canCancel: false,
+        canExecute: false,
+      });
+
+      // 2) Requester (even active Super Admin) sees Cancel only on own pending request — NEVER Approve or Reject
+      expect(
+        resolveReviewActionState({
+          isSuperAdmin: true,
+          isActive: true,
+          currentUserId: 1,
+          request: pendingTemplateReq,
+        })
+      ).toMatchObject({
+        isOwn: true,
+        isTerminal: false,
+        canApprove: false,
+        canReject: false,
+        canCancel: true,
+        canExecute: false,
+      });
+
+      // 3) Non-Super-Admin platform operator & inactive Super Admin see ZERO actions
+      for (const actor of [
+        { isSuperAdmin: false, isActive: true, currentUserId: 4 },
+        { isSuperAdmin: true, isActive: false, currentUserId: 5 },
+      ]) {
+        expect(
+          resolveReviewActionState({
+            ...actor,
+            request: pendingTemplateReq,
+          })
+        ).toMatchObject({
+          canApprove: false,
+          canReject: false,
+          canCancel: false,
+          canExecute: false,
+        });
+      }
+
+      // 4) Approved executable request: Super Admin sees Execute; requester also retains Cancel
+      expect(
+        resolveReviewActionState({
+          isSuperAdmin: true,
+          isActive: true,
+          currentUserId: 2,
+          request: { ...pendingTemplateReq, status: 'approved' },
+        })
+      ).toMatchObject({
+        canApprove: false,
+        canReject: false,
+        canCancel: false,
+        canExecute: true,
+      });
+      expect(
+        resolveReviewActionState({
+          isSuperAdmin: true,
+          isActive: true,
+          currentUserId: 1,
+          request: { ...pendingTemplateReq, status: 'approved' },
+        })
+      ).toMatchObject({
+        canApprove: false,
+        canReject: false,
+        canCancel: true,
+        canExecute: true,
+      });
+
+      // 5) Approved request without separate execution stage (tenant.delete / tenant.data_export) hides Execute
+      for (const action of ['tenant.delete', 'tenant.data_export']) {
+        expect(
+          resolveReviewActionState({
+            isSuperAdmin: true,
+            isActive: true,
+            currentUserId: 2,
+            request: { action, status: 'approved', entityId: 7, requestedByUserId: 1 },
+          })
+        ).toMatchObject({
+          hasSeparateExecutor: false,
+          canExecute: false,
+          canApprove: false,
+          canReject: false,
+        });
+      }
+
+      // 6) Target of user.mfa_reset cannot Approve, Reject, or Execute even as active Super Admin
+      expect(
+        resolveReviewActionState({
+          isSuperAdmin: true,
+          isActive: true,
+          currentUserId: 9,
+          request: { action: 'user.mfa_reset', status: 'pending', entityId: 9, requestedByUserId: 1 },
+        })
+      ).toMatchObject({
+        isSelfMfaTarget: true,
+        canApprove: false,
+        canReject: false,
+        canExecute: false,
+      });
+      expect(
+        resolveReviewActionState({
+          isSuperAdmin: true,
+          isActive: true,
+          currentUserId: 9,
+          request: { action: 'user.mfa_reset', status: 'approved', entityId: 9, requestedByUserId: 1 },
+        })
+      ).toMatchObject({
+        isSelfMfaTarget: true,
+        canExecute: false,
+      });
+
+      // 7) Terminal statuses hide all action buttons for both requester and reviewer
+      for (const status of ['executed', 'rejected', 'cancelled', 'expired']) {
+        for (const currentUserId of [1, 2]) {
+          expect(
+            resolveReviewActionState({
+              isSuperAdmin: true,
+              isActive: true,
+              currentUserId,
+              request: { ...pendingTemplateReq, status },
+            })
+          ).toMatchObject({
+            isTerminal: true,
+            canApprove: false,
+            canReject: false,
+            canCancel: false,
+            canExecute: false,
+          });
+        }
+      }
+    });
+
+    it('enforces Four-Eyes decision and cancel RBAC rules on the server across roles and request states', async () => {
+      const app = buildApp();
+      const requestRow = {
+        id: 950,
+        organization_id: 7,
+        action: 'tenant.archive',
+        entity_type: 'organization',
+        entity_id: 7,
+        requested_by_user_id: 1,
+        approved_by_user_id: null,
+        status: 'pending',
+        payload_snapshot: { reason: 'اختبار ضوابط الموافقة' },
+        payload_hash: computeApprovalPayloadHash({ reason: 'اختبار ضوابط الموافقة' }),
+        reason: 'اختبار ضوابط الموافقة',
+        decision_notes: null,
+        expires_at: new Date(Date.now() + 3600000),
+        decided_at: null,
+        created_at: new Date(),
+        updated_at: new Date(),
+      };
+
+      mockTx.approval_requests.findUnique.mockImplementation(async ({ where }) =>
+        where.id === requestRow.id ? { ...requestRow } : null
+      );
+      mockTx.approval_requests.updateMany.mockImplementation(async ({ where, data }) => {
+        if (where.id !== requestRow.id) {
+          return { count: 0 };
+        }
+        if (typeof where.status === 'string' && requestRow.status !== where.status) {
+          return { count: 0 };
+        }
+        if (Array.isArray(where.status?.in) && !where.status.in.includes(requestRow.status)) {
+          return { count: 0 };
+        }
+        if (where.requested_by_user_id?.not && requestRow.requested_by_user_id === where.requested_by_user_id.not) {
+          return { count: 0 };
+        }
+        Object.assign(requestRow, data);
+        return { count: 1 };
+      });
+
+      // 1) Non-Super-Admin platform operator cannot approve/reject/cancel/execute (403)
+      mockActor({ id: 4, isSuperAdmin: false, platformPerms: ['platform.tenant.lifecycle'] });
+      for (const actionPath of ['approve', 'reject', 'cancel', 'execute']) {
+        const res = await request(app)
+          .post(`/api/platform/approvals/950/${actionPath}`)
+          .set('Authorization', `Bearer ${signToken(4)}`)
+          .send({});
+        expect(res.status).toBe(403);
+      }
+
+      // 2) Requester (Super Admin 1) cannot self-approve or self-reject (403)
+      mockActor({ id: 1, isSuperAdmin: true });
+      const selfApproveRes = await request(app)
+        .post('/api/platform/approvals/950/approve')
+        .set('Authorization', `Bearer ${signToken(1)}`);
+      expect(selfApproveRes.status).toBe(403);
+
+      const selfRejectRes = await request(app)
+        .post('/api/platform/approvals/950/reject')
+        .set('Authorization', `Bearer ${signToken(1)}`)
+        .send({ reason: 'محاولة رفض ذاتي' });
+      expect(selfRejectRes.status).toBe(403);
+
+      // 3) Independent reviewer (Super Admin 2) cannot cancel requester's request (403)
+      mockActor({ id: 2, isSuperAdmin: true });
+      const reviewerCancelRes = await request(app)
+        .post('/api/platform/approvals/950/cancel')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(reviewerCancelRes.status).toBe(403);
+
+      // 4) Independent reviewer approves (200), then requester cancels approved request (200)
+      const approveRes = await request(app)
+        .post('/api/platform/approvals/950/approve')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(approveRes.status).toBe(200);
+      expect(requestRow.status).toBe('approved');
+
+      mockActor({ id: 1, isSuperAdmin: true });
+      const cancelRes = await request(app)
+        .post('/api/platform/approvals/950/cancel')
+        .set('Authorization', `Bearer ${signToken(1)}`);
+      expect(cancelRes.status).toBe(200);
+      expect(requestRow.status).toBe('cancelled');
+
+      // 5) Terminal cancelled state blocks further approve / reject / cancel with 409
+      mockActor({ id: 2, isSuperAdmin: true });
+      const postCancelApprove = await request(app)
+        .post('/api/platform/approvals/950/approve')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(postCancelApprove.status).toBe(409);
+
+      // 6) MFA reset target user cannot self-approve (403 SELF_MFA_RESET_FORBIDDEN)
+      const mfaReq = {
+        id: 951,
+        organization_id: null,
+        action: 'user.mfa_reset',
+        entity_type: 'user',
+        entity_id: 9,
+        requested_by_user_id: 1,
+        approved_by_user_id: null,
+        status: 'pending',
+        payload_snapshot: { reason: 'فقدان الهاتف' },
+        payload_hash: computeApprovalPayloadHash({ reason: 'فقدان الهاتف' }),
+        reason: 'فقدان الهاتف',
+        decision_notes: null,
+        expires_at: new Date(Date.now() + 3600000),
+        decided_at: null,
+        created_at: new Date(),
+        updated_at: new Date(),
+      };
+      mockTx.approval_requests.findUnique.mockResolvedValueOnce(mfaReq);
+      mockActor({ id: 9, isSuperAdmin: true });
+      const targetApproveRes = await request(app)
+        .post('/api/platform/approvals/951/approve')
+        .set('Authorization', `Bearer ${signToken(9)}`);
+      expect(targetApproveRes.status).toBe(403);
     });
   });
 });

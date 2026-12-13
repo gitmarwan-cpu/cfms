@@ -31,7 +31,11 @@ import {
   type PlatformDashboardData,
 } from '../../api/platformApi';
 import { ConfirmDialog, DataState, Dialog, FormDialog } from '../../components/admin/AdminUi';
-import ApprovalReviewDetails, { detectReviewLocale, type ReviewLocale } from '../../components/admin/platform/ApprovalReviewDetails';
+import ApprovalReviewDetails, {
+  detectReviewLocale,
+  resolveReviewActionState,
+  type ReviewLocale,
+} from '../../components/admin/platform/ApprovalReviewDetails';
 import { PLATFORM_NOTIFICATIONS_REFRESH_EVENT } from '../../components/admin/NotificationCenter';
 import { PageHeader } from '../../components/patterns/PageHeader';
 import { Textarea } from '../../components/ui/FormField';
@@ -49,15 +53,6 @@ const APPROVAL_ACTION_LABELS: Record<string, string> = {
   'role_template.update': 'تعديل قالب دور معياري',
   'user.mfa_reset': 'إعادة تعيين المصادقة متعددة العوامل (MFA)',
 };
-
-const EXECUTABLE_APPROVAL_ACTIONS = new Set([
-  'tenant.archive',
-  'super_admin.status_change',
-  'platform_user.role_change',
-  'platform_role.update',
-  'role_template.update',
-  'user.mfa_reset',
-]);
 
 const REVIEW_DIALOG_COPY: Record<
   ReviewLocale,
@@ -867,13 +862,12 @@ export default function PlatformDashboardPage() {
                             labelEn: item.status,
                             tone: 'neutral' as StatusTone,
                           };
-                          const isOwn = item.requestedByUserId === user?.id;
-                          const isSelfMfa = item.action === 'user.mfa_reset' && item.entityId === user?.id;
-                          const canExecuteItem =
-                            isSuperAdmin
-                            && item.status === 'approved'
-                            && !isSelfMfa
-                            && EXECUTABLE_APPROVAL_ACTIONS.has(item.action);
+                          const rowActions = resolveReviewActionState({
+                            isSuperAdmin: Boolean(user?.isSuperAdmin),
+                            isActive: user?.isActive !== false,
+                            currentUserId: user?.id ?? null,
+                            request: item,
+                          });
                           const payloadSummary = formatPayloadSummary(item);
                           return (
                             <tr key={item.id}>
@@ -914,7 +908,7 @@ export default function PlatformDashboardPage() {
                                 >
                                   مراجعة
                                 </button>
-                                {isSuperAdmin && item.status === 'pending' && !isOwn && !isSelfMfa && (
+                                {rowActions.canApprove && rowActions.canReject && (
                                   <>
                                     <button
                                       type="button"
@@ -935,29 +929,16 @@ export default function PlatformDashboardPage() {
                                     </button>
                                   </>
                                 )}
-                                {isSuperAdmin && item.status === 'approved' && (
-                                  <>
-                                    {canExecuteItem && (
-                                      <button
-                                        type="button"
-                                        className="btn btn-primary"
-                                        onClick={() => setPendingDecision({ item, type: 'execute' })}
-                                      >
-                                        تنفيذ الآن
-                                      </button>
-                                    )}
-                                    {isOwn && (
-                                      <button
-                                        type="button"
-                                        className="btn btn-outline"
-                                        onClick={() => setPendingDecision({ item, type: 'cancel' })}
-                                      >
-                                        إلغاء طلبي
-                                      </button>
-                                    )}
-                                  </>
+                                {rowActions.canExecute && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-primary"
+                                    onClick={() => setPendingDecision({ item, type: 'execute' })}
+                                  >
+                                    تنفيذ الآن
+                                  </button>
                                 )}
-                                {isSuperAdmin && isOwn && item.status === 'pending' && (
+                                {rowActions.canCancel && (
                                   <button
                                     type="button"
                                     className="btn btn-outline"
@@ -1033,12 +1014,20 @@ export default function PlatformDashboardPage() {
           title={reviewCopy.modalTitle(reviewItem?.id)}
           onClose={closeReviewModal}
         >
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+          <div
+            dir={uiLocale === 'en' ? 'ltr' : 'rtl'}
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '10px',
+              padding: reviewConfirmAction === null ? '12px 18px 0' : '12px 18px 16px',
+            }}
+          >
             {reviewLoading && !reviewItem && (
               <p className="admin-muted" style={{ margin: 0 }}>{reviewCopy.loading}</p>
             )}
             {reviewNotice && (
-              <div className="admin-success" role="status">
+              <div className="admin-success" style={{ marginBottom: 0 }} role="status">
                 {reviewNotice}
               </div>
             )}
@@ -1053,62 +1042,78 @@ export default function PlatformDashboardPage() {
                 labelEn: reviewItem.status,
                 tone: 'neutral' as StatusTone,
               };
-              const isOwn = reviewItem.requestedByUserId === user?.id;
-              const isSelfMfaTarget = reviewItem.action === 'user.mfa_reset' && reviewItem.entityId === user?.id;
-              const isTerminal =
-                reviewItem.status === 'executed'
-                || reviewItem.status === 'rejected'
-                || reviewItem.status === 'cancelled'
-                || reviewItem.status === 'expired';
-              const canApproveOrReject = isSuperAdmin && reviewItem.status === 'pending' && !isOwn && !isSelfMfaTarget;
-              const canCancel = isSuperAdmin && isOwn && (reviewItem.status === 'pending' || reviewItem.status === 'approved');
-              const hasSeparateExecutor = EXECUTABLE_APPROVAL_ACTIONS.has(reviewItem.action);
-              const canExecute = isSuperAdmin && reviewItem.status === 'approved' && !isSelfMfaTarget && hasSeparateExecutor;
+              const actionState = resolveReviewActionState({
+                isSuperAdmin: Boolean(user?.isSuperAdmin),
+                isActive: user?.isActive !== false,
+                currentUserId: user?.id ?? null,
+                request: reviewItem,
+              });
+              const {
+                isOwn,
+                isSelfMfaTarget,
+                isTerminal,
+                hasSeparateExecutor,
+                canApprove,
+                canReject,
+                canCancel,
+                canExecute,
+              } = actionState;
+              const canApproveOrReject = canApprove && canReject;
               const payloadSummary = formatPayloadSummary(reviewItem);
               const requesterLabel =
                 reviewItem.requester?.fullName || reviewItem.requester?.email || `#${reviewItem.requestedByUserId}`;
 
               return (
                 <>
-                  {/* Compact Context Strip */}
+                  {/* Compact Single-Line Meta Strip */}
                   <div
                     style={{
                       display: 'flex',
                       flexWrap: 'wrap',
                       alignItems: 'center',
                       justifyContent: 'space-between',
-                      gap: '10px',
-                      padding: '8px 12px',
+                      gap: '6px 12px',
+                      padding: '6px 10px',
                       borderRadius: 'var(--radius-sm, 6px)',
                       border: '1px solid var(--color-border)',
                       background: 'var(--color-surface)',
-                      fontSize: '0.84rem',
+                      fontSize: '0.8rem',
                     }}
                   >
                     <StatusBadge tone={statusMeta.tone}>
                       {uiLocale === 'en' ? statusMeta.labelEn : statusMeta.label}
                     </StatusBadge>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', color: 'var(--color-text-muted)' }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px 10px', color: 'var(--color-text-muted)' }}>
                       <span>
                         {reviewCopy.requester}: <strong style={{ color: 'var(--color-text)' }}>{requesterLabel}</strong>
                       </span>
+                      <span aria-hidden="true">·</span>
                       <span>
                         {reviewCopy.createdAt}: {formatDateTime(reviewItem.createdAt)}
                       </span>
                       {reviewItem.status === 'pending' && (
-                        <span>
-                          {reviewCopy.expiresAt}: {formatDateTime(reviewItem.expiresAt)}
-                        </span>
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {reviewCopy.expiresAt}: {formatDateTime(reviewItem.expiresAt)}
+                          </span>
+                        </>
                       )}
                       {reviewItem.approver && (
-                        <span>
-                          {reviewCopy.approvedBy}: <strong style={{ color: 'var(--color-text)' }}>{reviewItem.approver.fullName || reviewItem.approver.email}</strong>
-                        </span>
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {reviewCopy.approvedBy}: <strong style={{ color: 'var(--color-text)' }}>{reviewItem.approver.fullName || reviewItem.approver.email}</strong>
+                          </span>
+                        </>
                       )}
                       {reviewItem.rejecter && (
-                        <span>
-                          {reviewCopy.rejectedBy}: <strong style={{ color: 'var(--color-text)' }}>{reviewItem.rejecter.fullName || reviewItem.rejecter.email}</strong>
-                        </span>
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            {reviewCopy.rejectedBy}: <strong style={{ color: 'var(--color-text)' }}>{reviewItem.rejecter.fullName || reviewItem.rejecter.email}</strong>
+                          </span>
+                        </>
                       )}
                     </div>
                   </div>
@@ -1317,17 +1322,23 @@ export default function PlatformDashboardPage() {
                     </div>
                   )}
 
-                  {/* Footer Decision Action Bar */}
+                  {/* Sticky Footer Decision Action Bar */}
                   {reviewConfirmAction === null && (
                     <footer
                       style={{
+                        position: 'sticky',
+                        bottom: 0,
+                        zIndex: 3,
+                        background: 'var(--color-surface)',
+                        marginInline: '-18px',
+                        padding: '10px 18px 14px',
+                        borderTop: '1px solid var(--color-border)',
+                        boxShadow: '0 -4px 12px rgba(15, 35, 36, 0.06)',
                         display: 'flex',
                         gap: '10px',
                         justifyContent: 'space-between',
                         alignItems: 'center',
                         flexWrap: 'wrap',
-                        paddingTop: '12px',
-                        borderTop: '1px solid var(--color-border)',
                       }}
                     >
                       <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>

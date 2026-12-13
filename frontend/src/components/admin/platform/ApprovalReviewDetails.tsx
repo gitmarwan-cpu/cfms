@@ -7,6 +7,17 @@ import type {
   ReviewPermissionItem,
   ReviewPolicyItem,
 } from '../../../api/platformApi';
+import {
+  EXECUTABLE_APPROVAL_ACTIONS,
+  resolveReviewActionState,
+  type ReviewActionVisibility,
+} from './approvalReviewActions';
+
+export {
+  EXECUTABLE_APPROVAL_ACTIONS,
+  resolveReviewActionState,
+  type ReviewActionVisibility,
+};
 
 export type ReviewLocale = 'ar' | 'en';
 
@@ -160,23 +171,23 @@ function ChangedFieldCard({ field, locale }: { field: ReviewFieldChange; locale:
   return (
     <div
       style={{
-        padding: '10px 12px',
+        padding: '8px 10px',
         borderRadius: 'var(--radius-sm, 6px)',
         border: '1px solid var(--color-border)',
         borderInlineStart: getAccentBorderStyle(field.status),
         background: 'var(--color-surface)',
         display: 'flex',
         flexDirection: 'column',
-        gap: '6px',
+        gap: '4px',
       }}
     >
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-        <strong style={{ fontSize: '0.9rem', color: 'var(--color-ink)' }}>{label}</strong>
+        <strong style={{ fontSize: '0.86rem', color: 'var(--color-ink)' }}>{label}</strong>
         <StatusBadge tone={FIELD_TONES[field.status]}>{t.statusLabels[field.status]}</StatusBadge>
       </div>
 
       {isSingleInfo ? (
-        <div dir={field.dir} style={{ fontSize: '0.9rem', color: 'var(--color-text)' }}>
+        <div dir={field.dir} style={{ fontSize: '0.86rem', color: 'var(--color-text)' }}>
           {next ? <span>{next}</span> : <span className="admin-muted">{t.clearedEmpty}</span>}
         </div>
       ) : (
@@ -185,14 +196,14 @@ function ChangedFieldCard({ field, locale }: { field: ReviewFieldChange; locale:
             display: 'flex',
             alignItems: 'center',
             flexWrap: 'wrap',
-            gap: '8px',
-            fontSize: '0.88rem',
+            gap: '6px',
+            fontSize: '0.85rem',
           }}
         >
           <span
             dir={field.dir}
             style={{
-              padding: '3px 8px',
+              padding: '2px 7px',
               borderRadius: '4px',
               background: 'var(--color-neutral-bg, #eef2f1)',
               color: 'var(--color-text-muted)',
@@ -207,7 +218,7 @@ function ChangedFieldCard({ field, locale }: { field: ReviewFieldChange; locale:
           {field.isEmptyCleared || next === null || next === '' ? (
             <span
               style={{
-                padding: '3px 8px',
+                padding: '2px 7px',
                 borderRadius: '4px',
                 background: 'var(--color-danger-bg)',
                 color: 'var(--color-danger)',
@@ -220,7 +231,7 @@ function ChangedFieldCard({ field, locale }: { field: ReviewFieldChange; locale:
             <span
               dir={field.dir}
               style={{
-                padding: '3px 8px',
+                padding: '2px 7px',
                 borderRadius: '4px',
                 background:
                   field.status === 'added'
@@ -257,21 +268,21 @@ function ChangedPolicyCard({ policy, locale }: { policy: ReviewPolicyItem; local
   return (
     <div
       style={{
-        padding: '10px 12px',
+        padding: '8px 10px',
         borderRadius: 'var(--radius-sm, 6px)',
         border: '1px solid var(--color-warning-border, var(--color-border))',
         borderInlineStart: '3px solid var(--color-warning)',
         background: 'var(--color-surface)',
         display: 'flex',
         flexDirection: 'column',
-        gap: '6px',
+        gap: '4px',
       }}
     >
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-        <strong style={{ fontSize: '0.9rem', color: 'var(--color-ink)' }}>{label}</strong>
+        <strong style={{ fontSize: '0.86rem', color: 'var(--color-ink)' }}>{label}</strong>
         <StatusBadge tone="warning">{t.policyChangedBadge}</StatusBadge>
       </div>
-      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '8px', fontSize: '0.88rem' }}>
+      <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px', fontSize: '0.85rem' }}>
         <span style={{ color: 'var(--color-text-muted)', textDecoration: prevLabel ? 'line-through' : 'none' }}>
           {prevLabel || t.previousValueEmpty}
         </span>
@@ -280,14 +291,14 @@ function ChangedPolicyCard({ policy, locale }: { policy: ReviewPolicyItem; local
         </span>
         <strong style={{ color: 'var(--color-ink)' }}>{nextLabel || t.previousValueEmpty}</strong>
       </div>
-      <p style={{ margin: 0, fontSize: '0.84rem', color: 'var(--color-text-muted)' }}>{shortImpact}</p>
+      <p style={{ margin: 0, fontSize: '0.81rem', color: 'var(--color-text-muted)' }}>{shortImpact}</p>
       {fullExplanation && fullExplanation !== shortImpact && (
-        <details style={{ fontSize: '0.82rem', color: 'var(--color-text-muted)' }}>
+        <details style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)' }}>
           <summary style={{ cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-            <Info size={13} aria-hidden="true" />
+            <Info size={12} aria-hidden="true" />
             <span>{t.policyMore}</span>
           </summary>
-          <p style={{ margin: '4px 0 0', lineHeight: 1.5 }}>{fullExplanation}</p>
+          <p style={{ margin: '4px 0 0', lineHeight: 1.45 }}>{fullExplanation}</p>
         </details>
       )}
     </div>
@@ -312,19 +323,19 @@ function PermissionDiffBlock({
   return (
     <div
       style={{
-        padding: '10px 12px',
+        padding: '8px 10px',
         borderRadius: 'var(--radius-sm, 6px)',
         border: `1px solid ${isAdded ? 'var(--color-success-border)' : 'var(--color-danger-border)'}`,
         background: isAdded ? 'var(--color-success-bg)' : 'var(--color-danger-bg)',
         display: 'flex',
         flexDirection: 'column',
-        gap: '8px',
+        gap: '6px',
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: isAdded ? 'var(--color-success)' : 'var(--color-danger)' }}>
-          <Icon size={15} aria-hidden="true" />
-          <strong style={{ fontSize: '0.88rem' }}>{title}</strong>
+          <Icon size={14} aria-hidden="true" />
+          <strong style={{ fontSize: '0.85rem' }}>{title}</strong>
         </div>
         <StatusBadge tone={isAdded ? 'success' : 'danger'}>{items.length}</StatusBadge>
       </div>
@@ -333,10 +344,10 @@ function PermissionDiffBlock({
           margin: 0,
           paddingInlineStart: '18px',
           display: 'grid',
-          gap: '4px',
-          maxHeight: '170px',
+          gap: '3px',
+          maxHeight: '145px',
           overflowY: 'auto',
-          fontSize: '0.86rem',
+          fontSize: '0.84rem',
           color: 'var(--color-ink)',
         }}
       >
@@ -429,43 +440,45 @@ export default function ApprovalReviewDetails({
   return (
     <div
       dir={locale === 'en' ? 'ltr' : 'rtl'}
-      style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}
+      style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
     >
       {/* Executive Decision Header & Short Summary */}
       <section
         style={{
-          padding: '14px 16px',
+          padding: '10px 12px',
           borderRadius: 'var(--radius-md, 10px)',
           border: '1px solid var(--color-border-strong, var(--color-border))',
           background: 'var(--color-bg-subtle, #f6f9f8)',
           display: 'flex',
           flexDirection: 'column',
-          gap: '10px',
+          gap: '6px',
         }}
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-          <h3 style={{ margin: 0, fontSize: '1.05rem', color: 'var(--color-ink)' }}>{actionTitle}</h3>
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px', fontSize: '0.88rem' }}>
-            <span style={{ color: 'var(--color-text-muted)' }}>{t.targetLabel}:</span>
-            <strong style={{ color: 'var(--color-primary-dark, var(--color-ink))' }}>{targetTitle}</strong>
-            {targetSubtitle && <span className="admin-muted">· {targetSubtitle}</span>}
-            {currentStatus && (
-              <StatusBadge tone="neutral">
-                {t.currentState}: {currentStatus}
-              </StatusBadge>
-            )}
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+          <div>
+            <h3 style={{ margin: 0, fontSize: '0.98rem', color: 'var(--color-ink)' }}>{actionTitle}</h3>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px', fontSize: '0.84rem', marginTop: '2px' }}>
+              <span style={{ color: 'var(--color-text-muted)' }}>{t.targetLabel}:</span>
+              <strong style={{ color: 'var(--color-primary-dark, var(--color-ink))' }}>{targetTitle}</strong>
+              {targetSubtitle && <span className="admin-muted">· {targetSubtitle}</span>}
+            </div>
           </div>
+          {currentStatus && (
+            <StatusBadge tone="neutral">
+              {t.currentState}: {currentStatus}
+            </StatusBadge>
+          )}
         </div>
 
         <div
           style={{
             borderTop: '1px solid var(--color-border)',
-            paddingTop: '10px',
+            paddingTop: '6px',
             display: 'flex',
             flexDirection: 'column',
-            gap: '6px',
-            fontSize: '0.9rem',
-            lineHeight: 1.55,
+            gap: '3px',
+            fontSize: '0.86rem',
+            lineHeight: 1.45,
           }}
         >
           <div>
@@ -473,13 +486,13 @@ export default function ApprovalReviewDetails({
             <span style={{ color: 'var(--color-text)' }}>{decisionSummary}</span>
           </div>
           {showImpactSeparately && (
-            <div>
-              <strong style={{ color: 'var(--color-ink)' }}>{t.impactHeading}: </strong>
-              <span style={{ color: 'var(--color-text-muted)' }}>{expectedImpact}</span>
+            <div style={{ fontSize: '0.82rem', color: 'var(--color-text-muted)' }}>
+              <strong style={{ color: 'var(--color-text)' }}>{t.impactHeading}: </strong>
+              <span>{expectedImpact}</span>
             </div>
           )}
           {requesterReason && (
-            <div>
+            <div style={{ fontSize: '0.82rem' }}>
               <strong style={{ color: 'var(--color-ink)' }}>{t.reasonHeading}: </strong>
               <span style={{ color: 'var(--color-text)' }}>{requesterReason}</span>
             </div>
@@ -489,7 +502,7 @@ export default function ApprovalReviewDetails({
 
       {/* Primary Requested Changes (Fields + Policies + Permission Diff) */}
       {(activeFields.length > 0 || changedPolicies.length > 0 || permDiff) && (
-        <section style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+        <section style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
           {activeFields.length > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
               <span className="admin-detail-label">{t.changesHeading}</span>

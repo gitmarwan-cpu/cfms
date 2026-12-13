@@ -1,43 +1,17 @@
+if (process.env.CFMS_TEST_ISOLATED_CLONE !== 'true') {
+  throw new Error('Runtime role-verification tests must run through the isolated clone runner');
+}
+
+const { validateRoleVerificationTestEnvironment } = require('./validateTestEnvironment');
+const { application: applicationTarget, roleVerifier: adminTarget } = validateRoleVerificationTestEnvironment();
 const crypto = require('crypto');
 const { PrismaClient } = require('@prisma/client');
-const {
-  parseTestDatabaseUrl,
-  assertSameTestDatabaseTarget,
-  assertSeparateTestDatabaseCredentials,
-} = require('../src/config/testDatabaseUrl.ts');
 const { verifyRuntimeDatabaseRoleForTest } = require('../src/prisma/runtimeRoleVerification.ts');
-
-const requiredConfiguration = [
-  'CFMS_APP_ROLE_VERIFICATION',
-  'CFMS_TEST_DATABASE_URL',
-  'CFMS_TEST_ADMIN_DATABASE_URL',
-  'CFMS_APP_DATABASE_URL',
-];
-const missingConfiguration = requiredConfiguration.filter((name) => {
-  if (name === 'CFMS_APP_ROLE_VERIFICATION') return process.env[name] !== 'true';
-  return !process.env[name];
-});
 
 const quoteIdentifier = (value) => `"${value.replace(/"/g, '""')}"`;
 const quoteLiteral = (value) => `'${value.replace(/'/g, "''")}'`;
 
-if (missingConfiguration.length > 0) {
-  describe('P0-1 runtime role membership verification', () => {
-    it('requires the explicit isolated PostgreSQL role workflow', () => {
-      throw new Error(
-        `Runtime role membership verification is mandatory and was not configured. Missing: ${missingConfiguration.join(', ')}`
-      );
-    });
-  });
-} else {
-  const applicationTarget = parseTestDatabaseUrl(process.env.CFMS_TEST_DATABASE_URL, 'CFMS_TEST_DATABASE_URL');
-  const runtimeTarget = parseTestDatabaseUrl(process.env.CFMS_APP_DATABASE_URL, 'CFMS_APP_DATABASE_URL');
-  const adminTarget = parseTestDatabaseUrl(process.env.CFMS_TEST_ADMIN_DATABASE_URL, 'CFMS_TEST_ADMIN_DATABASE_URL');
-  assertSameTestDatabaseTarget(applicationTarget, runtimeTarget);
-  assertSameTestDatabaseTarget(applicationTarget, adminTarget);
-  assertSeparateTestDatabaseCredentials(applicationTarget, adminTarget);
-
-  describe('P0-1 runtime role membership verification', () => {
+describe('P0-1 runtime role membership verification', () => {
     const suffix = crypto.randomBytes(6).toString('hex');
     const safeRoleName = `cfms_wp_c_safe_${suffix}`;
     const safeIntermediateRoleName = `cfms_wp_c_safe_intermediate_${suffix}`;
@@ -130,11 +104,21 @@ if (missingConfiguration.length > 0) {
         try {
           for (const roleName of [...createdRoles].reverse()) {
             const role = quoteIdentifier(roleName);
-            try {
-              await admin.$executeRawUnsafe(`DROP OWNED BY ${role}`);
-            } catch (error) {
-              cleanupErrors.push({ label: `DROP OWNED ${roleName}`, error });
+            const revokeStatements = [
+              `REVOKE ALL ON TABLE public.complaint_sla_history FROM ${role}`,
+              `REVOKE ALL ON SEQUENCE public.complaint_sla_history_id_seq FROM ${role}`,
+              `REVOKE ALL ON SCHEMA public FROM ${role}`,
+              `REVOKE ALL ON DATABASE ${quoteIdentifier(applicationTarget.databaseName)} FROM ${role}`,
+            ];
+            for (const stmt of revokeStatements) {
+              try {
+                await admin.$executeRawUnsafe(stmt);
+              } catch {
+                // Best-effort privilege revocation before DROP ROLE
+              }
             }
+            // In PostgreSQL 16 CREATEROLE non-superusers cannot run DROP OWNED BY unless granted SET;
+            // temporary test roles create zero owned objects and only hold revoked privileges above.
             try {
               await admin.$executeRawUnsafe(`DROP ROLE ${role}`);
             } catch (error) {
@@ -172,4 +156,3 @@ if (missingConfiguration.length > 0) {
       })).rejects.toThrow(/SET ROLE|UPDATE/);
     });
   });
-}

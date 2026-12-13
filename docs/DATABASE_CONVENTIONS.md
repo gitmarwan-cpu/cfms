@@ -39,6 +39,21 @@ fixtures explicitly registered with that run's harness and any cleanup failure
 is surfaced. The current repository is not authorized for integration
 execution until the external cleanup identity is provisioned.
 
+### Local test commands and CI status
+
+Run from `backend/`:
+
+- **Unit tests (database-free):** `npm test` — runs `cross-env NODE_ENV=test jest --runInBand --detectOpenHandles` against `backend/jest.config.js` (no database connection or Prisma client).
+- **Direct local PostgreSQL integration command (not isolated):** `npm run test:integration` runs `cross-env NODE_ENV=test jest --config jest.postgres.integration.config.js --runInBand --detectOpenHandles` against `CFMS_TEST_DATABASE_URL` (static `cfms_test` in the documented non-clone configuration); it does not itself validate/create a template clone or guarantee disposable-clone teardown. Do not use it for the container-isolated test lane. Use `npx tsx scripts/runIsolatedPostgresTests.ts --suite integration` instead (see [`ISOLATED_POSTGRES_TESTING.md`](./ISOLATED_POSTGRES_TESTING.md)).
+- **Direct local restricted-role verification command (not isolated):** `npm run test:role-verification` invokes Jest directly against `CFMS_TEST_DATABASE_URL` (static `cfms_test` in the documented non-clone configuration); it does not create or tear down a disposable clone. Do not use it for the container-isolated test lane. Use `npx tsx scripts/runIsolatedPostgresTests.ts --suite role-verification` instead (see [`ISOLATED_POSTGRES_TESTING.md`](./ISOLATED_POSTGRES_TESTING.md)).
+- **Local test-fixture bootstrap:** `npm run bootstrap:test` — runs `tsx prisma/bootstrapTestDb.ts` (data-only fixture seeding for `cfms_test`; does not run migrations). Requires `CFMS_TEST_BOOTSTRAP_DATABASE_URL` targeting local `cfms_test` via a dedicated least-privilege bootstrap role (`NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`, `NOBYPASSRLS`, zero privileged memberships; `postgres`, `cfms_schema_owner`, and `cfms_app` are rejected). `CFMS_TEST_ADMIN_DATABASE_URL` remains separate for `runtimeRoleVerification.test.js` role-creation checks and integration cleanup.
+
+**No CI workflow currently exists in this repository.** Adding `test:integration`
+and `test:role-verification` to `backend/package.json` provides explicit local
+operator commands only and does **not** establish automated CI execution.
+
+For the **container-isolated, disposable PostgreSQL clone** lifecycle (per-run `cfms_test_run_*` databases cloned from a versioned template on port `55432`, without touching `cfms_db`, static `cfms_test`, or Odoo), see [`ISOLATED_POSTGRES_TESTING.md`](./ISOLATED_POSTGRES_TESTING.md).
+
 ## Migrations
 
 - الهجرات التشغيلية الحالية موجودة في `backend/prisma/migrations` وتُطبَّق

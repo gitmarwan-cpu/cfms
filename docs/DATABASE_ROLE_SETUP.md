@@ -45,6 +45,8 @@ access to `_prisma_migrations`.
 |---|---|
 | `complainants` | S, I |
 | `complaint_attachments` | S, I |
+| `complaint_communication_outcomes` | S, I |
+| `complaint_feedback` | S, I |
 | `complaint_status_history` | S, I |
 | `sla_rules` | S, I, U |
 | `complaint_escalation_events` | S, I |
@@ -73,16 +75,17 @@ access to `_prisma_migrations`.
 | `workflow_states` | S |
 | `workflow_transitions` | S |
 
-`complaint_sla_history`, `audit_logs`, and `complaint_status_history` are
-append-only for `cfms_app`: no `UPDATE` or `DELETE` is permitted. The same
+`complaint_sla_history`, `audit_logs`, `complaint_status_history`, `complaint_feedback`, and
+`complaint_communication_outcomes` are append-only for `cfms_app`: no `UPDATE` or `DELETE` is permitted. The same
 matrix is maintained in the Phase 2A execution plan and must be verified with
 effective PostgreSQL privileges before provisioning is accepted.
 
-Runtime `USAGE` is approved only on these 22 sequences:
+Runtime `USAGE` is approved only on these 24 sequences:
 
 ```text
 audit_logs_id_seq, complainants_id_seq, complaint_attachments_id_seq,
-complaint_escalation_events_id_seq, complaint_sla_history_id_seq,
+complaint_communication_outcomes_id_seq, complaint_escalation_events_id_seq,
+complaint_feedback_id_seq, complaint_sla_history_id_seq,
 complaint_status_history_id_seq, complaints_id_seq, notification_outbox_id_seq,
 notifications_id_seq, org_unit_types_id_seq, organizations_id_seq,
 password_reset_tokens_id_seq, platform_settings_id_seq,

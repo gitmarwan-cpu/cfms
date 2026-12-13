@@ -1,23 +1,143 @@
 import { PrismaClient, Prisma } from '@prisma/client';
-import { parseTestDatabaseUrl } from '../src/config/testDatabaseUrl';
+import { createRlsAwarePrismaClient } from '../src/prisma/rlsClientProxy';
+import { runWithRlsContext } from '../src/utils/rlsContext';
+import {
+  POSTGRES_ROLE,
+  SCHEMA_OWNER_ROLE,
+  TEST_APPLICATION_ROLE,
+  getRequiredTestBootstrapDatabaseTarget,
+  type TestBootstrapDatabaseTarget,
+} from '../src/config/testDatabaseUrl';
 import bcrypt from 'bcryptjs';
+
+const DISALLOWED_BOOTSTRAP_ROLES = new Set([
+  POSTGRES_ROLE,
+  SCHEMA_OWNER_ROLE,
+  TEST_APPLICATION_ROLE,
+]);
+
+export type TestBootstrapTarget = TestBootstrapDatabaseTarget;
+
+export type TestBootstrapDatabaseIdentity = {
+  database_name: string;
+  session_user: string;
+  current_user: string;
+  database_schema: string;
+  is_superuser: boolean;
+  can_create_database: boolean;
+  can_create_role: boolean;
+  is_replication: boolean;
+  bypasses_rls: boolean;
+  has_privileged_membership: boolean;
+};
 
 const fail = (message: string): never => {
   throw new Error(`[Bootstrap] ${message}`);
 };
 
-const verifyDatabaseIdentity = async (prisma: PrismaClient, expectedDatabase: string): Promise<void> => {
-  const rows = await prisma.$queryRaw<Array<{ database_name: string; database_schema: string }>>(
-    Prisma.sql`SELECT current_database() AS database_name, current_schema() AS database_schema`
-  );
-  const identity = rows[0];
-  if (!identity) fail('Could not resolve PostgreSQL database identity');
+export const getRequiredTestBootstrapTarget = (
+  environment: NodeJS.ProcessEnv = process.env
+): TestBootstrapTarget => {
+  try {
+    return getRequiredTestBootstrapDatabaseTarget(environment);
+  } catch (error: unknown) {
+    return fail(error instanceof Error ? error.message : String(error));
+  }
+};
+
+export const assertBootstrapDatabaseIdentity = (
+  identity: TestBootstrapDatabaseIdentity,
+  expectedDatabase: string,
+  expectedRole: string
+): void => {
+  if (identity.database_name === 'cfms_db') fail('Refusing to run against cfms_db');
+  if (identity.database_name !== 'cfms_test') {
+    fail('This bootstrap script is strictly restricted to the cfms_test database');
+  }
   if (identity.database_name !== expectedDatabase) {
     fail(`Connected database '${identity.database_name}' does not match URL database '${expectedDatabase}'`);
   }
-  if (identity.database_name === 'cfms_db') fail('Refusing to run against cfms_db');
-  if (identity.database_name !== 'cfms_test') fail('This bootstrap script is strictly restricted to the cfms_test database');
-  console.log(`[Bootstrap] Verified database identity: ${identity.database_name}`);
+  if (identity.database_schema !== 'public') {
+    fail(`Refusing to bootstrap schema '${identity.database_schema}'. Expected public`);
+  }
+  if (!identity.session_user || !identity.current_user) {
+    fail('Could not resolve PostgreSQL session_user / current_user');
+  }
+  if (identity.session_user !== identity.current_user) {
+    fail(
+      `Refusing bootstrap with mismatched session_user ('${identity.session_user}') and current_user ('${identity.current_user}')`
+    );
+  }
+  if (identity.current_user !== expectedRole) {
+    fail(`Connected PostgreSQL role '${identity.current_user}' does not match URL role '${expectedRole}'`);
+  }
+  if (
+    DISALLOWED_BOOTSTRAP_ROLES.has(identity.session_user)
+    || DISALLOWED_BOOTSTRAP_ROLES.has(identity.current_user)
+  ) {
+    fail(`Refusing to bootstrap as disallowed role '${identity.current_user}'`);
+  }
+  if (identity.is_superuser) {
+    fail('Refusing to bootstrap using a PostgreSQL superuser role');
+  }
+  if (identity.can_create_database) {
+    fail('Refusing to bootstrap using a role with CREATEDB');
+  }
+  if (identity.can_create_role) {
+    fail('Refusing to bootstrap using a role with CREATEROLE');
+  }
+  if (identity.is_replication) {
+    fail('Refusing to bootstrap using a role with REPLICATION');
+  }
+  if (identity.bypasses_rls) {
+    fail('Refusing to bootstrap using a role with BYPASSRLS');
+  }
+  if (identity.has_privileged_membership) {
+    fail(`Refusing to bootstrap using role '${identity.current_user}' because it holds a disallowed or privileged role membership`);
+  }
+};
+
+export const verifyDatabaseIdentity = async (
+  prisma: PrismaClient,
+  expectedDatabase: string,
+  expectedRole: string
+): Promise<void> => {
+  const rows = await prisma.$queryRaw<TestBootstrapDatabaseIdentity[]>(
+    Prisma.sql`
+      SELECT
+        current_database() AS database_name,
+        session_user AS session_user,
+        current_user AS current_user,
+        current_schema() AS database_schema,
+        r.rolsuper AS is_superuser,
+        r.rolcreatedb AS can_create_database,
+        r.rolcreaterole AS can_create_role,
+        r.rolreplication AS is_replication,
+        r.rolbypassrls AS bypasses_rls,
+        EXISTS (
+          SELECT 1
+          FROM pg_roles priv
+          WHERE priv.rolname <> current_user
+            AND (
+              priv.rolsuper
+              OR priv.rolcreatedb
+              OR priv.rolcreaterole
+              OR priv.rolreplication
+              OR priv.rolbypassrls
+              OR priv.rolname IN (${POSTGRES_ROLE}, ${SCHEMA_OWNER_ROLE}, ${TEST_APPLICATION_ROLE})
+            )
+            AND pg_has_role(current_user, priv.oid, 'MEMBER')
+        ) AS has_privileged_membership
+      FROM pg_roles r
+      WHERE r.rolname = current_user
+    `
+  );
+  const identity = rows[0];
+  if (!identity) fail('Could not resolve PostgreSQL database identity');
+  assertBootstrapDatabaseIdentity(identity, expectedDatabase, expectedRole);
+  console.log(
+    `[Bootstrap] Verified database identity: ${identity.database_name} user=${identity.current_user} schema=${identity.database_schema}`
+  );
 };
 
 const ensureReferenceList = async (prisma: PrismaClient, key: string, nameAr: string, nameEn: string, items: { code: string, labelAr: string, labelEn: string }[]) => {
@@ -40,12 +160,13 @@ const ensureReferenceList = async (prisma: PrismaClient, key: string, nameAr: st
 };
 
 const main = async (): Promise<void> => {
-  const { url, databaseName } = parseTestDatabaseUrl();
-  const prisma = new PrismaClient({ datasources: { db: { url } } });
+  const { url, databaseName, expectedRole } = getRequiredTestBootstrapTarget();
+  const rawPrisma = new PrismaClient({ datasources: { db: { url } } });
+  const prisma = createRlsAwarePrismaClient(rawPrisma);
 
   try {
-    await prisma.$connect();
-    await verifyDatabaseIdentity(prisma, databaseName);
+    await rawPrisma.$connect();
+    await verifyDatabaseIdentity(rawPrisma, databaseName, expectedRole);
 
     console.log('[Bootstrap] Starting idempotent data seed...');
     const now = new Date();
@@ -125,6 +246,7 @@ const main = async (): Promise<void> => {
       });
     }
 
+    await runWithRlsContext({ mode: 'tenant', organizationId: org.id }, async () => {
     // 5. Org Unit Type & Org Unit
     let orgUnitType = await prisma.org_unit_types.findFirst({ where: { organization_id: org.id, code: 'branch' } });
     if (!orgUnitType) {
@@ -306,6 +428,8 @@ const main = async (): Promise<void> => {
       });
     }
 
+    });
+
     console.log('[Bootstrap] Data seeded successfully.');
     console.log('');
     console.log('=== TEST CREDENTIALS ===');
@@ -314,11 +438,13 @@ const main = async (): Promise<void> => {
     console.log('========================');
 
   } finally {
-    await prisma.$disconnect();
+    await rawPrisma.$disconnect();
   }
 };
 
-main().catch((error: unknown) => {
-  console.error('[Bootstrap] failed:', error instanceof Error ? error.message : error);
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  main().catch((error: unknown) => {
+    console.error('[Bootstrap] failed:', error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  });
+}

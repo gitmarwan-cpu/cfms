@@ -1,6 +1,8 @@
 'use strict';
 
-require('dotenv').config({ path: '.env.test' });
+if (process.env.CFMS_TEST_ISOLATED_CLONE !== 'true') {
+  require('dotenv').config({ path: '.env.test' });
+}
 
 const { PrismaClient } = require('@prisma/client');
 const { validateTestEnvironment } = require('./validateTestEnvironment');

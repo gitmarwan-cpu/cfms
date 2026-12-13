@@ -1,13 +1,16 @@
 'use strict';
 
-require('dotenv').config({ path: '.env.test' });
+if (process.env.CFMS_TEST_ISOLATED_CLONE !== 'true') {
+  require('dotenv').config({ path: '.env.test' });
+}
 
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'test_secret_key_for_jest_only';
 process.env.JWT_EXPIRES_IN = '1h';
 
-const { verifyTestSchema } = require('./testDatabase');
+const { verifyTestSchema, verifyCurrentDatabase } = require('./testDatabase');
 const { createPostgresIntegrationContext } = require('./postgresIntegrationSetup');
+const { runWithRlsContext } = require('../src/utils/rlsContext.ts');
 let integrationContext;
 let applicationClient;
 let fixtureHarness;
@@ -106,6 +109,7 @@ beforeAll(async () => {
   applicationClient = integrationContext.applicationClient;
   fixtureHarness = integrationContext.fixtureHarness;
   await verifyTestSchema(prisma);
+  await verifyCurrentDatabase(integrationContext.cleanupClient);
 
   const yemen = await prisma.countries.create({
     data: {
@@ -359,11 +363,13 @@ const createUserWithRole = async (
   });
   const role = roleCode === 'admin' ? global.__rbacRoles.adminRole : global.__rbacRoles.staffRole;
 
-  await prisma.user_organizations.create({
-    data: { user_id: user.id, organization_id: targetOrgId, is_primary: true, is_active: true, create_date: timestamp(), write_date: timestamp() },
-  });
-  await prisma.user_roles.create({
-    data: { user_id: user.id, role_id: role.id, organization_id: targetOrgId, create_date: timestamp(), write_date: timestamp() },
+  await runWithRlsContext({ mode: 'tenant', organizationId: targetOrgId }, async () => {
+    await prisma.user_organizations.create({
+      data: { user_id: user.id, organization_id: targetOrgId, is_primary: true, is_active: true, create_date: timestamp(), write_date: timestamp() },
+    });
+    await prisma.user_roles.create({
+      data: { user_id: user.id, role_id: role.id, organization_id: targetOrgId, create_date: timestamp(), write_date: timestamp() },
+    });
   });
 
   return { user, rawPassword, organizationId: targetOrgId };

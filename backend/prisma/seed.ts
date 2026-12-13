@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Prisma, PrismaClient } from '@prisma/client';
-
+import {
+  MIGRATION_DATABASE,
+  MIGRATION_ROLE,
+  TEST_MIGRATION_DATABASE,
+} from '../src/prisma/migrationIdentity';
+import { POSTGRES_ROLE } from '../src/config/testDatabaseUrl';
 import bcrypt from 'bcryptjs';
 
 type Db = PrismaClient | Prisma.TransactionClient;
@@ -11,7 +16,38 @@ type GeographyFile = {
   districts: Array<{ name_en: string; name_ar: string; gov_en: string }>;
 };
 
-const SEED_DATABASE_PATTERN = /^cfms_seed_[a-z0-9][a-z0-9_-]*$/i;
+export type SeedDatabaseTarget = {
+  url: string;
+  databaseName: string;
+  expectedRole: string;
+};
+
+export type SeedDatabaseIdentity = {
+  database_name: string;
+  session_user: string;
+  database_user: string;
+  database_schema: string;
+  is_superuser: boolean;
+  can_create_database: boolean;
+  can_create_role: boolean;
+  is_replication: boolean;
+  bypasses_rls: boolean;
+  has_privileged_membership: boolean;
+};
+
+export const SEED_DATABASE_PATTERN = /^cfms_seed_[a-z0-9][a-z0-9_-]*$/i;
+const BLOCKED_TEST_DATABASE_PATTERN = /^cfms_test(?:_[a-z0-9][a-z0-9_-]*)?$/i;
+const DISALLOWED_SEED_ROLES = new Set([POSTGRES_ROLE, MIGRATION_ROLE]);
+const DISALLOWED_SEED_QUERY_PARAMS = new Set([
+  'host',
+  'hostaddr',
+  'port',
+  'dbname',
+  'user',
+  'options',
+  'service',
+  'target_session_attrs',
+]);
 const now = new Date();
 
 const fail = (message: string): never => {
@@ -24,12 +60,12 @@ const assertSame = (actual: unknown, expected: unknown, context: string): void =
   }
 };
 
-const parseSeedUrl = (): { url: string; databaseName: string } => {
-  if (process.env.CFMS_ALLOW_SEED !== 'true') {
+export const parseSeedUrl = (environment: NodeJS.ProcessEnv = process.env): SeedDatabaseTarget => {
+  if (environment.CFMS_ALLOW_SEED !== 'true') {
     fail('CFMS_ALLOW_SEED=true is required before any seed write');
   }
 
-  const value = process.env.CFMS_SEED_DATABASE_URL?.trim();
+  const value = environment.CFMS_SEED_DATABASE_URL?.trim();
   if (!value) return fail('CFMS_SEED_DATABASE_URL is required; DATABASE_URL is never used for seeding');
 
   const parsed = (() => {
@@ -40,31 +76,141 @@ const parseSeedUrl = (): { url: string; databaseName: string } => {
     }
   })();
 
-  const databaseName = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
+  let databaseName: string;
+  let roleName: string;
+  try {
+    databaseName = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
+    roleName = decodeURIComponent(parsed.username);
+  } catch {
+    return fail('CFMS_SEED_DATABASE_URL contains an invalid database name or role encoding');
+  }
+
   if (!['postgres:', 'postgresql:'].includes(parsed.protocol) || !parsed.hostname) {
     fail('CFMS_SEED_DATABASE_URL must use the PostgreSQL protocol and include a host');
+  }
+  if (parsed.hash) {
+    fail('CFMS_SEED_DATABASE_URL must not contain URL fragments');
+  }
+  for (const paramKey of parsed.searchParams.keys()) {
+    const normalized = paramKey.toLowerCase();
+    if (DISALLOWED_SEED_QUERY_PARAMS.has(normalized)) {
+      fail(`CFMS_SEED_DATABASE_URL must not contain connection target override '${paramKey}'`);
+    }
+    if (normalized === 'schema' && parsed.searchParams.get(paramKey) !== 'public') {
+      fail("CFMS_SEED_DATABASE_URL schema parameter must be 'public' when specified");
+    }
+  }
+  if (
+    databaseName === MIGRATION_DATABASE
+    || databaseName === TEST_MIGRATION_DATABASE
+    || BLOCKED_TEST_DATABASE_PATTERN.test(databaseName)
+  ) {
+    fail(`Refusing seed database '${databaseName}'. Production and test databases are forbidden`);
   }
   if (!SEED_DATABASE_PATTERN.test(databaseName)) {
     fail(`Refusing seed database '${databaseName}'. Only cfms_seed_* databases are approved`);
   }
+  if (!roleName) {
+    fail('CFMS_SEED_DATABASE_URL must specify an explicit PostgreSQL role');
+  }
+  if (DISALLOWED_SEED_ROLES.has(roleName)) {
+    fail(`Refusing privileged seed role '${roleName}'. Use a dedicated non-privileged seed role`);
+  }
 
-  return { url: value, databaseName };
+  return { url: value, databaseName, expectedRole: roleName };
 };
 
-const verifyDatabaseIdentity = async (prisma: PrismaClient, expectedDatabase: string): Promise<void> => {
-  const rows = await prisma.$queryRaw<Array<{ database_name: string; database_user: string; database_schema: string }>>(
-    Prisma.sql`SELECT current_database() AS database_name, current_user AS database_user, current_schema() AS database_schema`
-  );
-  const identity = rows[0];
-  if (!identity) fail('Could not resolve PostgreSQL database identity');
+export const assertSeedDatabaseIdentity = (
+  identity: SeedDatabaseIdentity,
+  expectedDatabase: string,
+  expectedRole?: string
+): void => {
+  if (
+    identity.database_name === MIGRATION_DATABASE
+    || identity.database_name === TEST_MIGRATION_DATABASE
+    || BLOCKED_TEST_DATABASE_PATTERN.test(identity.database_name)
+  ) {
+    fail(`Refusing to seed ${identity.database_name}`);
+  }
+  if (!SEED_DATABASE_PATTERN.test(identity.database_name)) {
+    fail(`Refusing seed database '${identity.database_name}'. Only cfms_seed_* databases are approved`);
+  }
   if (identity.database_name !== expectedDatabase) {
     fail(`Connected database '${identity.database_name}' does not match URL database '${expectedDatabase}'`);
   }
-  if (identity.database_name === 'cfms_db') fail('Refusing to seed cfms_db');
   if (identity.database_schema !== 'public') {
     fail(`Refusing to seed schema '${identity.database_schema}'. Expected public`);
   }
-  if (!identity.database_user) fail('Could not resolve PostgreSQL current_user');
+  if (!identity.session_user || !identity.database_user) {
+    fail('Could not resolve PostgreSQL session_user / current_user');
+  }
+  if (identity.session_user !== identity.database_user) {
+    fail(`Refusing seed with mismatched session_user ('${identity.session_user}') and current_user ('${identity.database_user}')`);
+  }
+  if (expectedRole && identity.database_user !== expectedRole) {
+    fail(`Connected PostgreSQL role '${identity.database_user}' does not match URL role '${expectedRole}'`);
+  }
+  if (DISALLOWED_SEED_ROLES.has(identity.session_user) || DISALLOWED_SEED_ROLES.has(identity.database_user)) {
+    fail(`Refusing to seed as disallowed privileged role '${identity.database_user}'`);
+  }
+  if (identity.is_superuser) {
+    fail('Refusing to seed using a PostgreSQL superuser role');
+  }
+  if (identity.can_create_database) {
+    fail('Refusing to seed using a role with CREATEDB');
+  }
+  if (identity.can_create_role) {
+    fail('Refusing to seed using a role with CREATEROLE');
+  }
+  if (identity.is_replication) {
+    fail('Refusing to seed using a role with REPLICATION');
+  }
+  if (identity.bypasses_rls) {
+    fail('Refusing to seed using a role with BYPASSRLS');
+  }
+  if (identity.has_privileged_membership) {
+    fail(`Refusing to seed using role '${identity.database_user}' because it holds a privileged role membership`);
+  }
+};
+
+export const verifyDatabaseIdentity = async (
+  prisma: PrismaClient,
+  expectedDatabase: string,
+  expectedRole?: string
+): Promise<void> => {
+  const rows = await prisma.$queryRaw<SeedDatabaseIdentity[]>(
+    Prisma.sql`
+      SELECT
+        current_database() AS database_name,
+        session_user AS session_user,
+        current_user AS database_user,
+        current_schema() AS database_schema,
+        r.rolsuper AS is_superuser,
+        r.rolcreatedb AS can_create_database,
+        r.rolcreaterole AS can_create_role,
+        r.rolreplication AS is_replication,
+        r.rolbypassrls AS bypasses_rls,
+        EXISTS (
+          SELECT 1
+          FROM pg_roles priv
+          WHERE priv.rolname <> current_user
+            AND (
+              priv.rolsuper
+              OR priv.rolcreatedb
+              OR priv.rolcreaterole
+              OR priv.rolreplication
+              OR priv.rolbypassrls
+              OR priv.rolname IN (${POSTGRES_ROLE}, ${MIGRATION_ROLE})
+            )
+            AND pg_has_role(current_user, priv.oid, 'MEMBER')
+        ) AS has_privileged_membership
+      FROM pg_roles r
+      WHERE r.rolname = current_user
+    `
+  );
+  const identity = rows[0];
+  if (!identity) fail('Could not resolve PostgreSQL database identity');
+  assertSeedDatabaseIdentity(identity, expectedDatabase, expectedRole);
   console.log(`[Prisma seed] database=${identity.database_name} user=${identity.database_user} schema=${identity.database_schema}`);
 };
 
@@ -411,11 +557,11 @@ const runSeed = async (db: Db): Promise<void> => {
 };
 
 const main = async (): Promise<void> => {
-  const { url, databaseName } = parseSeedUrl();
+  const { url, databaseName, expectedRole } = parseSeedUrl();
   const prisma = new PrismaClient({ datasources: { db: { url } }, log: ['warn', 'error'] });
   try {
     await prisma.$connect();
-    await verifyDatabaseIdentity(prisma, databaseName);
+    await verifyDatabaseIdentity(prisma, databaseName, expectedRole);
     await prisma.$transaction((tx) => runSeed(tx), { maxWait: 10000, timeout: 120000 });
     console.log('[Prisma seed] completed successfully');
   } finally {
@@ -423,7 +569,9 @@ const main = async (): Promise<void> => {
   }
 };
 
-main().catch((error: unknown) => {
-  console.error('[Prisma seed] failed:', error instanceof Error ? error.message : error);
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  main().catch((error: unknown) => {
+    console.error('[Prisma seed] failed:', error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  });
+}

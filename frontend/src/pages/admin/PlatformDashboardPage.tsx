@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Link } from 'react-router-dom';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { Link, useLocation } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
@@ -22,6 +22,7 @@ import {
   cancelPlatformApproval,
   executePlatformApproval,
   fetchImpersonationStatus,
+  fetchPlatformApproval,
   fetchPlatformApprovals,
   fetchPlatformDashboard,
   rejectPlatformApproval,
@@ -29,7 +30,7 @@ import {
   type PlatformApprovalRequest,
   type PlatformDashboardData,
 } from '../../api/platformApi';
-import { ConfirmDialog, DataState, FormDialog } from '../../components/admin/AdminUi';
+import { ConfirmDialog, DataState, Dialog, FormDialog } from '../../components/admin/AdminUi';
 import { PageHeader } from '../../components/patterns/PageHeader';
 import { Textarea } from '../../components/ui/FormField';
 import { StatusBadge, type StatusTone } from '../../components/ui/StatusBadge';
@@ -44,6 +45,7 @@ const APPROVAL_ACTION_LABELS: Record<string, string> = {
   'platform_role.update': 'تعديل دور منصة حساس',
   'tenant.data_export': 'تصدير بيانات مؤسسة',
   'role_template.update': 'تعديل قالب دور معياري',
+  'user.mfa_reset': 'إعادة تعيين المصادقة متعددة العوامل (MFA)',
 };
 
 const APPROVAL_STATUS_META: Record<string, { label: string; tone: StatusTone }> = {
@@ -62,8 +64,11 @@ const ALERT_TONE: Record<'info' | 'warning' | 'danger', StatusTone> = {
 };
 
 export default function PlatformDashboardPage() {
+  const location = useLocation();
   const { user, hasPlatformPermission } = useAuth();
   const isSuperAdmin = Boolean(user?.isSuperAdmin && user?.isActive);
+  const approvalsSectionRef = useRef<HTMLElement | null>(null);
+  const [approvalsHighlighted, setApprovalsHighlighted] = useState(false);
   const [dashboard, setDashboard] = useState<PlatformDashboardData | null>(null);
   const [approvals, setApprovals] = useState<PlatformApprovalRequest[]>([]);
   const [approvalStatusFilter, setApprovalStatusFilter] = useState<'pending' | 'approved' | 'rejected' | 'executed' | 'cancelled' | 'expired' | 'all'>('pending');
@@ -79,6 +84,15 @@ export default function PlatformDashboardPage() {
   } | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [decisionBusy, setDecisionBusy] = useState(false);
+
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [reviewItem, setReviewItem] = useState<PlatformApprovalRequest | null>(null);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewError, setReviewError] = useState('');
+  const [reviewNotice, setReviewNotice] = useState('');
+  const [reviewRejectOpen, setReviewRejectOpen] = useState(false);
+  const [reviewRejectReason, setReviewRejectReason] = useState('');
+  const [reviewBusy, setReviewBusy] = useState(false);
 
   const formatPayloadSummary = (item: PlatformApprovalRequest): string | null => {
     const snap = item.payloadSnapshot;
@@ -105,11 +119,24 @@ export default function PlatformDashboardPage() {
       if (Array.isArray(snap.permissionIds)) parts.push(`${snap.permissionIds.length} صلاحية`);
       return parts.join(' · ') || null;
     }
-    if (item.action === 'tenant.archive' && typeof snap.reason === 'string' && snap.reason.trim()) {
+    if ((item.action === 'tenant.archive' || item.action === 'user.mfa_reset') && typeof snap.reason === 'string' && snap.reason.trim()) {
       return snap.reason.trim();
     }
     return null;
   };
+
+  const scrollToApprovalsSection = useCallback(() => {
+    const section = approvalsSectionRef.current;
+    if (!section) return;
+    section.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    setApprovalsHighlighted(true);
+  }, []);
+
+  useEffect(() => {
+    if (!approvalsHighlighted) return undefined;
+    const timer = window.setTimeout(() => setApprovalsHighlighted(false), 2400);
+    return () => window.clearTimeout(timer);
+  }, [approvalsHighlighted]);
 
   const load = useCallback(() => {
     setLoading(true);
@@ -146,6 +173,119 @@ export default function PlatformDashboardPage() {
     load();
   }, [load]);
 
+  const openApprovalReview = useCallback(async (approvalId: number, fallbackItem?: PlatformApprovalRequest) => {
+    setReviewOpen(true);
+    setReviewItem(fallbackItem ?? null);
+    setReviewLoading(true);
+    setReviewError('');
+    setReviewNotice('');
+    setReviewRejectOpen(false);
+    setReviewRejectReason('');
+    try {
+      const fresh = await fetchPlatformApproval(approvalId);
+      setReviewItem(fresh);
+    } catch (err) {
+      setReviewError((err as ApiClientError).message || 'تعذر تحميل تفاصيل طلب الموافقة المزدوجة.');
+    } finally {
+      setReviewLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (loading || !dashboard) return;
+    if (location.hash === '#approvals') {
+      scrollToApprovalsSection();
+    }
+    const params = new URLSearchParams(location.search);
+    const reviewIdParam = Number(params.get('approvalId'));
+    if (Number.isSafeInteger(reviewIdParam) && reviewIdParam > 0) {
+      void openApprovalReview(reviewIdParam);
+    }
+  }, [dashboard, loading, location.hash, location.search, openApprovalReview, scrollToApprovalsSection]);
+
+  const handleReviewPendingApprovals = async () => {
+    setApprovalActionError('');
+    setNotice('');
+    setApprovalsError('');
+    setApprovalStatusFilter('pending');
+    scrollToApprovalsSection();
+    try {
+      const pendingRows = await fetchPlatformApprovals({ status: 'pending' });
+      setApprovals(pendingRows);
+      const firstPending = pendingRows[0];
+      if (pendingRows.length === 1 && firstPending) {
+        await openApprovalReview(firstPending.id, firstPending);
+      } else if (pendingRows.length === 0) {
+        setNotice('لا توجد طلبات موافقة مزدوجة معلقة حالياً (تم تحديث القائمة).');
+        load();
+      }
+    } catch (err) {
+      setApprovalsError((err as ApiClientError).message || 'تعذر تحميل طلبات الموافقة المزدوجة المعلقة.');
+    }
+  };
+
+  const closeReviewModal = () => {
+    if (reviewBusy) return;
+    setReviewOpen(false);
+    setReviewItem(null);
+    setReviewError('');
+    setReviewNotice('');
+    setReviewRejectOpen(false);
+    setReviewRejectReason('');
+  };
+
+  const executeReviewAction = async (type: 'approve' | 'reject' | 'execute' | 'cancel') => {
+    if (!reviewItem) return;
+    setReviewBusy(true);
+    setReviewError('');
+    setReviewNotice('');
+    setApprovalActionError('');
+    setNotice('');
+    try {
+      let successMessage = '';
+      if (type === 'approve') {
+        await approvePlatformApproval(reviewItem.id);
+        successMessage = `تم اعتماد طلب الموافقة المزدوجة رقم #${reviewItem.id}. يمكن الآن تنفيذه.`;
+      } else if (type === 'reject') {
+        await rejectPlatformApproval(reviewItem.id, reviewRejectReason.trim() || undefined);
+        successMessage = `تم رفض طلب الموافقة المزدوجة رقم #${reviewItem.id} وتحديث حالته.`;
+      } else if (type === 'execute') {
+        await executePlatformApproval(reviewItem.id);
+        successMessage = `تم تنفيذ طلب الموافقة المزدوجة رقم #${reviewItem.id} بنجاح.`;
+      } else {
+        await cancelPlatformApproval(reviewItem.id);
+        successMessage = `تم إلغاء طلب الموافقة رقم #${reviewItem.id}.`;
+      }
+
+      setReviewRejectOpen(false);
+      setReviewRejectReason('');
+      setNotice(successMessage);
+      setReviewNotice(successMessage);
+      try {
+        const refreshed = await fetchPlatformApproval(reviewItem.id);
+        setReviewItem(refreshed);
+      } catch {
+        setReviewOpen(false);
+        setReviewItem(null);
+      }
+      load();
+    } catch (err) {
+      const apiErr = err as ApiClientError;
+      setReviewError(apiErr.message || 'تعذر تنفيذ قرار الموافقة.');
+      if (apiErr.status === 409 || apiErr.status === 410) {
+        try {
+          const refreshed = await fetchPlatformApproval(reviewItem.id);
+          setReviewItem(refreshed);
+        } catch {
+          // Keep dialog open with the server error message.
+        }
+        load();
+      }
+    } finally {
+      setReviewBusy(false);
+    }
+  };
+
   const executeDecision = async () => {
     if (!pendingDecision) return;
     setDecisionBusy(true);
@@ -170,9 +310,13 @@ export default function PlatformDashboardPage() {
       setRejectReason('');
       load();
     } catch (err) {
-      setApprovalActionError((err as ApiClientError).message || 'تعذر تنفيذ قرار الموافقة.');
+      const apiErr = err as ApiClientError;
+      setApprovalActionError(apiErr.message || 'تعذر تنفيذ قرار الموافقة.');
       setPendingDecision(null);
       setRejectReason('');
+      if (apiErr.status === 409 || apiErr.status === 410) {
+        load();
+      }
     } finally {
       setDecisionBusy(false);
     }
@@ -461,9 +605,20 @@ export default function PlatformDashboardPage() {
                             <div className="admin-muted" style={{ fontSize: '0.86rem' }}>{alert.description}</div>
                           </div>
                         </div>
-                        <Link to={alert.to} className="btn btn-outline" style={{ fontSize: '13px' }}>
-                          مراجعة
-                        </Link>
+                        {alert.id === 'pending_approvals' || alert.to === '/admin/platform#approvals' ? (
+                          <button
+                            type="button"
+                            className="btn btn-outline"
+                            style={{ fontSize: '13px' }}
+                            onClick={() => void handleReviewPendingApprovals()}
+                          >
+                            مراجعة
+                          </button>
+                        ) : (
+                          <Link to={alert.to} className="btn btn-outline" style={{ fontSize: '13px' }}>
+                            مراجعة
+                          </Link>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -472,7 +627,16 @@ export default function PlatformDashboardPage() {
             </section>
 
             {/* Four-Eyes Approvals */}
-            <section className="dv2-panel" id="approvals">
+            <section
+              ref={approvalsSectionRef}
+              className="dv2-panel"
+              id="approvals"
+              style={
+                approvalsHighlighted
+                  ? { outline: '2px solid var(--color-primary, #0e5f66)', outlineOffset: '2px' }
+                  : undefined
+              }
+            >
               <header className="dv2-panel__head" style={{ flexWrap: 'wrap', gap: '8px' }}>
                 <h2 className="dv2-panel__title">
                   <span className="dv2-panel__icon" aria-hidden><ShieldCheck size={15} /></span>
@@ -509,6 +673,16 @@ export default function PlatformDashboardPage() {
                 </div>
               </header>
               <div className="dv2-panel__body">
+                {notice && (
+                  <div className="admin-success" role="status" style={{ marginBottom: '12px' }}>
+                    {notice}
+                  </div>
+                )}
+                {approvalActionError && (
+                  <div className="alert alert-danger" role="alert" style={{ marginBottom: '12px' }}>
+                    {approvalActionError}
+                  </div>
+                )}
                 {!isSuperAdmin && (
                   <div className="admin-notice" role="status" style={{ marginBottom: '12px' }}>
                     عرض للقراءة فقط: إنشاء طلبات الموافقة المزدوجة أو اعتمادها أو رفضها أو تنفيذها محصور بحساب المدير الأعلى النشط للمنصة (Super Admin).
@@ -533,7 +707,7 @@ export default function PlatformDashboardPage() {
                           <th>مقدم الطلب</th>
                           <th>الموافق / التوقيت</th>
                           <th>الحالة</th>
-                          {isSuperAdmin && <th>إجراءات</th>}
+                          <th>إجراءات</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -572,60 +746,65 @@ export default function PlatformDashboardPage() {
                                 )}
                               </td>
                               <td><StatusBadge tone={meta.tone}>{meta.label}</StatusBadge></td>
-                              {isSuperAdmin && (
-                                <td className="admin-actions">
-                                  {item.status === 'pending' && !isOwn ? (
-                                    <>
-                                      <button
-                                        type="button"
-                                        className="btn btn-primary"
-                                        onClick={() => setPendingDecision({ item, type: 'approve' })}
-                                      >
-                                        اعتماد
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className="admin-text-button danger"
-                                        onClick={() => {
-                                          setRejectReason('');
-                                          setPendingDecision({ item, type: 'reject' });
-                                        }}
-                                      >
-                                        رفض
-                                      </button>
-                                    </>
-                                  ) : item.status === 'approved' ? (
-                                    <>
-                                      <button
-                                        type="button"
-                                        className="btn btn-primary"
-                                        onClick={() => setPendingDecision({ item, type: 'execute' })}
-                                      >
-                                        تنفيذ الآن
-                                      </button>
-                                      {isOwn && (
-                                        <button
-                                          type="button"
-                                          className="btn btn-outline"
-                                          onClick={() => setPendingDecision({ item, type: 'cancel' })}
-                                        >
-                                          إلغاء طلبي
-                                        </button>
-                                      )}
-                                    </>
-                                  ) : isOwn && item.status === 'pending' ? (
+                              <td className="admin-actions">
+                                <button
+                                  type="button"
+                                  className="btn btn-outline"
+                                  onClick={() => void openApprovalReview(item.id, item)}
+                                >
+                                  مراجعة
+                                </button>
+                                {isSuperAdmin && item.status === 'pending' && !isOwn && (
+                                  <>
                                     <button
                                       type="button"
-                                      className="btn btn-outline"
-                                      onClick={() => setPendingDecision({ item, type: 'cancel' })}
+                                      className="btn btn-primary"
+                                      onClick={() => setPendingDecision({ item, type: 'approve' })}
                                     >
-                                      إلغاء طلبي
+                                      اعتماد
                                     </button>
-                                  ) : (
-                                    <span className="admin-muted">—</span>
-                                  )}
-                                </td>
-                              )}
+                                    <button
+                                      type="button"
+                                      className="admin-text-button danger"
+                                      onClick={() => {
+                                        setRejectReason('');
+                                        setPendingDecision({ item, type: 'reject' });
+                                      }}
+                                    >
+                                      رفض
+                                    </button>
+                                  </>
+                                )}
+                                {isSuperAdmin && item.status === 'approved' && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="btn btn-primary"
+                                      onClick={() => setPendingDecision({ item, type: 'execute' })}
+                                    >
+                                      تنفيذ الآن
+                                    </button>
+                                    {isOwn && (
+                                      <button
+                                        type="button"
+                                        className="btn btn-outline"
+                                        onClick={() => setPendingDecision({ item, type: 'cancel' })}
+                                      >
+                                        إلغاء طلبي
+                                      </button>
+                                    )}
+                                  </>
+                                )}
+                                {isSuperAdmin && isOwn && item.status === 'pending' && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-outline"
+                                    onClick={() => setPendingDecision({ item, type: 'cancel' })}
+                                  >
+                                    إلغاء طلبي
+                                  </button>
+                                )}
+                              </td>
                             </tr>
                           );
                         })}
@@ -687,6 +866,237 @@ export default function PlatformDashboardPage() {
         )}
       </DataState>
 
+      {reviewOpen && (
+        <Dialog
+          title={reviewItem ? `مراجعة طلب الموافقة المزدوجة #${reviewItem.id}` : 'مراجعة طلب الموافقة المزدوجة'}
+          onClose={closeReviewModal}
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            {reviewLoading && !reviewItem && (
+              <p className="admin-muted" style={{ margin: 0 }}>جارٍ تحميل أحدث بيانات الطلب من الخادم…</p>
+            )}
+            {reviewNotice && (
+              <div className="admin-success" role="status">
+                {reviewNotice}
+              </div>
+            )}
+            {reviewError && (
+              <div className="alert alert-danger" role="alert">
+                {reviewError}
+              </div>
+            )}
+            {reviewItem && (() => {
+              const statusMeta = APPROVAL_STATUS_META[reviewItem.status] ?? {
+                label: reviewItem.status,
+                tone: 'neutral' as StatusTone,
+              };
+              const isOwn = reviewItem.requestedByUserId === user?.id;
+              const payloadSummary = formatPayloadSummary(reviewItem);
+              return (
+                <>
+                  <div className="admin-detail-fields" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '10px' }}>
+                    <div>
+                      <span className="admin-detail-label">العملية</span>
+                      <span className="admin-detail-value">
+                        <strong>{APPROVAL_ACTION_LABELS[reviewItem.action] ?? reviewItem.action}</strong>
+                      </span>
+                    </div>
+                    <div>
+                      <span className="admin-detail-label">الحالة الحالية</span>
+                      <span className="admin-detail-value">
+                        <StatusBadge tone={statusMeta.tone}>{statusMeta.label}</StatusBadge>
+                      </span>
+                    </div>
+                    <div>
+                      <span className="admin-detail-label">الكيان المستهدف</span>
+                      <span className="admin-detail-value" dir="ltr">
+                        {reviewItem.entityType}
+                        {reviewItem.entityId !== null ? ` #${reviewItem.entityId}` : ''}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="admin-detail-label">مقدم الطلب</span>
+                      <span className="admin-detail-value">
+                        {reviewItem.requester?.fullName || reviewItem.requester?.email || `#${reviewItem.requestedByUserId}`}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="admin-detail-label">تاريخ الإنشاء</span>
+                      <span className="admin-detail-value">{formatDateTime(reviewItem.createdAt)}</span>
+                    </div>
+                    <div>
+                      <span className="admin-detail-label">صلاحية الطلب حتى</span>
+                      <span className="admin-detail-value">{formatDateTime(reviewItem.expiresAt)}</span>
+                    </div>
+                    {reviewItem.approver && (
+                      <div>
+                        <span className="admin-detail-label">الموافق</span>
+                        <span className="admin-detail-value">
+                          {reviewItem.approver.fullName || reviewItem.approver.email}
+                        </span>
+                      </div>
+                    )}
+                    {reviewItem.rejecter && (
+                      <div>
+                        <span className="admin-detail-label">الرافض</span>
+                        <span className="admin-detail-value">
+                          {reviewItem.rejecter.fullName || reviewItem.rejecter.email}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  {reviewItem.reason && (
+                    <div>
+                      <span className="admin-detail-label">سبب الطلب</span>
+                      <p style={{ margin: '4px 0 0' }}>{reviewItem.reason}</p>
+                    </div>
+                  )}
+
+                  <div>
+                    <span className="admin-detail-label">تفاصيل العملية المطلوبة</span>
+                    {isSuperAdmin ? (
+                      reviewItem.payloadSnapshot ? (
+                        <div style={{ marginTop: '6px' }}>
+                          {payloadSummary && (
+                            <p style={{ margin: '0 0 6px', fontWeight: 600 }}>{payloadSummary}</p>
+                          )}
+                          <pre
+                            dir="ltr"
+                            style={{
+                              margin: 0,
+                              padding: '10px',
+                              borderRadius: '6px',
+                              background: 'var(--color-surface-muted, #f6f8fa)',
+                              border: '1px solid var(--color-border)',
+                              fontSize: '12px',
+                              overflowX: 'auto',
+                            }}
+                          >
+                            {JSON.stringify(reviewItem.payloadSnapshot, null, 2)}
+                          </pre>
+                        </div>
+                      ) : (
+                        <p className="admin-muted" style={{ margin: '4px 0 0' }}>لا توجد بيانات إضافية.</p>
+                      )
+                    ) : (
+                      <p className="admin-muted" style={{ margin: '4px 0 0' }}>
+                        تفاصيل الحمولة الحساسة محصورة بحساب المدير الأعلى للمنصة (Super Admin).
+                      </p>
+                    )}
+                  </div>
+
+                  {!isSuperAdmin && (
+                    <div className="admin-notice" role="status">
+                      عرض للقراءة فقط: اعتماد طلبات الموافقة المزدوجة أو رفضها أو تنفيذها محصور بحساب المدير الأعلى النشط للمنصة.
+                    </div>
+                  )}
+
+                  {isSuperAdmin && reviewItem.status === 'pending' && isOwn && (
+                    <div className="admin-notice" role="status">
+                      قاعدة الموافقة المزدوجة (Four-Eyes): لا يمكنك اعتماد أو رفض طلبك بنفسك؛ يجب أن يراجعه مدير أعلى آخر، أو يمكنك إلغاؤه.
+                    </div>
+                  )}
+
+                  {isSuperAdmin && reviewItem.status === 'pending' && !isOwn && reviewRejectOpen && (
+                    <form
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        void executeReviewAction('reject');
+                      }}
+                      style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
+                    >
+                      <Textarea
+                        label="سبب الرفض (اختياري)"
+                        value={reviewRejectReason}
+                        onChange={(event) => setReviewRejectReason(event.target.value)}
+                        maxLength={500}
+                        disabled={reviewBusy}
+                        hint="سيُحفظ القرار في سجل التدقيق الأمني للمنصة."
+                      />
+                      <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn btn-outline"
+                          disabled={reviewBusy}
+                          onClick={() => {
+                            setReviewRejectOpen(false);
+                            setReviewRejectReason('');
+                          }}
+                        >
+                          تراجع
+                        </button>
+                        <button type="submit" className="btn admin-btn-danger" disabled={reviewBusy}>
+                          {reviewBusy ? 'جارٍ الرفض…' : 'تأكيد الرفض'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  <footer style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap', paddingTop: '8px', borderTop: '1px solid var(--color-border)' }}>
+                    <button type="button" className="btn btn-outline" onClick={closeReviewModal} disabled={reviewBusy}>
+                      إغلاق
+                    </button>
+                    {isSuperAdmin && reviewItem.status === 'pending' && !isOwn && !reviewRejectOpen && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn admin-btn-danger"
+                          disabled={reviewBusy || reviewLoading}
+                          onClick={() => setReviewRejectOpen(true)}
+                        >
+                          رفض
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          disabled={reviewBusy || reviewLoading}
+                          onClick={() => void executeReviewAction('approve')}
+                        >
+                          {reviewBusy ? 'جارٍ الاعتماد…' : 'اعتماد'}
+                        </button>
+                      </>
+                    )}
+                    {isSuperAdmin && reviewItem.status === 'approved' && (
+                      <>
+                        {isOwn && (
+                          <button
+                            type="button"
+                            className="btn btn-outline"
+                            disabled={reviewBusy || reviewLoading}
+                            onClick={() => void executeReviewAction('cancel')}
+                          >
+                            إلغاء طلبي
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          disabled={reviewBusy || reviewLoading}
+                          onClick={() => void executeReviewAction('execute')}
+                        >
+                          {reviewBusy ? 'جارٍ التنفيذ…' : 'تنفيذ الآن'}
+                        </button>
+                      </>
+                    )}
+                    {isSuperAdmin && reviewItem.status === 'pending' && isOwn && (
+                      <button
+                        type="button"
+                        className="btn btn-outline"
+                        disabled={reviewBusy || reviewLoading}
+                        onClick={() => void executeReviewAction('cancel')}
+                      >
+                        {reviewBusy ? 'جارٍ الإلغاء…' : 'إلغاء طلبي'}
+                      </button>
+                    )}
+                  </footer>
+                </>
+              );
+            })()}
+          </div>
+        </Dialog>
+      )}
+
       {pendingDecision && pendingDecision.type === 'reject' && (
         <FormDialog
           title="رفض طلب الموافقة المزدوجة"
@@ -725,6 +1135,14 @@ export default function PlatformDashboardPage() {
                 : 'إلغاء طلب الموافقة'
           }
           message={`هل تريد ${pendingDecision.type === 'approve' ? 'اعتماد' : pendingDecision.type === 'execute' ? 'تنفيذ' : 'إلغاء'} الطلب #${pendingDecision.item.id} (${APPROVAL_ACTION_LABELS[pendingDecision.item.action] ?? pendingDecision.item.action})؟`}
+          danger={pendingDecision.type === 'cancel'}
+          confirmLabel={
+            pendingDecision.type === 'approve'
+              ? 'اعتماد الطلب'
+              : pendingDecision.type === 'execute'
+                ? 'تنفيذ الآن'
+                : 'تأكيد الإلغاء'
+          }
           onClose={() => setPendingDecision(null)}
           onConfirm={executeDecision}
           busy={decisionBusy}

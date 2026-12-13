@@ -827,6 +827,9 @@ export const fetchPlatformDashboard = (): Promise<PlatformDashboardData> =>
 export const fetchPlatformApprovals = (params: { status?: string; action?: string } = {}): Promise<PlatformApprovalRequest[]> =>
   unwrap<PlatformApprovalRequest[]>(axiosClient.get('/platform/approvals', { params }));
 
+export const fetchPlatformApproval = (id: number): Promise<PlatformApprovalRequest> =>
+  unwrap<PlatformApprovalRequest>(axiosClient.get(`/platform/approvals/${id}`));
+
 export const createPlatformApproval = (input: CreatePlatformApprovalInput): Promise<PlatformApprovalRequest> =>
   unwrap<PlatformApprovalRequest>(axiosClient.post('/platform/approvals', input));
 

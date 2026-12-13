@@ -16,6 +16,38 @@ const getMetrics = catchAsync(async (req: AppRequest, res: AppResponse) => {
   res.status(200).json({ success: true, data });
 });
 
+const mapApprovalRequest = (
+  row: Awaited<ReturnType<typeof approvalService.getApprovalRequestById>>,
+  canInspectPayload: boolean
+) => ({
+  id: row.id,
+  action: row.action,
+  organizationId: row.organization_id,
+  entityType: row.entity_type,
+  entityId: row.entity_id,
+  payloadSnapshot: canInspectPayload
+    ? approvalService.sanitizeApprovalPayloadSnapshot(row.action, row.payload_snapshot)
+    : null,
+  reason: row.reason,
+  status: row.status,
+  expiresAt: row.expires_at,
+  resolvedAt: row.resolved_at,
+  executedAt: row.executed_at,
+  createdAt: row.created_at,
+  requestedByUserId: row.requested_by_user_id,
+  approvedByUserId: row.approved_by_user_id,
+  rejectedByUserId: row.rejected_by_user_id,
+  requester: row.requester
+    ? { id: row.requester.id, fullName: row.requester.full_name, email: row.requester.email }
+    : null,
+  approver: row.approver
+    ? { id: row.approver.id, fullName: row.approver.full_name, email: row.approver.email }
+    : null,
+  rejecter: row.rejecter
+    ? { id: row.rejecter.id, fullName: row.rejecter.full_name, email: row.rejecter.email }
+    : null,
+});
+
 const listApprovals = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const status = typeof req.query.status === 'string' && req.query.status.trim() ? req.query.status.trim() : undefined;
   const action = typeof req.query.action === 'string' && req.query.action.trim() ? req.query.action.trim() : undefined;
@@ -23,34 +55,16 @@ const listApprovals = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const rows = await approvalService.listApprovalRequests({ status, action });
   res.status(200).json({
     success: true,
-    data: rows.map((row) => ({
-      id: row.id,
-      action: row.action,
-      organizationId: row.organization_id,
-      entityType: row.entity_type,
-      entityId: row.entity_id,
-      payloadSnapshot: canInspectPayload
-        ? approvalService.sanitizeApprovalPayloadSnapshot(row.action, row.payload_snapshot)
-        : null,
-      reason: row.reason,
-      status: row.status,
-      expiresAt: row.expires_at,
-      resolvedAt: row.resolved_at,
-      executedAt: row.executed_at,
-      createdAt: row.created_at,
-      requestedByUserId: row.requested_by_user_id,
-      approvedByUserId: row.approved_by_user_id,
-      rejectedByUserId: row.rejected_by_user_id,
-      requester: row.requester
-        ? { id: row.requester.id, fullName: row.requester.full_name, email: row.requester.email }
-        : null,
-      approver: row.approver
-        ? { id: row.approver.id, fullName: row.approver.full_name, email: row.approver.email }
-        : null,
-      rejecter: row.rejecter
-        ? { id: row.rejecter.id, fullName: row.rejecter.full_name, email: row.rejecter.email }
-        : null,
-    })),
+    data: rows.map((row) => mapApprovalRequest(row, canInspectPayload)),
+  });
+});
+
+const getApproval = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const canInspectPayload = Boolean(req.user?.isActive !== false && req.user?.isSuperAdmin === true);
+  const row = await approvalService.getApprovalRequestById(req.params.id);
+  res.status(200).json({
+    success: true,
+    data: mapApprovalRequest(row, canInspectPayload),
   });
 });
 
@@ -115,6 +129,7 @@ export {
   getDashboard,
   getMetrics,
   listApprovals,
+  getApproval,
   createApproval,
   approveApproval,
   rejectApproval,

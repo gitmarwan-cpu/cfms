@@ -46,5 +46,5 @@ export function FormDialog({ title, onClose, onSubmit, saving, error, children, 
 }
 
 export function ConfirmDialog({ title, message, onClose, onConfirm, busy = false, danger = true, confirmLabel }: { title: string; message: string; onClose: () => void; onConfirm: () => void; busy?: boolean; danger?: boolean; confirmLabel?: string }) {
-  return <Dialog title={title} onClose={onClose}><div className="admin-confirm"><p>{message}</p><footer><button className="btn btn-outline" onClick={onClose}>إلغاء</button><button className={`btn ${danger ? 'admin-btn-danger' : 'admin-btn-primary'}`} onClick={onConfirm} disabled={busy}>{busy ? 'جارٍ التنفيذ…' : 'تأكيد الحذف'}</button></footer></div></Dialog>;
+  return <Dialog title={title} onClose={onClose}><div className="admin-confirm"><p>{message}</p><footer><button className="btn btn-outline" onClick={onClose}>إلغاء</button><button className={`btn ${danger ? 'admin-btn-danger' : 'btn-primary'}`} onClick={onConfirm} disabled={busy}>{busy ? 'جارٍ التنفيذ…' : (confirmLabel ?? 'تأكيد الحذف')}</button></footer></div></Dialog>;
 }

@@ -492,6 +492,22 @@ export const createApprovalRequest = async (
   });
 };
 
+const APPROVAL_USERS_INCLUDE = {
+  requester: { select: { id: true, full_name: true, email: true } },
+  approver: { select: { id: true, full_name: true, email: true } },
+  rejecter: { select: { id: true, full_name: true, email: true } },
+} as const;
+
+const expireStalePendingApprovals = async (): Promise<void> => {
+  const approvalRepo = (prisma as any).approval_requests;
+  if (typeof approvalRepo?.updateMany !== 'function') return;
+  const now = new Date();
+  await approvalRepo.updateMany({
+    where: { status: 'pending', expires_at: { lte: now } },
+    data: { status: 'expired', resolved_at: now, updated_at: now },
+  });
+};
+
 export const listApprovalRequests = async (filters: { status?: string; action?: string } = {}) => {
   const where: Prisma.approval_requestsWhereInput = {};
   if (filters.status !== undefined) {
@@ -507,16 +523,48 @@ export const listApprovalRequests = async (filters: { status?: string; action?: 
     where.action = filters.action;
   }
 
+  await expireStalePendingApprovals();
+
   return prisma.approval_requests.findMany({
     where,
     orderBy: { created_at: 'desc' },
     take: 100,
-    include: {
-      requester: { select: { id: true, full_name: true, email: true } },
-      approver: { select: { id: true, full_name: true, email: true } },
-      rejecter: { select: { id: true, full_name: true, email: true } },
-    },
+    include: APPROVAL_USERS_INCLUDE,
   });
+};
+
+export const getApprovalRequestById = async (requestIdInput: unknown) => {
+  const requestId = toPositiveInt(requestIdInput);
+  if (!requestId) {
+    throw new ApiError(404, 'طلب الموافقة غير موجود', { code: 'FOUR_EYES_NOT_FOUND' });
+  }
+
+  const existing = await prisma.approval_requests.findUnique({
+    where: { id: requestId },
+    include: APPROVAL_USERS_INCLUDE,
+  });
+  if (!existing) {
+    throw new ApiError(404, 'طلب الموافقة غير موجود', { code: 'FOUR_EYES_NOT_FOUND' });
+  }
+
+  const now = new Date();
+  if (existing.status === 'pending' && existing.expires_at <= now) {
+    const approvalRepo = (prisma as any).approval_requests;
+    if (typeof approvalRepo?.updateMany === 'function') {
+      await approvalRepo.updateMany({
+        where: { id: requestId, status: 'pending', expires_at: { lte: now } },
+        data: { status: 'expired', resolved_at: now, updated_at: now },
+      });
+    }
+    return {
+      ...existing,
+      status: 'expired',
+      resolved_at: existing.resolved_at ?? now,
+      updated_at: now,
+    };
+  }
+
+  return existing;
 };
 
 export const approveApprovalRequest = async (requestIdInput: unknown, approverUserId: number) => {

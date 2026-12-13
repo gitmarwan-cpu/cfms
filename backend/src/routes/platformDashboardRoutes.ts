@@ -26,6 +26,7 @@ router.get('/dashboard', ...platformAccess, platformDashboardController.getDashb
 router.get('/metrics', ...platformAccess, platformDashboardController.getMetrics);
 
 router.get('/approvals', ...platformAccess, platformDashboardController.listApprovals);
+router.get('/approvals/:id', ...platformAccess, platformDashboardController.getApproval);
 router.post('/approvals', authenticate, authorizeSuperAdmin, platformDashboardController.createApproval);
 router.post('/approvals/:id/approve', authenticate, authorizeSuperAdmin, platformDashboardController.approveApproval);
 router.post('/approvals/:id/reject', authenticate, authorizeSuperAdmin, platformDashboardController.rejectApproval);

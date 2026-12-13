@@ -101,6 +101,8 @@ const mockPrisma = {
   approval_requests: {
     count: jest.fn(),
     findMany: jest.fn(),
+    findUnique: jest.fn(),
+    updateMany: jest.fn().mockResolvedValue({ count: 0 }),
   },
   audit_logs: {
     count: jest.fn(),
@@ -1141,9 +1143,19 @@ describe('WP-04B & WP-04F — Platform Dashboard, Metrics, Four-Eyes Approvals &
     );
     expect(dashboardSrc).toContain('executePlatformApproval');
     expect(dashboardSrc).toContain('rejectPlatformApproval');
+    expect(dashboardSrc).toContain('fetchPlatformApproval');
+    expect(dashboardSrc).toContain('openApprovalReview');
+    expect(dashboardSrc).toContain('handleReviewPendingApprovals');
     expect(dashboardSrc).toContain('تنفيذ الآن');
     expect(dashboardSrc).toContain('عرض للقراءة فقط');
     expect(dashboardSrc).toContain('dir="ltr"');
+
+    const adminUiSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/src/components/admin/AdminUi.tsx'),
+      'utf8'
+    );
+    expect(adminUiSrc).toContain("confirmLabel ?? 'تأكيد الحذف'");
+    expect(adminUiSrc).not.toContain('admin-btn-primary');
 
     const userDetailSrc = fs.readFileSync(
       path.resolve(__dirname, '../../frontend/src/pages/admin/PlatformUserDetailPage.tsx'),
@@ -1312,5 +1324,148 @@ describe('WP-04B & WP-04F — Platform Dashboard, Metrics, Four-Eyes Approvals &
     expect(revokedSaExecRes.status).toBe(403);
     expect(revokedSaExecRes.body.details?.code).toBe('PROTECTED_SUPER_ADMIN_REQUIRED');
     expect(mockTx.$queryRaw).toHaveBeenCalled();
+  });
+
+  it('supports GET /api/platform/approvals/:id review detail, RBAC redaction, expiry transition, and concurrent/duplicate approval protection', async () => {
+    const app = buildApp();
+    const futureExpiry = new Date(Date.now() + 60_000);
+    const pastExpiry = new Date(Date.now() - 60_000);
+
+    // 1. Unauthenticated -> 401; Tenant-only user -> 403
+    const unauthRes = await request(app).get('/api/platform/approvals/501');
+    expect(unauthRes.status).toBe(401);
+
+    mockActor({ id: 40, isSuperAdmin: false, platformPerms: [], tenantPerms: ['complaints.view_all'] });
+    const tenantRes = await request(app)
+      .get('/api/platform/approvals/501')
+      .set('Authorization', `Bearer ${signToken(40)}`);
+    expect(tenantRes.status).toBe(403);
+
+    // 2. Invalid/missing ID -> 404
+    mockActor({ id: 1, isSuperAdmin: true, platformPerms: ['platform.tenant.lifecycle'] });
+    const invalidIdRes = await request(app)
+      .get('/api/platform/approvals/not-a-number')
+      .set('Authorization', `Bearer ${signToken(1)}`);
+    expect(invalidIdRes.status).toBe(404);
+
+    mockPrisma.approval_requests.findUnique.mockResolvedValueOnce(null);
+    const missingRes = await request(app)
+      .get('/api/platform/approvals/9999')
+      .set('Authorization', `Bearer ${signToken(1)}`);
+    expect(missingRes.status).toBe(404);
+
+    // 3. Super Admin gets sanitized payloadSnapshot; non-Super-Admin operator gets redacted payloadSnapshot
+    const reviewRow = {
+      id: 501,
+      action: 'platform_role.update',
+      organization_id: null,
+      entity_type: 'role',
+      entity_id: 12,
+      payload_snapshot: { nameAr: 'مدقق', permissionIds: [1, 2], secretExtra: 'strip-me' },
+      reason: 'Update permissions',
+      status: 'pending',
+      expires_at: futureExpiry,
+      resolved_at: null,
+      executed_at: null,
+      created_at: new Date(),
+      requested_by_user_id: 1,
+      approved_by_user_id: null,
+      rejected_by_user_id: null,
+      requester: { id: 1, full_name: 'SA One', email: 'sa1@cfms.local' },
+      approver: null,
+      rejecter: null,
+    };
+    mockPrisma.approval_requests.findUnique.mockResolvedValueOnce(reviewRow);
+    const saDetailRes = await request(app)
+      .get('/api/platform/approvals/501')
+      .set('Authorization', `Bearer ${signToken(1)}`);
+    expect(saDetailRes.status).toBe(200);
+    expect(saDetailRes.body.data).toMatchObject({
+      id: 501,
+      status: 'pending',
+      payloadSnapshot: { nameAr: 'مدقق', permissionIds: [1, 2] },
+      requester: { id: 1, fullName: 'SA One', email: 'sa1@cfms.local' },
+    });
+    expect(saDetailRes.body.data.payloadSnapshot).not.toHaveProperty('secretExtra');
+
+    mockActor({ id: 3, isSuperAdmin: false, platformPerms: ['platform.tenant.lifecycle'] });
+    mockPrisma.approval_requests.findUnique.mockResolvedValueOnce(reviewRow);
+    const opDetailRes = await request(app)
+      .get('/api/platform/approvals/501')
+      .set('Authorization', `Bearer ${signToken(3)}`);
+    expect(opDetailRes.status).toBe(200);
+    expect(opDetailRes.body.data.payloadSnapshot).toBeNull();
+
+    // 4. Stale pending request with past expires_at auto-transitions to expired on GET /:id
+    mockActor({ id: 2, isSuperAdmin: true, platformPerms: ['platform.tenant.lifecycle'] });
+    mockPrisma.approval_requests.findUnique.mockResolvedValueOnce({
+      ...reviewRow,
+      id: 502,
+      expires_at: pastExpiry,
+    });
+    mockPrisma.approval_requests.updateMany.mockResolvedValueOnce({ count: 1 });
+    const expiredDetailRes = await request(app)
+      .get('/api/platform/approvals/502')
+      .set('Authorization', `Bearer ${signToken(2)}`);
+    expect(expiredDetailRes.status).toBe(200);
+    expect(expiredDetailRes.body.data.status).toBe('expired');
+    expect(mockPrisma.approval_requests.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ id: 502, status: 'pending' }),
+        data: expect.objectContaining({ status: 'expired' }),
+      })
+    );
+
+    // 5. Duplicate and concurrent approve/reject return 409; non-Super-Admin approve/reject return 403
+    mockActor({ id: 3, isSuperAdmin: false, platformPerms: ['platform.tenant.lifecycle'] });
+    const opApproveRes = await request(app)
+      .post('/api/platform/approvals/501/approve')
+      .set('Authorization', `Bearer ${signToken(3)}`);
+    expect(opApproveRes.status).toBe(403);
+
+    // Revoked Super Admin mid-flight (auth middleware stale or in-tx recheck) also fails with 403
+    mockActor({ id: 2, isSuperAdmin: true, platformPerms: ['platform.tenant.lifecycle'] });
+    mockTx.users.findUnique.mockResolvedValueOnce({ id: 2, is_active: true, is_super_admin: false });
+    const revokedApproveRes = await request(app)
+      .post('/api/platform/approvals/501/approve')
+      .set('Authorization', `Bearer ${signToken(2)}`);
+    expect(revokedApproveRes.status).toBe(403);
+    expect(revokedApproveRes.body.details?.code).toBe('PROTECTED_SUPER_ADMIN_REQUIRED');
+
+    mockActor({ id: 2, isSuperAdmin: true, platformPerms: ['platform.tenant.lifecycle'] });
+    mockTx.users.findUnique.mockResolvedValue({ id: 2, is_active: true, is_super_admin: true });
+    mockTx.approval_requests.findUnique.mockResolvedValueOnce({
+      ...reviewRow,
+      status: 'approved',
+      approved_by_user_id: 2,
+    });
+    const duplicateApproveRes = await request(app)
+      .post('/api/platform/approvals/501/approve')
+      .set('Authorization', `Bearer ${signToken(2)}`);
+    expect(duplicateApproveRes.status).toBe(409);
+    expect(duplicateApproveRes.body.details?.code).toBe('FOUR_EYES_INVALID_STATE');
+
+    mockTx.approval_requests.findUnique.mockResolvedValueOnce({
+      ...reviewRow,
+      status: 'pending',
+    });
+    mockTx.approval_requests.updateMany.mockResolvedValueOnce({ count: 0 });
+    const concurrentApproveRes = await request(app)
+      .post('/api/platform/approvals/501/approve')
+      .set('Authorization', `Bearer ${signToken(2)}`);
+    expect(concurrentApproveRes.status).toBe(409);
+    expect(concurrentApproveRes.body.details?.code).toBe('FOUR_EYES_CONFLICT');
+
+    mockTx.approval_requests.findUnique.mockResolvedValueOnce({
+      ...reviewRow,
+      status: 'pending',
+    });
+    mockTx.approval_requests.updateMany.mockResolvedValueOnce({ count: 0 });
+    const concurrentRejectRes = await request(app)
+      .post('/api/platform/approvals/501/reject')
+      .set('Authorization', `Bearer ${signToken(2)}`)
+      .send({ reason: 'Concurrent test' });
+    expect(concurrentRejectRes.status).toBe(409);
+    expect(concurrentRejectRes.body.details?.code).toBe('FOUR_EYES_CONFLICT');
   });
 });

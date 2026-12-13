@@ -2,11 +2,12 @@ import express from 'express';
 import * as userRoleController from '../controllers/userRoleController';
 import * as userAdminController from '../controllers/userAdminController';
 import * as membershipController from '../controllers/membershipController';
+import * as userPermissionController from '../controllers/userPermissionController';
 import * as sessionController from '../controllers/sessionController';
 import validate from '../middlewares/validate';
-import { authenticate, authorizePermission } from '../middlewares/auth';
+import { authenticate, authorizeAnyPermission, authorizeAnyPermissionAtAnyScope, authorizePermission } from '../middlewares/auth';
 import { resolveAuthenticatedTenant } from '../middlewares/tenant';
-import { userIdParamValidation, userRoleIdParamValidation, assignRoleValidation, sessionIdParamValidation, listSessionsValidation } from '../validations/userRoleValidation';
+import { userIdParamValidation, userRoleIdParamValidation, assignRoleValidation, userPermissionOverrideValidation, overrideIdParamValidation, sessionIdParamValidation, listSessionsValidation } from '../validations/userRoleValidation';
 import { listUsersValidation, userAdminIdParamValidation, updateUserValidation } from '../validations/userAdminValidation';
 import { membershipIdParamValidation, addMembershipValidation, resetPasswordValidation } from '../validations/userMembershipValidation';
 
@@ -21,11 +22,14 @@ router.get('/', authorizePermission('users.view'), validate(listUsersValidation)
 // Express matches /roles/:id, /memberships/:id and /:userId/reset-password
 // before falling through to /:userId.
 router.get('/:userId/roles', authorizePermission('users.view'), validate(userIdParamValidation), userRoleController.listUserRoles);
-router.get('/:userId/sessions', authorizePermission('users.view'), validate(listSessionsValidation), sessionController.list);
-router.delete('/:userId/sessions/:sessionId', authorizePermission('users.manage'), validate([...userIdParamValidation, ...sessionIdParamValidation]), sessionController.revoke);
-router.delete('/:userId/sessions', authorizePermission('users.manage'), validate(userIdParamValidation), sessionController.revokeAll);
-router.post('/:userId/roles', authorizePermission('users.manage'), validate(assignRoleValidation), userRoleController.assignRole);
-router.delete('/roles/:userRoleId', authorizePermission('users.manage'), validate(userRoleIdParamValidation), userRoleController.revokeRole);
+router.post('/:userId/roles', authorizeAnyPermissionAtAnyScope('roles.assign', 'users.manage'), validate(assignRoleValidation), userRoleController.assignRole);
+router.delete('/roles/:userRoleId', authorizeAnyPermissionAtAnyScope('roles.assign', 'users.manage'), validate(userRoleIdParamValidation), userRoleController.revokeRole);
+router.get('/:userId/permissions', authorizeAnyPermission('permissions.assign', 'users.view'), validate(userIdParamValidation), userPermissionController.list);
+router.post('/:userId/permissions', authorizeAnyPermissionAtAnyScope('permissions.assign', 'users.manage'), validate(userPermissionOverrideValidation), userPermissionController.set);
+router.delete('/permissions/:overrideId', authorizeAnyPermissionAtAnyScope('permissions.assign', 'users.manage'), validate(overrideIdParamValidation), userPermissionController.revoke);
+router.get('/:userId/sessions', authorizeAnyPermission('sessions.view', 'users.manage'), validate(listSessionsValidation), sessionController.list);
+router.delete('/:userId/sessions/:sessionId', authorizeAnyPermission('sessions.revoke', 'users.manage'), validate([...userIdParamValidation, ...sessionIdParamValidation]), sessionController.revoke);
+router.delete('/:userId/sessions', authorizeAnyPermission('sessions.revoke', 'users.manage'), validate(userIdParamValidation), sessionController.revokeAll);
 
 // ── Membership lifecycle (Phase 3) ───────────────────────────────────────────
 // The target organization is ALWAYS req.organizationId (tenant context from
@@ -40,8 +44,8 @@ router.post('/:userId/reset-password', authorizePermission('users.manage'), vali
 
 // ── User detail / update / activate / deactivate (dynamic /:userId) ───────────
 router.get('/:userId', authorizePermission('users.view'), validate(userAdminIdParamValidation), userAdminController.getUserById);
-router.put('/:userId', authorizePermission('users.manage'), validate(updateUserValidation), userAdminController.updateUser);
-router.patch('/:userId/deactivate', authorizePermission('users.manage'), validate(userAdminIdParamValidation), userAdminController.deactivateUser);
-router.patch('/:userId/activate', authorizePermission('users.manage'), validate(userAdminIdParamValidation), userAdminController.activateUser);
+router.put('/:userId', authorizeAnyPermission('users.update', 'users.manage'), validate(updateUserValidation), userAdminController.updateUser);
+router.patch('/:userId/deactivate', authorizeAnyPermission('users.delete', 'users.manage'), validate(userAdminIdParamValidation), userAdminController.deactivateUser);
+router.patch('/:userId/activate', authorizeAnyPermission('users.update', 'users.manage'), validate(userAdminIdParamValidation), userAdminController.activateUser);
 
 export default router;

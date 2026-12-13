@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { StatusBadge } from '../../components/ui/StatusBadge';
-import { createRole, deleteRole, fetchPermissions, fetchRoles, updateRole, type Permission, type Role } from '../../api/adminApi';
+import { applyRoleTemplate, createRole, deleteRole, fetchPermissions, fetchRoles, fetchRoleTemplates, updateRole, type Permission, type Role, type RoleTemplate } from '../../api/adminApi';
 import type { ApiClientError } from '../../api/axiosClient';
 import { ConfirmDialog, DataState, FormDialog } from '../../components/admin/AdminUi';
 import { PageHeader } from '../../components/patterns/PageHeader';
@@ -17,6 +17,9 @@ const MODULE_LABELS: Record<string, string> = {
   reference_data: 'البيانات المرجعية',
   org_structure: 'الهيكل التنظيمي',
   users: 'المستخدمون',
+  roles: 'الأدوار والصلاحيات',
+  permissions: 'الصلاحيات الفردية',
+  sessions: 'الجلسات والأجهزة',
   complaints: 'الشكاوى والاقتراحات',
   audit: 'سجل التدقيق',
   notifications: 'الإشعارات',
@@ -27,11 +30,20 @@ export default function RolesPage() {
   const { hasPermission, currentOrganizationId } = useAuth();
   const canManage = currentOrganizationId !== null && currentOrganizationId !== undefined
     && hasPermission('roles.manage', currentOrganizationId);
+  const canCreate = canManage || (currentOrganizationId !== null && currentOrganizationId !== undefined
+    && hasPermission('roles.create', currentOrganizationId));
+  const canUpdate = canManage || (currentOrganizationId !== null && currentOrganizationId !== undefined
+    && hasPermission('roles.update', currentOrganizationId));
+  const canDelete = canManage || (currentOrganizationId !== null && currentOrganizationId !== undefined
+    && hasPermission('roles.delete', currentOrganizationId));
   const [roles, setRoles] = useState<Role[]>([]);
+  const [templates, setTemplates] = useState<RoleTemplate[]>([]);
   const [permissions, setPermissions] = useState<Permission[]>([]);
+  const [showTemplates, setShowTemplates] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [editing, setEditing] = useState<Role | null | undefined>();
+  const [sourceTemplateKey, setSourceTemplateKey] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<Role | null>(null);
   const [draft, setDraft] = useState<Draft>(empty);
   const [saving, setSaving] = useState(false);
@@ -40,10 +52,11 @@ export default function RolesPage() {
   const load = () => {
     setLoading(true);
     setError('');
-    Promise.all([fetchRoles(), fetchPermissions()])
-      .then(([nextRoles, nextPermissions]) => {
+    Promise.all([fetchRoles(), fetchPermissions(), fetchRoleTemplates().catch(() => [] as RoleTemplate[])])
+      .then(([nextRoles, nextPermissions, nextTemplates]) => {
         setRoles(nextRoles);
         setPermissions(nextPermissions);
+        setTemplates(nextTemplates);
       })
       .catch((e: ApiClientError) => setError(e.message))
       .finally(() => setLoading(false));
@@ -62,7 +75,24 @@ export default function RolesPage() {
     return [...map.entries()].sort((a, b) => moduleLabel(a[0]).localeCompare(moduleLabel(b[0]), 'ar'));
   }, [permissions]);
 
+  const openFromTemplate = (tpl: RoleTemplate) => {
+    const allowedPermissionIds = new Set(permissions.map((p) => p.id));
+    setSourceTemplateKey(tpl.key);
+    setEditing(null);
+    setFormError('');
+    setDraft({
+      code: `${tpl.key}_custom`,
+      nameAr: `${tpl.nameAr} (مخصص)`,
+      nameEn: tpl.nameEn ? `${tpl.nameEn} Custom` : '',
+      description: tpl.description || '',
+      isActive: true,
+      permissionIds: tpl.permissionIds.filter((id) => allowedPermissionIds.has(id)),
+    });
+  };
+
   const open = (role?: Role) => {
+    if (role && (role.isSystem || role.organizationId === null)) return;
+    setSourceTemplateKey(null);
     setEditing(role ?? null);
     setFormError('');
     setDraft(role
@@ -91,10 +121,13 @@ export default function RolesPage() {
     try {
       if (editing) {
         await updateRole(editing.id, { nameAr: draft.nameAr, nameEn: draft.nameEn || null, description: draft.description || null, isActive: draft.isActive, permissionIds: draft.permissionIds });
+      } else if (sourceTemplateKey) {
+        await applyRoleTemplate(sourceTemplateKey, { code: draft.code, nameAr: draft.nameAr, nameEn: draft.nameEn || null, description: draft.description || null, permissionIds: draft.permissionIds });
       } else {
         await createRole({ code: draft.code, nameAr: draft.nameAr, nameEn: draft.nameEn || null, description: draft.description || null, permissionIds: draft.permissionIds });
       }
       setEditing(undefined);
+      setSourceTemplateKey(null);
       load();
     } catch (e) {
       setFormError((e as ApiClientError).message);
@@ -120,12 +153,65 @@ export default function RolesPage() {
       <PageHeader
         title="الأدوار والصلاحيات"
         description="إدارة أدوار المؤسسة وتحديد الصلاحيات المرتبطة بها لكل وحدة عمل."
-        actions={canManage && (
-          <button className="btn btn-primary" onClick={() => open()}>
-            <Plus size={16} aria-hidden="true" /> إضافة دور
-          </button>
-        )}
+        actions={
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            {canCreate && templates.length > 0 && (
+              <button type="button" className="btn btn-outline" onClick={() => setShowTemplates((v) => !v)}>
+                {showTemplates ? 'إخفاء القوالب المعيارية' : `القوالب المعيارية (${templates.length})`}
+              </button>
+            )}
+            {canCreate && (
+              <button className="btn btn-primary" onClick={() => open()}>
+                <Plus size={16} aria-hidden="true" /> إضافة دور مخصص
+              </button>
+            )}
+          </div>
+        }
       />
+      {showTemplates && templates.length > 0 && (
+        <section className="card" style={{ marginBottom: '16px' }}>
+          <div className="card__header">
+            <h2 style={{ margin: 0, fontSize: '1rem' }}>قوالب الأدوار المعيارية المنشورة (للقراءة والاعتماد كدور مخصص)</h2>
+          </div>
+          <div className="card__body">
+            <div className="admin-table-wrap">
+              <table className="admin-table">
+                <thead>
+                  <tr>
+                    <th>القالب</th>
+                    <th>الإصدار</th>
+                    <th>النطاق المقترح</th>
+                    <th>الصلاحيات</th>
+                    {canCreate && <th>إجراء</th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {templates.map((tpl) => (
+                    <tr key={tpl.key}>
+                      <td>
+                        <strong>{tpl.nameAr}</strong>
+                        {tpl.nameEn && <div dir="ltr" className="admin-muted" style={{ fontSize: '12px' }}>{tpl.nameEn}</div>}
+                        <div dir="ltr" className="role-code">{tpl.key}</div>
+                        {tpl.description && <small className="admin-muted">{tpl.description}</small>}
+                      </td>
+                      <td><StatusBadge tone="info">v{tpl.version ?? 1}</StatusBadge></td>
+                      <td>{tpl.recommendedScope === 'all' ? 'كامل المؤسسة' : tpl.recommendedScope === 'department' ? 'القسم' : 'المسندة فقط'}</td>
+                      <td>{tpl.permissions.length}</td>
+                      {canCreate && (
+                        <td>
+                          <button type="button" className="btn btn-outline" onClick={() => openFromTemplate(tpl)}>
+                            اعتماد كدور مخصص
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      )}
       <DataState loading={loading} error={error} empty={!roles.length} onRetry={load}>
         <div className="card admin-table-card">
           <div className="admin-table-wrap">
@@ -137,7 +223,7 @@ export default function RolesPage() {
                   <th>الصلاحيات</th>
                   <th>النطاق</th>
                   <th>الحالة</th>
-                  {canManage && <th>إجراءات</th>}
+                  {(canUpdate || canDelete) && <th>إجراءات</th>}
                 </tr>
               </thead>
               <tbody>
@@ -163,11 +249,19 @@ export default function RolesPage() {
                       </span>
                     </td>
                     <td><StatusBadge tone={role.isActive ? 'success' : 'neutral'}>{role.isActive ? 'نشط' : 'معطّل'}</StatusBadge></td>
-                    {canManage && (
+                    {(canUpdate || canDelete) && (
                       <td className="admin-actions">
-                        <button className="btn btn-outline" onClick={() => open(role)}>تعديل</button>
-                        {!role.isSystem && (
-                          <button className="admin-text-button danger" onClick={() => setDeleting(role)}>حذف</button>
+                        {role.isSystem || role.organizationId === null ? (
+                          <span className="admin-muted" style={{ fontSize: '12px' }}>
+                            <Lock size={12} aria-hidden="true" /> محمي (للقراءة فقط)
+                          </span>
+                        ) : (
+                          <>
+                            {canUpdate && <button className="btn btn-outline" onClick={() => open(role)}>تعديل</button>}
+                            {canDelete && (
+                              <button className="admin-text-button danger" onClick={() => setDeleting(role)}>حذف</button>
+                            )}
+                          </>
                         )}
                       </td>
                     )}
@@ -179,7 +273,7 @@ export default function RolesPage() {
         </div>
       </DataState>
 
-      {editing !== undefined && canManage && (
+      {editing !== undefined && (editing ? canUpdate : canCreate) && (
         <FormDialog
           title={editing ? 'تعديل الدور' : 'إضافة دور'}
           onClose={() => setEditing(undefined)}
@@ -251,7 +345,7 @@ export default function RolesPage() {
         </FormDialog>
       )}
 
-      {deleting && canManage && (
+      {deleting && canDelete && (
         <ConfirmDialog
           title="حذف الدور"
           message={`سيُحذف الدور «${deleting.nameAr}» نهائياً إذا لم يكن مستخدماً.`}

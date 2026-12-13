@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { Link } from 'react-router-dom';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import {
+  createPlatformApproval,
   fetchPlatformRoles,
   fetchPlatformPermissions,
   createPlatformRole,
@@ -14,6 +16,8 @@ import type { ApiClientError } from '../../api/axiosClient';
 import { ConfirmDialog, DataState, FormDialog } from '../../components/admin/AdminUi';
 import { PageHeader } from '../../components/patterns/PageHeader';
 import { CheckboxRow } from '../../components/ui/Checkbox';
+import { useAuth } from '../../context/AuthContext';
+import PlatformRoleTemplatesPanel from '../../components/admin/platform/PlatformRoleTemplatesPanel';
 import { Lock, Plus, Shield } from 'lucide-react';
 
 // Human-readable Arabic label for the platform scope value.
@@ -59,6 +63,11 @@ function roleToDraft(role: PlatformRole): Draft {
 }
 
 export default function PlatformRolesPage() {
+  const { user } = useAuth();
+  const isSuperAdmin = Boolean(user?.isSuperAdmin);
+  const [activeTab, setActiveTab] = useState<'templates' | 'platform_roles'>(
+    isSuperAdmin ? 'templates' : 'platform_roles'
+  );
   const [roles, setRoles] = useState<PlatformRole[]>([]);
   const [permissions, setPermissions] = useState<PlatformPermission[]>([]);
   const [loading, setLoading] = useState(true);
@@ -75,6 +84,8 @@ export default function PlatformRolesPage() {
   // Confirm toggle-activation dialog
   const [toggling, setToggling] = useState<PlatformRole | null>(null);
   const [toggleBusy, setToggleBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [pendingApprovalId, setPendingApprovalId] = useState<number | null>(null);
 
   const load = () => {
     setLoading(true);
@@ -146,19 +157,41 @@ export default function PlatformRolesPage() {
       return;
     }
     setSaving(true);
+    setNotice('');
+    setPendingApprovalId(null);
     try {
       if (editing) {
-        // Editing existing — never send code (backend does not support code updates).
-        // System roles cannot have permissionIds sent; guard handled by conditional below.
-        const payload: UpdatePlatformRoleInput = {
-          nameAr: draft.nameAr,
-          nameEn: draft.nameEn || null,
-          description: draft.description || null,
-          isActive: draft.isActive,
-          // Do not include permissionIds for system roles — backend would 403.
-          ...(editing.isSystem ? {} : { permissionIds: draft.permissionIds }),
-        };
-        await updatePlatformRole(editing.id, payload);
+        const originalPermIds = [...editing.permissions.map((p) => p.id)].sort((a, b) => a - b);
+        const nextPermIds = [...draft.permissionIds].sort((a, b) => a - b);
+        const permissionsChanged = !editing.isSystem && JSON.stringify(originalPermIds) !== JSON.stringify(nextPermIds);
+        const statusChanged = !editing.isSystem && draft.isActive !== editing.isActive;
+
+        if (permissionsChanged || statusChanged) {
+          const approvalPayload: UpdatePlatformRoleInput = {
+            nameAr: draft.nameAr,
+            nameEn: draft.nameEn || null,
+            description: draft.description || null,
+            ...(statusChanged ? { isActive: draft.isActive } : {}),
+            ...(permissionsChanged ? { permissionIds: draft.permissionIds } : {}),
+          };
+          const approval = await createPlatformApproval({
+            action: 'platform_role.update',
+            entityType: 'role',
+            entityId: editing.id,
+            payload: approvalPayload,
+            reason: `تحديث صلاحيات/حالة دور المنصة «${editing.nameAr}»`,
+          });
+          setPendingApprovalId(approval.id);
+          setNotice(`تم إنشاء طلب الموافقة المزدوجة رقم #${approval.id} لتحديث دور المنصة «${editing.nameAr}»، وهو بانتظار اعتماد وتنفيذ مدير أعلى آخر.`);
+        } else {
+          const payload: UpdatePlatformRoleInput = {
+            nameAr: draft.nameAr,
+            nameEn: draft.nameEn || null,
+            description: draft.description || null,
+          };
+          await updatePlatformRole(editing.id, payload);
+          setNotice(`تم تحديث بيانات دور المنصة «${draft.nameAr}» بنجاح.`);
+        }
       } else {
         // Creating new
         const payload: CreatePlatformRoleInput = {
@@ -169,6 +202,7 @@ export default function PlatformRolesPage() {
           permissionIds: draft.permissionIds,
         };
         await createPlatformRole(payload);
+        setNotice(`تم إنشاء دور المنصة «${draft.nameAr}» بنجاح.`);
       }
       closeDialog();
       load();
@@ -179,14 +213,23 @@ export default function PlatformRolesPage() {
     }
   };
 
-  // Activation/deactivation via the same PUT endpoint.
+  // Sensitive active-status changes require Four-Eyes approval.
   const confirmToggle = async () => {
     if (!toggling) return;
     setToggleBusy(true);
+    setNotice('');
+    setPendingApprovalId(null);
     try {
-      await updatePlatformRole(toggling.id, { isActive: !toggling.isActive });
+      const approval = await createPlatformApproval({
+        action: 'platform_role.update',
+        entityType: 'role',
+        entityId: toggling.id,
+        payload: { isActive: !toggling.isActive },
+        reason: `${toggling.isActive ? 'تعطيل' : 'تفعيل'} دور المنصة «${toggling.nameAr}»`,
+      });
+      setPendingApprovalId(approval.id);
+      setNotice(`تم إنشاء طلب الموافقة المزدوجة رقم #${approval.id} لتغيير حالة دور «${toggling.nameAr}»، وهو بانتظار اعتماد وتنفيذ مدير أعلى آخر.`);
       setToggling(null);
-      load();
     } catch (e) {
       setError((e as ApiClientError).message);
       setToggling(null);
@@ -198,16 +241,59 @@ export default function PlatformRolesPage() {
   return (
     <>
       <PageHeader
-        title="أدوار المنصة"
-        description="إدارة أدوار المنصة وصلاحياتها. الأدوار النظامية محمية ولا يمكن تعطيلها أو تعديل صلاحياتها."
+        title="أدوار المنصة وقوالب المؤسسات المعيارية"
+        description="فصل تام بين أدوار المنصة (platform.*) وبين قوالب الأدوار المعيارية الخاصة بالمؤسسات."
         actions={
-          <button className="btn btn-primary" onClick={openCreate} type="button">
-            <Plus size={16} aria-hidden="true" /> إضافة دور
-          </button>
+          isSuperAdmin && activeTab === 'platform_roles' ? (
+            <button className="btn btn-primary" onClick={openCreate} type="button">
+              <Plus size={16} aria-hidden="true" /> إضافة دور منصة
+            </button>
+          ) : undefined
         }
       />
 
-      <DataState loading={loading} error={error} empty={!roles.length} onRetry={load}>
+      <div style={{ display: 'flex', gap: '8px', marginBottom: '14px', flexWrap: 'wrap' }} role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'templates'}
+          className={activeTab === 'templates' ? 'btn btn-primary' : 'btn btn-outline'}
+          onClick={() => setActiveTab('templates')}
+        >
+          قوالب أدوار المؤسسات المعيارية
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'platform_roles'}
+          className={activeTab === 'platform_roles' ? 'btn btn-primary' : 'btn btn-outline'}
+          onClick={() => setActiveTab('platform_roles')}
+        >
+          أدوار المنصة (System / Platform Roles)
+        </button>
+      </div>
+
+      {activeTab === 'templates' ? (
+        <PlatformRoleTemplatesPanel />
+      ) : (
+        <>
+          {notice && (
+            <div className="admin-success" role="status" style={{ marginBottom: '1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+              <span>{notice}</span>
+              {pendingApprovalId && (
+                <Link className="btn btn-outline" to="/admin/platform#approvals">
+                  متابعة الطلب #{pendingApprovalId}
+                </Link>
+              )}
+            </div>
+          )}
+          {!isSuperAdmin && (
+            <div className="admin-notice" role="status" style={{ marginBottom: '1rem' }}>
+              عرض للقراءة فقط: إنشاء أدوار المنصة أو تعديل صلاحياتها محصور بالمدير الأعلى النشط للمنصة.
+            </div>
+          )}
+
+          <DataState loading={loading} error={error} empty={!roles.length} onRetry={load}>
         <div className="card admin-table-card">
           <div className="admin-table-wrap">
             <table className="admin-table">
@@ -258,26 +344,32 @@ export default function PlatformRolesPage() {
                       </StatusBadge>
                     </td>
                     <td className="admin-actions">
-                      <button
-                        className="btn btn-outline"
-                        type="button"
-                        onClick={() => openEdit(role)}
-                      >
-                        تعديل
-                      </button>
-                      {/* Deactivation/activation — blocked for system roles */}
-                      {!role.isSystem && (
-                        <button
-                          className={
-                            role.isActive
-                              ? 'admin-text-button danger'
-                              : 'admin-text-button'
-                          }
-                          type="button"
-                          onClick={() => setToggling(role)}
-                        >
-                          {role.isActive ? 'تعطيل' : 'تفعيل'}
-                        </button>
+                      {isSuperAdmin ? (
+                        <>
+                          <button
+                            className="btn btn-outline"
+                            type="button"
+                            onClick={() => openEdit(role)}
+                          >
+                            تعديل
+                          </button>
+                          {/* Deactivation/activation — blocked for system roles */}
+                          {!role.isSystem && (
+                            <button
+                              className={
+                                role.isActive
+                                  ? 'admin-text-button danger'
+                                  : 'admin-text-button'
+                              }
+                              type="button"
+                              onClick={() => setToggling(role)}
+                            >
+                              {role.isActive ? 'تعطيل' : 'تفعيل'}
+                            </button>
+                          )}
+                        </>
+                      ) : (
+                        <span className="admin-muted">للقراءة فقط</span>
                       )}
                     </td>
                   </tr>
@@ -287,6 +379,8 @@ export default function PlatformRolesPage() {
           </div>
         </div>
       </DataState>
+        </>
+      )}
 
       {/* ── Create / Edit dialog ──────────────────────────────────────── */}
       {editing !== undefined && (

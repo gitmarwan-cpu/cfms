@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { getMe, logoutSession, type AuthUser, type MembershipOrganization } from '../api/authApi';
 import { ORGANIZATION_STORAGE_KEY } from '../api/axiosClient';
 
@@ -11,12 +11,15 @@ interface AuthContextValue {
   organizations: MembershipOrganization[];
   currentOrganization: MembershipOrganization | null;
   currentOrganizationId: number | null;
+  /** Changes whenever the authenticated identity, authorization, or active tenant changes. */
+  protectedContextKey: string;
   isSwitching: boolean;
   /** Switch the active tenant context (session-scoped, membership-validated). */
   switchOrganization: (organizationId: number) => void;
   login: (token: string, user: AuthUser) => void;
-  logout: () => void;
+  logout: () => Promise<void>;
   hasPermission: (permissionCode: string, organizationId?: number, orgUnitId?: number | null) => boolean;
+  hasPermissionAtAnyScope: (permissionCode: string, organizationId?: number) => boolean;
   hasPlatformPermission: (permissionCode: string) => boolean;
   /**
    * Re-fetches /auth/me and re-resolves the active organization through the
@@ -57,6 +60,23 @@ const resolveCurrentOrganizationId = (
   return fallback ? fallback.id : null;
 };
 
+const createProtectedContextKey = (
+  user: AuthUser | null,
+  organizations: MembershipOrganization[],
+  currentOrganizationId: number | null
+): string => {
+  if (!user) return 'anonymous';
+
+  const tenantPermissions = (user.permissions ?? [])
+    .map((permission) => `${permission.code}:${permission.organizationId}:${permission.orgUnitId ?? ''}:${(permission.deniedOrgUnitIds ?? []).join('.')}`)
+    .sort()
+    .join(',');
+  const platformPermissions = [...(user.platformPermissions ?? [])].sort().join(',');
+  const membershipIds = organizations.map((organization) => organization.id).sort((a, b) => a - b).join(',');
+
+  return `${user.id}|${user.isSuperAdmin ? 'SA' : 'STD'}|${currentOrganizationId ?? ''}|${membershipIds}|${tenantPermissions}|${platformPermissions}`;
+};
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [token, setToken] = useState<string | null>(localStorage.getItem('cfms_token'));
@@ -64,8 +84,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [organizations, setOrganizations] = useState<MembershipOrganization[]>([]);
   const [currentOrganizationId, setCurrentOrganizationId] = useState<number | null>(null);
   const [isSwitching, setIsSwitching] = useState(false);
+  const authRequestVersionRef = useRef(0);
 
   const clearLocalAuth = () => {
+    authRequestVersionRef.current += 1;
     localStorage.removeItem('cfms_token');
     sessionStorage.removeItem(ORGANIZATION_STORAGE_KEY);
     setToken(null);
@@ -85,10 +107,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let isMounted = true;
+    const requestVersion = ++authRequestVersionRef.current;
     if (token) {
       getMe()
         .then((userData) => {
-          if (isMounted) {
+          if (isMounted && authRequestVersionRef.current === requestVersion) {
             setUser(userData);
             const memberships = userData.organizations ?? [];
             setOrganizations(memberships);
@@ -97,13 +120,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           }
         })
         .catch(() => {
-          if (isMounted) {
+          if (isMounted && authRequestVersionRef.current === requestVersion) {
             clearLocalAuth();
             setLoading(false);
           }
         });
     } else {
-      setLoading(false);
+      if (authRequestVersionRef.current === requestVersion) setLoading(false);
     }
     return () => {
       isMounted = false;
@@ -111,7 +134,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [token]);
 
   const login = (newToken: string, newUser: AuthUser) => {
+    authRequestVersionRef.current += 1;
     localStorage.setItem('cfms_token', newToken);
+    setLoading(true);
     setToken(newToken);
     setUser(newUser);
   };
@@ -119,7 +144,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const logout = async () => {
     const currentToken = localStorage.getItem('cfms_token');
     try {
-      if (currentToken) await logoutSession();
+      if (currentToken) {
+        await logoutSession();
+      }
     } catch {
       // Local logout must still complete safely if the server is unreachable.
     } finally {
@@ -128,14 +155,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const refreshMe = async () => {
+    const requestVersion = ++authRequestVersionRef.current;
     try {
       const userData = await getMe();
+      if (authRequestVersionRef.current !== requestVersion) return;
       setUser(userData);
       const memberships = userData.organizations ?? [];
       setOrganizations(memberships);
       setCurrentOrganizationId(resolveCurrentOrganizationId(userData, memberships));
     } catch {
-      // Session no longer valid — clear local credentials without retrying logout.
+      if (authRequestVersionRef.current !== requestVersion) return;
+      // Session no longer valid — let the existing unauthorized handler/flow run.
       clearLocalAuth();
     }
   };
@@ -161,16 +191,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       (p) =>
         p.code === permissionCode &&
         p.organizationId === effectiveOrgId &&
-        (orgUnitId === undefined || orgUnitId === null || p.orgUnitId === null || p.orgUnitId === orgUnitId)
+        (orgUnitId === undefined || orgUnitId === null
+          ? p.orgUnitId === null && (p.deniedOrgUnitIds?.length ?? 0) === 0
+          : !p.deniedOrgUnitIds?.includes(orgUnitId) && (p.orgUnitId === null || p.orgUnitId === orgUnitId))
+    );
+  };
+
+  const hasPermissionAtAnyScope = (permissionCode: string, organizationId?: number): boolean => {
+    if (!user || !user.permissions) return false;
+    const effectiveOrgId = organizationId ?? currentOrganizationId;
+    if (effectiveOrgId === null || effectiveOrgId === undefined) return false;
+    return user.permissions.some(
+      (p) => p.code === permissionCode && p.organizationId === effectiveOrgId
     );
   };
 
   const hasPlatformPermission = (permissionCode: string): boolean => {
-    if (!user?.platformPermissions) return false;
+    if (!user || !user.isActive) return false;
+    if (user.isSuperAdmin) return true;
+    if (!user.platformPermissions) return false;
     return user.platformPermissions.includes(permissionCode);
   };
 
   const currentOrganization = organizations.find((org) => org.id === currentOrganizationId) ?? null;
+  const protectedContextKey = useMemo(
+    () => createProtectedContextKey(user, organizations, currentOrganizationId),
+    [currentOrganizationId, organizations, user]
+  );
 
   return (
     <AuthContext.Provider
@@ -182,11 +229,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         organizations,
         currentOrganization,
         currentOrganizationId,
+        protectedContextKey,
         isSwitching,
         switchOrganization,
         login,
         logout,
         hasPermission,
+        hasPermissionAtAnyScope,
         hasPlatformPermission,
         refreshMe,
       }}

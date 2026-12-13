@@ -11,10 +11,11 @@ import prisma from '../prisma/client';
 import { extractClientIp } from '../utils/requestIp';
 const login = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const { email, password } = req.body;
+  const ipAddress = extractClientIp(req);
   const result = await authService.login(email, password, {
     deviceId: typeof req.headers['x-device-id'] === 'string' ? req.headers['x-device-id'] : null,
     userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
-    ipAddress: extractClientIp(req),
+    ipAddress,
   });
   res.status(200).json({ success: true, data: result });
 });
@@ -23,7 +24,7 @@ const logout = catchAsync(async (req: AppRequest, res: AppResponse) => {
   await sessionService.revokeCurrentSession(
     req.sessionId,
     req.user!.id,
-    req.user?.defaultOrganizationId ?? null,
+    req.user?.isSuperAdmin ? null : (req.user?.defaultOrganizationId ?? null),
     extractClientIp(req)
   );
   res.status(200).json({ success: true, message: 'تم تسجيل الخروج بنجاح' });
@@ -32,7 +33,8 @@ const logout = catchAsync(async (req: AppRequest, res: AppResponse) => {
 const register = catchAsync(async (req: AppRequest, res: AppResponse) => {
   // Pass trusted server-side permissions so register() can validate creator node scope.
   const creatorPermissions = req.user?.permissions ?? [];
-  const user = await authService.register(req.organizationId!, req.body, creatorPermissions);
+  const creatorDenials = req.user?.permissionDenials ?? [];
+  const user = await authService.register(req.organizationId!, req.body, creatorPermissions, creatorDenials);
   const userSafe = user;
   res.status(201).json({ success: true, message: 'تم إنشاء المستخدم بنجاح', data: userSafe });
 });
@@ -45,6 +47,7 @@ const me = catchAsync(async (req: AppRequest, res: AppResponse) => {
     success: true,
     data: {
       ...userSafe,
+      isSuperAdmin: Boolean(req.user!.isSuperAdmin),
       roleCodes: req.user!.roleCodes,
       permissions: req.user!.permissions,
       platformRoleCodes: req.user!.platformRoleCodes,
@@ -262,7 +265,6 @@ const disableMfa = catchAsync(async (req: AppRequest, res: AppResponse) => {
   await mfaService.disableTotp(req.user!.id, req.body?.currentPassword ?? '', req.body?.code);
   res.status(200).json({ success: true, message: 'تم تعطيل المصادقة متعددة العوامل' });
 });
-
 
 export {
   login,

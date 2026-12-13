@@ -7,20 +7,25 @@ interface PermissionGateProps {
   permission?: string;
   /** Alternative permissions: access is granted when the user holds at least one of them. */
   anyPermission?: string[];
+  /** Allows node-scoped or partially denied grants when the backend filters scope per record/node. */
+  allowNodeScope?: boolean;
   children: ReactNode;
   title?: string;
 }
 
 /** UX guard only; backend authorization remains authoritative. */
-export default function PermissionGate({ permission, anyPermission = [], children, title }: PermissionGateProps) {
-  const { user, hasPermission, currentOrganizationId } = useAuth();
+export default function PermissionGate({ permission, anyPermission = [], allowNodeScope = false, children, title }: PermissionGateProps) {
+  const { user, hasPermission, hasPermissionAtAnyScope, currentOrganizationId } = useAuth();
   const organizationId = currentOrganizationId ?? user?.defaultOrganizationId ?? null;
 
   if (!user || organizationId === null || organizationId === undefined) return <ForbiddenState title={title} permission={permission} />;
 
+  const check = (code: string) =>
+    allowNodeScope ? hasPermissionAtAnyScope(code, organizationId) : hasPermission(code, organizationId);
+
   const isAuthorized = anyPermission.length > 0
-    ? anyPermission.some((permissionCode) => hasPermission(permissionCode, organizationId))
-    : permission !== undefined && hasPermission(permission, organizationId);
+    ? anyPermission.some(check)
+    : permission !== undefined && check(permission);
 
   if (!isAuthorized) {
     return <ForbiddenState title={title} permission={permission ?? (anyPermission.length > 0 ? anyPermission.join(' / ') : undefined)} />;

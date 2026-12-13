@@ -2,7 +2,7 @@ import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
 import jwt from 'jsonwebtoken';
 import {
-  getEffectivePermissions,
+  getEffectivePermissionProfile,
   getEffectivePlatformPermissions,
   getEffectivePlatformRoleCodes,
   getEffectiveRoleCodes,
@@ -34,6 +34,7 @@ const mapUser = (user: {
   full_name: string;
   email: string;
   is_active: boolean;
+  is_super_admin?: boolean;
   create_date: Date;
   write_date: Date;
   create_uid?: number | null;
@@ -45,6 +46,7 @@ const mapUser = (user: {
   fullName: user.full_name,
   email: user.email,
   isActive: user.is_active,
+  isSuperAdmin: Boolean(user.is_super_admin),
   createDate: user.create_date,
   writeDate: user.write_date,
   createUid: user.create_uid ?? null,
@@ -71,18 +73,18 @@ export const authenticate = async (req: any, res: any, next: (error?: unknown) =
     const userId = Number(payload.sub);
 
     if (!Number.isSafeInteger(userId) || userId <= 0) {
-      throw new ApiError(401, 'الجلسة غير صالحة أو منتهية، الرجاء تسجيل الدخول مجدداً');
+      throw new ApiError(401, INVALID_SESSION_MESSAGE);
     }
-    await runWithRlsContext({ mode: 'auth_user', userId }, () => validateSession(payload.jti, userId));
+    await validateSession(payload.jti, userId);
 
-    const user = Number.isSafeInteger(userId) && userId > 0
-      ? await prisma.users.findUnique({
+    const user = await prisma.users.findUnique({
           where: { id: userId },
           select: {
             id: true,
             full_name: true,
             email: true,
             is_active: true,
+            is_super_admin: true,
             create_date: true,
             write_date: true,
             create_uid: true,
@@ -90,29 +92,31 @@ export const authenticate = async (req: any, res: any, next: (error?: unknown) =
             primary_organization_node_id: true,
             default_organization_id: true,
           },
-        })
-      : null;
+        });
 
     if (!user || !user.is_active) {
       throw new ApiError(401, 'المستخدم غير موجود أو غير مفعّل');
     }
 
-    const [roleCodes, permissions, platformRoleCodes, platformPermissions] = await Promise.all([
-      getEffectiveRoleCodes(user.id),
-      getEffectivePermissions(user.id),
-      getEffectivePlatformRoleCodes(user.id),
-      getEffectivePlatformPermissions(user.id),
-    ]);
+    await runWithRlsContext({ mode: 'auth_user', userId: user.id }, async () => {
+      const [roleCodes, permissionProfile, platformRoleCodes, platformPermissions] = await Promise.all([
+        getEffectiveRoleCodes(user.id),
+        getEffectivePermissionProfile(user.id),
+        getEffectivePlatformRoleCodes(user.id),
+        getEffectivePlatformPermissions(user.id),
+      ]);
 
-    req.sessionId = payload.jti as string;
-    req.user = {
-      ...mapUser(user),
-      roleCodes,
-      permissions,
-      platformRoleCodes,
-      platformPermissions: platformPermissions.map(({ code }) => code),
-    };
-    runWithRlsContext({ mode: 'auth_user', userId: user.id }, () => next());
+      req.sessionId = payload.jti as string;
+      req.user = {
+        ...mapUser(user),
+        roleCodes,
+        permissions: permissionProfile.permissions,
+        permissionDenials: permissionProfile.denials,
+        platformRoleCodes,
+        platformPermissions: platformPermissions.map(({ code }) => code),
+      };
+      next();
+    });
   } catch (error: any) {
     if (error?.name === 'JsonWebTokenError' || error?.name === 'TokenExpiredError') {
       next(new ApiError(401, INVALID_SESSION_MESSAGE));
@@ -130,6 +134,46 @@ export const authorize = (...allowedRoles: string[]) => (req: any, res: any, nex
   next();
 };
 
+const isLegacyParentCoveringChild = (parentCode: string, childCode: string): boolean => {
+  if (parentCode === 'users.manage') {
+    return childCode.startsWith('users.') || childCode === 'roles.assign'
+      || childCode === 'permissions.assign' || childCode.startsWith('sessions.');
+  }
+  if (parentCode === 'roles.manage') return childCode.startsWith('roles.');
+  if (parentCode === 'audit.view') return childCode.startsWith('audit_logs.');
+  return false;
+};
+
+const hasBlockingDenial = (
+  req: any,
+  targetCode: string,
+  orgUnitId: number | null,
+  anyScope: boolean = false
+): boolean =>
+  Boolean(
+    req.user?.permissionDenials?.some((denial: any) => {
+      if (denial.organizationId !== req.organizationId || denial.code !== targetCode) return false;
+      if (denial.orgUnitId === null) return true;
+      if (anyScope) return false;
+      if (orgUnitId === null) return true;
+      return denial.orgUnitId === orgUnitId;
+    })
+  );
+
+const isLegacyFallbackBlockedByChildDenial = (
+  req: any,
+  candidateCode: string,
+  requestedCodes: readonly string[],
+  orgUnitId: number | null,
+  anyScope: boolean = false
+): boolean =>
+  requestedCodes.some(
+    (childCode) =>
+      childCode !== candidateCode
+      && isLegacyParentCoveringChild(candidateCode, childCode)
+      && hasBlockingDenial(req, childCode, orgUnitId, anyScope)
+  );
+
 /**
  * Tenant-scoped permission match: the code must have been granted for the effective
  * organization, and — when a node scope is supplied — either the grant is tenant-wide
@@ -140,11 +184,15 @@ const matchesTenantPermission = (
   permissionCode: string,
   orgUnitId: number | null
 ): boolean =>
-  Boolean(
+  !hasBlockingDenial(req, permissionCode, orgUnitId)
+  && Boolean(
     req.user?.permissions?.some((permission: any) => {
       if (permission.code !== permissionCode) return false;
       if (permission.organizationId !== req.organizationId) return false;
-      if (orgUnitId === null) return true;
+      if (orgUnitId === null) {
+        return permission.orgUnitId === null && (permission.deniedOrgUnitIds?.length ?? 0) === 0;
+      }
+      if (permission.deniedOrgUnitIds?.includes(orgUnitId)) return false;
       return permission.orgUnitId === null || permission.orgUnitId === orgUnitId;
     })
   );
@@ -197,7 +245,8 @@ export const authorizeTenantWideOrNodePermission = (
     permission.organizationId === req.organizationId &&
     (nodeId === null
       ? permission.orgUnitId === null
-      : permission.orgUnitId === null || permission.orgUnitId === nodeId)
+      : !permission.deniedOrgUnitIds?.includes(nodeId)
+        && (permission.orgUnitId === null || permission.orgUnitId === nodeId))
   );
 
   if (!hasPermission) {
@@ -231,10 +280,49 @@ export const authorizeAnyPermission = (...permissionCodes: readonly string[]) =>
     return;
   }
 
-  if (!permissionCodes.some((permissionCode) => matchesTenantPermission(req, permissionCode, null))) {
+  if (
+    !permissionCodes.some(
+      (permissionCode) =>
+        matchesTenantPermission(req, permissionCode, null)
+        && !isLegacyFallbackBlockedByChildDenial(req, permissionCode, permissionCodes, null)
+    )
+  ) {
     next(new ApiError(403, 'لا تملك صلاحية الوصول لهذا المورد ضمن هذه المؤسسة'));
     return;
   }
+  next();
+};
+
+/**
+ * Confirms a tenant permission exists at any organizational-node scope.  Use
+ * this only when the service subsequently resolves the target node from a
+ * trusted record or validates it against the caller's grants.  It avoids
+ * treating a node-scoped grant as a tenant-wide grant at the route layer.
+ */
+export const authorizeAnyPermissionAtAnyScope = (...permissionCodes: readonly string[]) => (
+  req: any,
+  _res: any,
+  next: (error?: unknown) => void
+): void => {
+  if (!req.user) return next(new ApiError(401, 'مطلوب تسجيل الدخول للوصول لهذا المورد'));
+  if (!req.organizationId) return next(new ApiError(500, 'خطأ داخلي: لم يتم تحديد سياق المؤسسة قبل التحقق من الصلاحية'));
+  const allowed = req.user.permissions?.some((permission: any) => {
+    if (!permissionCodes.includes(permission.code) || permission.organizationId !== req.organizationId) {
+      return false;
+    }
+    const grantNodeId = typeof permission.orgUnitId === 'number' ? permission.orgUnitId : null;
+    if (hasBlockingDenial(req, permission.code, grantNodeId, grantNodeId === null)) {
+      return false;
+    }
+    return !isLegacyFallbackBlockedByChildDenial(
+      req,
+      permission.code,
+      permissionCodes,
+      grantNodeId,
+      grantNodeId === null
+    );
+  });
+  if (!allowed) return next(new ApiError(403, 'لا تملك صلاحية الوصول لهذا المورد ضمن هذه المؤسسة'));
   next();
 };
 
@@ -247,11 +335,16 @@ export const authorizeAnyPermission = (...permissionCodes: readonly string[]) =>
 export const authorizePermissionForBodyValue = (
   field: string,
   values: readonly string[],
-  permissionCode: string
+  permissionCode: string,
+  allowNodeScope: boolean = false
 ) => (req: any, res: any, next: (error?: unknown) => void): void => {
   const rawValue = req.body?.[field];
   if (typeof rawValue !== 'string' || !values.includes(rawValue)) {
     next();
+    return;
+  }
+  if (allowNodeScope) {
+    authorizeAnyPermissionAtAnyScope(permissionCode)(req, res, next);
     return;
   }
   authorizePermission(permissionCode)(req, res, next);
@@ -262,7 +355,8 @@ export const authorizePermissionForBodyValue = (
  * consult tenant membership, tenant roles, or tenant permissions.
  */
 const hasPlatformPermission = (req: any, permissionCodes: string[]): boolean =>
-  permissionCodes.some((permissionCode) => req.user?.platformPermissions?.includes(permissionCode));
+  (req.user?.isActive !== false && req.user?.isSuperAdmin === true)
+  || permissionCodes.some((permissionCode) => req.user?.platformPermissions?.includes(permissionCode));
 
 export const authorizePlatformPermission = (permissionCode: string) => (
   req: any,
@@ -277,7 +371,7 @@ export const authorizePlatformPermission = (permissionCode: string) => (
     next(new ApiError(403, 'لا تملك صلاحية إدارة المنصة'));
     return;
   }
-  next();
+  runWithRlsContext({ mode: 'platform_admin' }, () => next());
 };
 
 export const authorizeAnyPlatformPermission = (...permissionCodes: string[]) => (
@@ -293,5 +387,25 @@ export const authorizeAnyPlatformPermission = (...permissionCodes: string[]) => 
     next(new ApiError(403, 'لا تملك صلاحية إدارة المنصة'));
     return;
   }
-  next();
+  runWithRlsContext({ mode: 'platform_admin' }, () => next());
+};
+
+export const authorizeSuperAdmin = (
+  req: any,
+  _res: any,
+  next: (error?: unknown) => void
+): void => {
+  if (!req.user) {
+    next(new ApiError(401, 'مطلوب تسجيل الدخول للوصول لهذا المورد'));
+    return;
+  }
+  if (req.user.isActive === false || req.user.isSuperAdmin !== true) {
+    next(
+      new ApiError(403, 'هذه العملية محصورة بالمدير الأعلى النشط للمنصة', {
+        code: 'PROTECTED_SUPER_ADMIN_REQUIRED',
+      })
+    );
+    return;
+  }
+  runWithRlsContext({ mode: 'platform_admin' }, () => next());
 };

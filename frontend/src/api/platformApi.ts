@@ -634,6 +634,139 @@ export const updatePlatformRole = (id: number, input: UpdatePlatformRoleInput): 
 export const fetchPlatformPermissions = (): Promise<PlatformPermission[]> =>
   unwrap<PlatformPermission[]>(axiosClient.get('/platform/roles/permissions'));
 
+export interface PlatformApprovalRequest {
+  id: number;
+  action: string;
+  organizationId: number | null;
+  entityType: string;
+  entityId: number | null;
+  payloadSnapshot?: Record<string, unknown> | null;
+  reason: string | null;
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled' | 'expired' | 'executed';
+  expiresAt: string;
+  resolvedAt: string | null;
+  executedAt: string | null;
+  createdAt: string;
+  requestedByUserId: number;
+  approvedByUserId: number | null;
+  rejectedByUserId: number | null;
+  requester: PlatformAuditLogActor | null;
+  approver: PlatformAuditLogActor | null;
+  rejecter: PlatformAuditLogActor | null;
+}
+
+export interface CreatePlatformApprovalInput {
+  action:
+    | 'tenant.archive'
+    | 'tenant.delete'
+    | 'super_admin.status_change'
+    | 'platform_user.role_change'
+    | 'platform_role.update'
+    | 'tenant.data_export'
+    | 'role_template.update';
+  organizationId?: number | null;
+  entityType: string;
+  entityId?: number | null;
+  payload: unknown;
+  reason?: string | null;
+  ttlHours?: number;
+}
+
+export const createPlatformApproval = (input: CreatePlatformApprovalInput): Promise<PlatformApprovalRequest> =>
+  unwrap<PlatformApprovalRequest>(axiosClient.post('/platform/approvals', input));
+
+
+// ── WP-04C: Standard Tenant Role Templates ────────────────────────────────────
+
+export type RoleTemplateCategory = 'governance' | 'operations' | 'supervision' | 'oversight' | 'reporting' | 'general';
+export type RoleTemplateStatus = 'draft' | 'published' | 'archived';
+export type RoleTemplateUpdatePolicy = 'manual_opt_in' | 'auto_sync_new_tenants' | 'sync_system_role';
+export type RoleTemplateRecommendedScope = 'all' | 'department' | 'assigned';
+
+export interface RoleTemplateVersionSnapshot {
+  version: number;
+  publishedAt: string;
+  publishedByUserId: number | null;
+  permissionCodes: string[];
+  changeNote: string | null;
+}
+
+export interface StandardTenantRoleTemplate {
+  key: string;
+  nameAr: string;
+  nameEn: string | null;
+  description: string | null;
+  category: RoleTemplateCategory;
+  recommendedScope: RoleTemplateRecommendedScope;
+  permissionCodes: string[];
+  permissionIds: number[];
+  permissions: Array<{ id: number; code: string; module: string; descriptionAr: string | null }>;
+  version: number;
+  status: RoleTemplateStatus;
+  updatePolicy: RoleTemplateUpdatePolicy;
+  publishedScope: 'all_tenants' | 'selected_tenants';
+  targetOrganizationIds: number[];
+  isBuiltIn: boolean;
+  syncedGlobalRoleId: number | null;
+  publishedAt: string | null;
+  publishedByUserId: number | null;
+  updatedAt: string;
+  updatedByUserId: number | null;
+  versionHistory: RoleTemplateVersionSnapshot[];
+}
+
+export interface PlatformRoleTemplatesCatalogResponse {
+  templates: StandardTenantRoleTemplate[];
+  tenants: Array<{
+    id: number;
+    legalName: string;
+    slug: string;
+    lifecycleStatus: PlatformTenantLifecycleStatus;
+  }>;
+}
+
+export interface TenantRoleTemplateInput {
+  key?: string;
+  nameAr: string;
+  nameEn?: string | null;
+  description?: string | null;
+  category: RoleTemplateCategory;
+  recommendedScope: RoleTemplateRecommendedScope;
+  permissionIds: number[];
+  updatePolicy: RoleTemplateUpdatePolicy;
+  changeNote?: string | null;
+}
+
+export const fetchPlatformRoleTemplates = (): Promise<PlatformRoleTemplatesCatalogResponse> =>
+  unwrap<PlatformRoleTemplatesCatalogResponse>(axiosClient.get('/platform/role-templates'));
+
+export const fetchPlatformTenantPermissions = (): Promise<PlatformPermission[]> =>
+  unwrap<PlatformPermission[]>(axiosClient.get('/platform/role-templates/tenant-permissions'));
+
+export const createPlatformRoleTemplate = (input: TenantRoleTemplateInput): Promise<StandardTenantRoleTemplate> =>
+  unwrap<StandardTenantRoleTemplate>(axiosClient.post('/platform/role-templates', input));
+
+export const updatePlatformRoleTemplate = (
+  key: string,
+  input: TenantRoleTemplateInput & { approvalRequestId?: number }
+): Promise<StandardTenantRoleTemplate> =>
+  unwrap<StandardTenantRoleTemplate>(axiosClient.put(`/platform/role-templates/${encodeURIComponent(key)}`, input));
+
+export const publishPlatformRoleTemplate = (
+  key: string,
+  input: {
+    publishedScope: 'all_tenants' | 'selected_tenants';
+    targetOrganizationIds?: number[];
+    syncGlobalRole?: boolean;
+    changeNote?: string | null;
+  }
+): Promise<StandardTenantRoleTemplate> =>
+  unwrap<StandardTenantRoleTemplate>(axiosClient.post(`/platform/role-templates/${encodeURIComponent(key)}/publish`, input));
+
+export const archivePlatformRoleTemplate = (key: string): Promise<StandardTenantRoleTemplate> =>
+  unwrap<StandardTenantRoleTemplate>(axiosClient.post(`/platform/role-templates/${encodeURIComponent(key)}/archive`));
+
+
 // ── Self-Service MFA ──────────────────────────────────────────────────────────
 
 export interface MfaStatus {

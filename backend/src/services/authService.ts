@@ -4,10 +4,12 @@ import { Prisma } from '@prisma/client';
 import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
 import { getEffectivePlatformPermissions, getEffectivePlatformRoleCodes, getEffectiveRoleCodes } from './rbacService';
+import { canDelegateTenantPermission, type PermissionDenial } from './rbacService';
 import { recordAuditEvent } from './auditService';
 import { validatePasswordPolicy } from '../validations/passwordPolicy';
 import { getValidatedJwtSecret } from '../middlewares/auth';
 import { createSession, SESSION_TTL_MS, type SessionContext } from './sessionService';
+import { lockTenantOrganization } from './membershipService';
 import { runWithRlsContext } from '../utils/rlsContext';
 
 export interface RegisterPayload {
@@ -28,6 +30,7 @@ export interface UserResponse {
   fullName: string;
   email: string;
   isActive: boolean;
+  isSuperAdmin: boolean;
   createDate: Date;
   writeDate: Date;
   createUid: number | null;
@@ -44,6 +47,7 @@ const USER_WITH_PASSWORD_SELECT = {
   email: true,
   password_hash: true,
   is_active: true,
+  is_super_admin: true,
   create_date: true,
   write_date: true,
   create_uid: true,
@@ -57,6 +61,7 @@ const USER_SAFE_SELECT = {
   full_name: true,
   email: true,
   is_active: true,
+  is_super_admin: true,
   create_date: true,
   write_date: true,
   create_uid: true,
@@ -78,6 +83,7 @@ const mapUser = (user: any): UserResponse => ({
   fullName: user.full_name,
   email: user.email,
   isActive: user.is_active,
+  isSuperAdmin: Boolean(user.is_super_admin),
   createDate: user.create_date,
   writeDate: user.write_date,
   createUid: user.create_uid ?? null,
@@ -88,18 +94,58 @@ const mapUser = (user: any): UserResponse => ({
   defaultOrganizationId: user.default_organization_id,
 });
 
-const recordSuccessfulLoginEvent = async (user: { id: number; default_organization_id: number | null }): Promise<void> => {
+const recordSuccessfulLoginEvent = async (
+  user: {
+    id: number;
+    default_organization_id: number | null;
+    is_super_admin?: boolean;
+  },
+  sessionContext: SessionContext = {}
+): Promise<void> => {
   try {
+    const isSuperAdmin = Boolean(user.is_super_admin);
     await recordAuditEvent(prisma, {
-      organizationId: user.default_organization_id,
+      organizationId: isSuperAdmin ? null : user.default_organization_id,
       actorUserId: user.id,
       action: 'auth.login.succeeded',
       entityType: 'user',
       entityId: user.id,
-      metadata: { result: 'success' },
+      ipAddress: sessionContext.ipAddress ?? null,
+      metadata: isSuperAdmin ? { result: 'success', source: 'platform' } : { result: 'success' },
     });
   } catch {
     // Authentication must not fail because an audit write is temporarily unavailable.
+  }
+};
+
+const recordFailedLoginEvent = async (
+  user: {
+    id: number;
+    is_active: boolean;
+    default_organization_id: number | null;
+    is_super_admin?: boolean;
+  } | null,
+  reason: 'unknown_account' | 'inactive_account' | 'invalid_credentials',
+  sessionContext: SessionContext = {}
+): Promise<void> => {
+  try {
+    const isSuperAdmin = Boolean(user?.is_super_admin);
+    const organizationId = user && !isSuperAdmin ? user.default_organization_id : null;
+    await recordAuditEvent(prisma, {
+      organizationId,
+      actorUserId: null,
+      action: 'auth.login.failed',
+      entityType: user ? 'user' : 'auth',
+      entityId: user ? user.id : null,
+      ipAddress: sessionContext.ipAddress ?? null,
+      metadata: {
+        result: 'failure',
+        reason,
+        ...(organizationId === null ? { source: 'platform' } : {}),
+      },
+    });
+  } catch {
+    // Failed-login audit failure must never alter the generic 401 response or leak existence.
   }
 };
 
@@ -114,29 +160,52 @@ export const generateToken = async (user: { id: number }, sessionContext: Sessio
 
 export const login = async (email: string, password: string, sessionContext: SessionContext = {}) => {
   const user = await prisma.users.findUnique({ where: { email }, select: USER_WITH_PASSWORD_SELECT });
-  if (!user || !user.is_active) throw new ApiError(401, 'البريد الإلكتروني أو كلمة المرور غير صحيحة');
+  if (!user) {
+    await runWithRlsContext({ mode: 'auth_anonymous' }, () =>
+      recordFailedLoginEvent(null, 'unknown_account', sessionContext)
+    );
+    throw new ApiError(401, 'البريد الإلكتروني أو كلمة المرور غير صحيحة');
+  }
+  if (!user.is_active) {
+    await runWithRlsContext({ mode: 'auth_user', userId: user.id }, () =>
+      recordFailedLoginEvent(user, 'inactive_account', sessionContext)
+    );
+    throw new ApiError(401, 'البريد الإلكتروني أو كلمة المرور غير صحيحة');
+  }
 
   const isMatch = await bcrypt.compare(password, user.password_hash);
-  if (!isMatch) throw new ApiError(401, 'البريد الإلكتروني أو كلمة المرور غير صحيحة');
+  if (!isMatch) {
+    await runWithRlsContext({ mode: 'auth_user', userId: user.id }, () =>
+      recordFailedLoginEvent(user, 'invalid_credentials', sessionContext)
+    );
+    throw new ApiError(401, 'البريد الإلكتروني أو كلمة المرور غير صحيحة');
+  }
 
-  const token = await runWithRlsContext({ mode: 'auth_user', userId: user.id }, () =>
-    generateToken(user, sessionContext)
-  );
-  const [roleCodes, platformRoleCodes, platformPermissions] = await Promise.all([
-    getEffectiveRoleCodes(user.id),
-    getEffectivePlatformRoleCodes(user.id),
-    getEffectivePlatformPermissions(user.id),
-  ]);
-  await recordSuccessfulLoginEvent({ id: user.id, default_organization_id: user.default_organization_id });
-  return {
-    token,
-    user: {
-      ...mapUser(user),
-      roleCodes,
-      platformRoleCodes,
-      platformPermissions: platformPermissions.map(({ code }) => code),
-    },
-  };
+  return runWithRlsContext({ mode: 'auth_user', userId: user.id }, async () => {
+    const token = await generateToken(user, sessionContext);
+    const [roleCodes, platformRoleCodes, platformPermissions] = await Promise.all([
+      getEffectiveRoleCodes(user.id),
+      getEffectivePlatformRoleCodes(user.id),
+      getEffectivePlatformPermissions(user.id),
+    ]);
+    await recordSuccessfulLoginEvent(
+      {
+        id: user.id,
+        default_organization_id: user.default_organization_id,
+        is_super_admin: Boolean((user as any).is_super_admin),
+      },
+      sessionContext
+    );
+    return {
+      token,
+      user: {
+        ...mapUser(user),
+        roleCodes,
+        platformRoleCodes,
+        platformPermissions: platformPermissions.map(({ code }) => code),
+      },
+    };
+  });
 };
 
 /**
@@ -150,22 +219,44 @@ export const login = async (email: string, password: string, sessionContext: Ses
  * Never relies on client-supplied data — uses only trusted `req.user.permissions`.
  */
 export const resolveCreatorAuthorizedNodeIds = (
-  creatorPermissions: ReadonlyArray<{ code: string; organizationId: number; orgUnitId: number | null }>,
-  tenantOrganizationId: number
+  creatorPermissions: ReadonlyArray<{ code: string; organizationId: number; orgUnitId: number | null; deniedOrgUnitIds?: number[] }>,
+  tenantOrganizationId: number,
+  creatorDenials: readonly PermissionDenial[] = []
 ): 'all' | number[] => {
-  const entries = creatorPermissions
-    .filter((p) => p.code === 'users.manage' && p.organizationId === tenantOrganizationId)
-    .map((p) => p.orgUnitId);
+  if (canDelegateTenantPermission(creatorPermissions, tenantOrganizationId, 'users.create', null, creatorDenials)) {
+    return 'all';
+  }
+  const nodeIds = creatorPermissions
+    .filter((p) => (p.code === 'users.create' || p.code === 'users.manage') && p.organizationId === tenantOrganizationId)
+    .map((p) => p.orgUnitId)
+    .filter((id): id is number => id !== null && canDelegateTenantPermission(creatorPermissions, tenantOrganizationId, 'users.create', id, creatorDenials));
+  return [...new Set(nodeIds)];
+};
 
-  if (entries.length === 0) return [];
-  if (entries.includes(null)) return 'all';
-  return entries.filter((id): id is number => id !== null);
+const assertRoleCanBeDelegated = (
+  creatorPermissions: ReadonlyArray<{ code: string; organizationId: number; orgUnitId: number | null; deniedOrgUnitIds?: number[] }>,
+  organizationId: number,
+  nodeIds: number[],
+  rolePermissions: Array<{ permissions: { code: string } }>,
+  creatorDenials: readonly PermissionDenial[] = []
+): void => {
+  const targetScopes = nodeIds.length ? nodeIds : [null];
+  for (const targetScope of targetScopes) {
+    if (!canDelegateTenantPermission(creatorPermissions, organizationId, 'users.create', targetScope, creatorDenials)) {
+      throw new ApiError(403, 'لا تملك صلاحية إنشاء مستخدم ضمن هذا النطاق');
+    }
+    for (const { permissions } of rolePermissions) {
+      const canDelegate = canDelegateTenantPermission(creatorPermissions, organizationId, permissions.code, targetScope, creatorDenials);
+      if (!canDelegate) throw new ApiError(403, 'لا يمكنك إنشاء مستخدم بدور يتضمن صلاحيات لا تملكها ضمن هذا النطاق');
+    }
+  }
 };
 
 export const register = async (
   organizationId: string | number,
   payload: RegisterPayload,
-  creatorPermissions: ReadonlyArray<{ code: string; organizationId: number; orgUnitId: number | null }> = []
+  creatorPermissions: ReadonlyArray<{ code: string; organizationId: number; orgUnitId: number | null; deniedOrgUnitIds?: number[] }> = [],
+  creatorDenials: readonly PermissionDenial[] = []
 ): Promise<UserResponse> => {
   const parsedOrganizationId = toSafeInteger(organizationId);
   if (parsedOrganizationId === null) throw new ApiError(400, 'المؤسسة غير موجودة');
@@ -212,28 +303,9 @@ export const register = async (
   }
 
   if (uniqueNodeIds.length > 0) {
-    // Determine creator's authorized scope — server-side, never from browser
-    const authorizedScope = resolveCreatorAuthorizedNodeIds(creatorPermissions, parsedOrganizationId);
-
-    // Validate each submitted node against creator scope and tenant membership
     for (const nodeId of uniqueNodeIds) {
-      // Creator scope check
-      if (authorizedScope !== 'all' && !authorizedScope.includes(nodeId)) {
+      if (!canDelegateTenantPermission(creatorPermissions, parsedOrganizationId, 'users.create', nodeId, creatorDenials)) {
         throw new ApiError(403, `الوحدة التنظيمية ${nodeId} خارج نطاق صلاحياتك`);
-      }
-
-      // Tenant membership + existence check (server-side, not browser-supplied)
-      const node = await prisma.organizations.findFirst({
-        where: {
-          id: nodeId,
-          is_active: true,
-          deleted_at: null,
-          OR: [{ id: parsedOrganizationId }, { root_organization_id: parsedOrganizationId }],
-        },
-        select: { id: true },
-      });
-      if (!node) {
-        throw new ApiError(404, `الوحدة التنظيمية ${nodeId} غير موجودة أو غير مفعّلة ضمن مؤسستك`);
       }
     }
   }
@@ -242,6 +314,26 @@ export const register = async (
 
   try {
     const user = await prisma.$transaction(async (tx) => {
+      await lockTenantOrganization(tx, parsedOrganizationId);
+
+      if (uniqueNodeIds.length > 0) {
+        // Re-verify active node membership inside the tenant-locked transaction to prevent TOCTOU.
+        for (const nodeId of uniqueNodeIds) {
+          const node = await tx.organizations.findFirst({
+            where: {
+              id: nodeId,
+              is_active: true,
+              deleted_at: null,
+              OR: [{ id: parsedOrganizationId }, { root_organization_id: parsedOrganizationId }],
+            },
+            select: { id: true },
+          });
+          if (!node) {
+            throw new ApiError(404, `الوحدة التنظيمية ${nodeId} غير موجودة أو غير مفعّلة ضمن مؤسستك`);
+          }
+        }
+      }
+
       const existing = await tx.users.findUnique({ where: { email: payload.email }, select: { id: true } });
       if (existing) throw new ApiError(409, 'البريد الإلكتروني مستخدم بالفعل');
 
@@ -252,9 +344,10 @@ export const register = async (
           scope: 'tenant',
           OR: [{ organization_id: null }, { organization_id: parsedOrganizationId }],
         },
-        select: { id: true },
+        select: { id: true, role_permissions: { select: { permissions: { select: { code: true } } } } },
       });
       if (!role) throw new ApiError(400, 'الدور المحدد غير موجود أو غير مفعّل ضمن مؤسستك');
+      assertRoleCanBeDelegated(creatorPermissions, parsedOrganizationId, uniqueNodeIds, role.role_permissions, creatorDenials);
 
       const now = new Date();
       const createdUser = await tx.users.create({
@@ -365,136 +458,4 @@ export const getMyOrganizations = async (userId: number): Promise<MembershipOrga
     slug: membership.organizations.slug,
     isPrimary: membership.is_primary,
   }));
-};
-
-// ─── Password Lifecycle (Phase 3) ─────────────────────────────────────────────
-
-/** Audit org: the session tenant when available, else the user's default org
- * (mirrors the recordSuccessfulLoginEvent precedence). */
-const resolveAuditOrganizationId = (user: {
-  organizationId?: number | null;
-  default_organization_id: number | null;
-}): number | null =>
-  typeof user.organizationId === 'number' ? user.organizationId : user.default_organization_id;
-
-/**
- * Self-service password change (POST /auth/change-password).
- *
- * Account-level operation — NOT tenant-scoped (authenticate only). The audit
- * event uses the caller's organization context when available, otherwise their
- * default organization, mirroring recordSuccessfulLoginEvent.
- *
- * The shared password policy (passwordPolicy.ts) is enforced — the exact same
- * rule set as registration. The generic auth-failure message is used for both
- * "account not found" and "wrong current password" so the endpoint never
- * reveals whether an account exists. No password material is ever logged,
- * returned, or placed in audit metadata.
- */
-export const changeUserPassword = async (
-  actorUserId: number | null | undefined,
-  currentPassword: unknown,
-  newPassword: unknown
-): Promise<void> => {
-  const parsedUserId = toSafeInteger(actorUserId ?? null);
-  if (parsedUserId === null) throw new ApiError(401, 'البريد الإلكتروني أو كلمة المرور غير صحيحة');
-
-  if (typeof currentPassword !== 'string' || currentPassword.length === 0) {
-    throw new ApiError(422, 'كلمة المرور الحالية مطلوبة');
-  }
-
-  const user = await prisma.users.findUnique({
-    where: { id: parsedUserId },
-    select: { id: true, password_hash: true, is_active: true, default_organization_id: true },
-  });
-  if (!user || !user.is_active) throw new ApiError(401, 'البريد الإلكتروني أو كلمة المرور غير صحيحة');
-
-  const currentPasswordMatches = await bcrypt.compare(currentPassword, user.password_hash);
-  if (!currentPasswordMatches) throw new ApiError(401, 'البريد الإلكتروني أو كلمة المرور غير صحيحة');
-
-  if (typeof newPassword !== 'string' || newPassword.length === 0) {
-    throw new ApiError(422, 'كلمة المرور الجديدة مطلوبة');
-  }
-
-  validatePasswordPolicy(newPassword);
-  const newPasswordHash = await bcrypt.hash(newPassword, 10);
-
-  const organizationId = resolveAuditOrganizationId(user);
-  await prisma.$transaction(async (tx) => {
-    await tx.users.update({
-      where: { id: parsedUserId },
-      data: { password_hash: newPasswordHash, write_date: new Date() },
-    });
-    await recordAuditEvent(tx, {
-      organizationId,
-      actorUserId: parsedUserId,
-      action: 'user.password_changed',
-      entityType: 'user',
-      entityId: parsedUserId,
-      metadata: { method: 'self' },
-    });
-  });
-};
-
-/**
- * Admin-issued password reset (POST /users/:userId/reset-password).
- *
- * NOTE (accepted for Phase 3): resetting a password does NOT invalidate the
- * target user's existing sessions — JWTs are stateless with an 8-hour expiry
- * window, so previously-issued tokens keep working until they expire. No
- * token_version column or session-invalidation flow was approved for this
- * phase; do not mistake this for an oversight.
- */
-export const adminResetUserPassword = async (
-  organizationId: number | null | undefined,
-  actorUserId: number | null | undefined,
-  targetUserId: unknown,
-  newPassword: unknown
-): Promise<void> => {
-  const parsedOrganizationId = toSafeInteger(organizationId ?? null);
-  if (parsedOrganizationId === null) throw new ApiError(400, 'المؤسسة غير موجودة');
-
-  const parsedTargetUserId = toSafeInteger(
-    typeof targetUserId === 'number' ? targetUserId : String(targetUserId ?? '')
-  );
-  if (parsedTargetUserId === null) throw new ApiError(400, 'معرّف المستخدم غير صالح');
-
-  // The target must hold an ACTIVE membership in the CALLER's organization —
-  // 404 (never 403) so the existence of the user in another tenant is not leaked.
-  const membership = await prisma.user_organizations.findFirst({
-    where: {
-      user_id: parsedTargetUserId,
-      organization_id: parsedOrganizationId,
-      is_active: true,
-    },
-    select: { id: true },
-  });
-  if (!membership) throw new ApiError(404, 'المستخدم غير موجود');
-
-  const targetUser = await prisma.users.findUnique({
-    where: { id: parsedTargetUserId },
-    select: { id: true },
-  });
-  if (!targetUser) throw new ApiError(404, 'المستخدم غير موجود');
-
-  if (typeof newPassword !== 'string' || newPassword.length === 0) {
-    throw new ApiError(422, 'كلمة المرور الجديدة مطلوبة');
-  }
-
-  validatePasswordPolicy(newPassword);
-  const newPasswordHash = await bcrypt.hash(newPassword, 10);
-
-  await prisma.$transaction(async (tx) => {
-    await tx.users.update({
-      where: { id: parsedTargetUserId },
-      data: { password_hash: newPasswordHash, write_date: new Date() },
-    });
-    await recordAuditEvent(tx, {
-      organizationId: parsedOrganizationId,
-      actorUserId: actorUserId ?? null,
-      action: 'user.password_reset',
-      entityType: 'user',
-      entityId: parsedTargetUserId,
-      metadata: { method: 'admin', byUserId: actorUserId ?? null },
-    });
-  });
 };

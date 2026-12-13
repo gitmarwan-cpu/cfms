@@ -1,7 +1,17 @@
 import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
-import { recordAuditEvent } from './auditService';
-import { countActiveAdmins } from './membershipService';
+import { recordAuditEvent, withAuditOrigin, type AuditOriginContext } from './auditService';
+import { countActiveAdmins, lockTenantOrganization } from './membershipService';
+import { revokeAllSessionsForUser } from './sessionService';
+import type { EffectivePermission, PermissionDenial } from './rbacService';
+import { canDelegateTenantPermission } from './rbacService';
+import {
+  assertNotSuperAdminForTenantOperation,
+  extractErrorCode,
+  lockSuperAdminInvariant,
+  lockTargetUserRow,
+  recordBlockedSuperAdminAuditEvent,
+} from './superAdminInvariant';
 
 export type OrganizationId = string | number;
 export type UserId = string | number;
@@ -17,7 +27,10 @@ const toSafeInteger = (value: string | number): number | null => {
 
 const optionalId = (value: string | number | null | undefined): number | null => {
   if (value === undefined || value === null || value === '') return null;
-  return toSafeInteger(value);
+  if (typeof value === 'boolean') throw new ApiError(400, 'معرّف العقدة التنظيمية غير صالح');
+  const parsed = toSafeInteger(value);
+  if (parsed === null) throw new ApiError(400, 'معرّف العقدة التنظيمية غير صالح');
+  return parsed;
 };
 
 const USER_ROLE_SELECT = {
@@ -62,6 +75,23 @@ const mapUserRole = (entry: any) => ({
     : null,
 });
 
+const assertRoleDelegation = (
+  actorPermissions: readonly EffectivePermission[] | undefined,
+  organizationId: number,
+  targetNodeId: number | null,
+  rolePermissions: Array<{ code: string }>,
+  actorDenials: readonly PermissionDenial[] = []
+): void => {
+  if (!actorPermissions || !canDelegateTenantPermission(actorPermissions, organizationId, 'roles.assign', targetNodeId, actorDenials)) {
+    throw new ApiError(403, 'لا تملك صلاحية إسناد أو إلغاء الأدوار ضمن هذا النطاق');
+  }
+  for (const rolePermission of rolePermissions) {
+    if (!canDelegateTenantPermission(actorPermissions, organizationId, rolePermission.code, targetNodeId, actorDenials)) {
+      throw new ApiError(403, 'لا يمكنك إسناد أو إلغاء دور يتضمن صلاحيات لا تملكها ضمن هذا النطاق');
+    }
+  }
+};
+
 export const listUserRoles = async (organizationId: OrganizationId, userId: UserId) => {
   const parsedOrganizationId = toSafeInteger(organizationId);
   const parsedUserId = toSafeInteger(userId);
@@ -80,64 +110,82 @@ export const listUserRoles = async (organizationId: OrganizationId, userId: User
 export const assignRole = async (
   organizationId: OrganizationId,
   payload: { userId: UserId; roleId: RoleId; organizationNodeId?: string | number | null },
-  authUserId?: number | null
+  authUserId?: number | null,
+  auditContext?: AuditOriginContext,
+  actorPermissions?: readonly EffectivePermission[],
+  actorDenials: readonly PermissionDenial[] = []
 ) => {
   const parsedOrganizationId = toSafeInteger(organizationId);
   const parsedUserId = toSafeInteger(payload.userId);
   const parsedRoleId = toSafeInteger(payload.roleId);
   const parsedOrganizationNodeId = optionalId(payload.organizationNodeId);
-  const [user, role] = parsedUserId && parsedRoleId
-    ? await Promise.all([
-        prisma.users.findUnique({ where: { id: parsedUserId }, select: { id: true } }),
-        prisma.roles.findFirst({
+  if (!parsedOrganizationId || !parsedUserId || !parsedRoleId) {
+    throw new ApiError(400, 'معرّف المستخدم أو الدور غير صالح');
+  }
+  if (authUserId === parsedUserId && auditContext?.origin !== 'platform') {
+    throw new ApiError(403, 'لا يمكنك إسناد دور لنفسك');
+  }
+
+  const now = new Date();
+  // Create + role/membership/delegation validation + audit must succeed or fail together inside Level 1 -> Level 2 -> Level 3 locks (anti-TOCTOU).
+  try {
+    const created = await prisma.$transaction(async (tx) => {
+      await lockSuperAdminInvariant(tx);
+      await lockTenantOrganization(tx, parsedOrganizationId);
+      await assertNotSuperAdminForTenantOperation(tx, parsedUserId, {
+        code: 'SUPER_ADMIN_TENANT_FORBIDDEN',
+        message: 'لا يمكن إسناد دور مستأجر لحساب المدير الأعلى للمنصة',
+      });
+
+      const role = await tx.roles.findFirst({
+        where: {
+          id: parsedRoleId,
+          scope: 'tenant',
+          OR: [{ organization_id: null }, { organization_id: parsedOrganizationId }],
+        },
+        select: { id: true, code: true, is_active: true, scope: true, role_permissions: { select: { permissions: { select: { code: true } } } } },
+      });
+      if (!role || !role.is_active) throw new ApiError(404, 'الدور غير موجود أو غير مفعّل ضمن مؤسستك');
+
+      if (auditContext?.origin !== 'platform') {
+        assertRoleDelegation(actorPermissions, parsedOrganizationId, parsedOrganizationNodeId, role.role_permissions.map(({ permissions }) => permissions), actorDenials);
+      }
+
+      const membership = await tx.user_organizations.findFirst({
+        where: { user_id: parsedUserId, organization_id: parsedOrganizationId, is_active: true },
+        select: { id: true },
+      });
+      if (!membership) throw new ApiError(400, 'لا يمكن إسناد دور لمستخدم غير عضو في هذه المؤسسة؛ أضفه كعضو أولاً');
+
+      if (parsedOrganizationNodeId !== null) {
+        const node = await tx.organizations.findFirst({
           where: {
-            id: parsedRoleId,
-            scope: 'tenant',
-            OR: [{ organization_id: null }, { organization_id: parsedOrganizationId as number }],
+            id: parsedOrganizationNodeId,
+            is_active: true,
+            deleted_at: null,
+            OR: [{ id: parsedOrganizationId }, { root_organization_id: parsedOrganizationId }],
           },
-          select: { id: true, code: true, is_active: true, scope: true },
-        }),
-      ])
-    : [null, null];
-  if (!user) throw new ApiError(404, 'المستخدم غير موجود');
-  if (!role || !role.is_active) throw new ApiError(404, 'الدور غير موجود أو غير مفعّل ضمن مؤسستك');
+          select: { id: true },
+        });
+        if (!node) throw new ApiError(404, 'الوحدة التنظيمية غير موجودة أو غير مفعّلة ضمن مؤسستك');
+      }
 
-  const membership = await prisma.user_organizations.findFirst({
-    where: { user_id: parsedUserId as number, organization_id: parsedOrganizationId as number, is_active: true },
-  });
-  if (!membership) throw new ApiError(400, 'لا يمكن إسناد دور لمستخدم غير عضو في هذه المؤسسة؛ أضفه كعضو أولاً');
-
-  if (payload.organizationNodeId) {
-    const node = await prisma.organizations.findFirst({
+      const existing = await tx.user_roles.findFirst({
       where: {
-        id: parsedOrganizationNodeId as number,
-        is_active: true,
-        deleted_at: null,
-        OR: [{ id: parsedOrganizationId as number }, { root_organization_id: parsedOrganizationId as number }],
+        user_id: parsedUserId,
+        role_id: parsedRoleId,
+        organization_id: parsedOrganizationId,
+        organization_node_id: parsedOrganizationNodeId,
       },
       select: { id: true },
     });
-    if (!node) throw new ApiError(404, 'الوحدة التنظيمية غير موجودة أو غير مفعّلة ضمن مؤسستك');
-  }
+    if (existing) throw new ApiError(409, 'هذا التعيين موجود بالفعل');
 
-  const existing = await prisma.user_roles.findFirst({
-    where: {
-      user_id: parsedUserId as number,
-      role_id: parsedRoleId as number,
-      organization_id: parsedOrganizationId as number,
-      organization_node_id: parsedOrganizationNodeId,
-    },
-  });
-  if (existing) throw new ApiError(409, 'هذا التعيين موجود بالفعل');
-
-  const now = new Date();
-  // Create + audit must succeed or fail together (Phase 3 atomicity contract).
-  const created = await prisma.$transaction(async (tx) => {
     const createdRow = await tx.user_roles.create({
       data: {
-        user_id: parsedUserId as number,
-        role_id: parsedRoleId as number,
-        organization_id: parsedOrganizationId as number,
+        user_id: parsedUserId,
+        role_id: parsedRoleId,
+        organization_id: parsedOrganizationId,
         organization_node_id: parsedOrganizationNodeId,
         create_date: now,
         write_date: now,
@@ -148,22 +196,37 @@ export const assignRole = async (
     });
 
     await recordAuditEvent(tx, {
-      organizationId: parsedOrganizationId as number,
+      organizationId: parsedOrganizationId,
       actorUserId: authUserId ?? null,
       action: 'user_role.assigned',
       entityType: 'user_role',
       entityId: createdRow.id,
-      metadata: {
-        userId: parsedUserId as number,
-        roleId: parsedRoleId as number,
+      metadata: withAuditOrigin({
+        userId: parsedUserId,
+        roleId: parsedRoleId,
         roleCode: role.code,
         organizationNodeId: parsedOrganizationNodeId,
-      },
+      }, auditContext),
     });
+    await revokeAllSessionsForUser(tx, parsedUserId, authUserId ?? null, 'roles_changed');
 
-    return createdRow;
-  });
-  return mapUserRole(created);
+      return createdRow;
+    });
+    return mapUserRole(created);
+  } catch (error: unknown) {
+    if (extractErrorCode(error) === 'SUPER_ADMIN_TENANT_FORBIDDEN' && parsedUserId) {
+      await recordBlockedSuperAdminAuditEvent({
+        actorUserId: authUserId ?? null,
+        action: 'super_admin.tenant_role_blocked',
+        entityType: 'user',
+        entityId: parsedUserId,
+        targetUserId: parsedUserId,
+        reason: 'SUPER_ADMIN_TENANT_FORBIDDEN',
+        operation: 'tenant.role.assign',
+      });
+    }
+    throw error;
+  }
 };
 
 export const changeRole = async (
@@ -171,25 +234,41 @@ export const changeRole = async (
   userId: UserId,
   userRoleId: UserRoleId,
   payload: { roleId: RoleId; organizationNodeId?: string | number | null },
-  authUserId?: number | null
+  authUserId?: number | null,
+  auditContext?: AuditOriginContext,
+  actorPermissions?: readonly EffectivePermission[],
+  actorDenials: readonly PermissionDenial[] = []
 ) => {
   const parsedOrganizationId = toSafeInteger(organizationId);
   const parsedUserId = toSafeInteger(userId);
   const parsedUserRoleId = toSafeInteger(userRoleId);
   const parsedRoleId = toSafeInteger(payload.roleId);
-  const parsedOrganizationNodeId = optionalId(payload.organizationNodeId);
   if (!parsedOrganizationId || !parsedUserId || !parsedUserRoleId || !parsedRoleId) {
     throw new ApiError(400, 'معرّف المستخدم أو الدور غير صالح');
   }
-  if (payload.organizationNodeId !== undefined && payload.organizationNodeId !== null
-    && payload.organizationNodeId !== '' && parsedOrganizationNodeId === null) {
-    throw new ApiError(400, 'معرّف العقدة التنظيمية غير صالح');
+  if (authUserId === parsedUserId && auditContext?.origin !== 'platform') {
+    throw new ApiError(403, 'لا يمكنك تغيير أدوارك بنفسك');
   }
+  const parsedOrganizationNodeId = optionalId(payload.organizationNodeId);
 
-  const changed = await prisma.$transaction(async (tx) => {
-    const assignment = await tx.user_roles.findFirst({
+  try {
+    const changed = await prisma.$transaction(async (tx) => {
+      await lockSuperAdminInvariant(tx);
+      await lockTenantOrganization(tx, parsedOrganizationId);
+      await assertNotSuperAdminForTenantOperation(tx, parsedUserId, {
+        code: 'SUPER_ADMIN_TENANT_FORBIDDEN',
+        message: 'لا يمكن تغيير دور مستأجر لحساب المدير الأعلى للمنصة',
+      });
+
+      const assignment = await tx.user_roles.findFirst({
       where: { id: parsedUserRoleId, user_id: parsedUserId, organization_id: parsedOrganizationId },
-      select: { id: true, user_id: true, role_id: true, organization_node_id: true, roles: { select: { code: true } } },
+      select: {
+        id: true,
+        user_id: true,
+        role_id: true,
+        organization_node_id: true,
+        roles: { select: { code: true, role_permissions: { select: { permissions: { select: { code: true } } } } } },
+      },
     });
     if (!assignment) throw new ApiError(404, 'تعيين الدور غير موجود ضمن المؤسسة');
 
@@ -200,9 +279,13 @@ export const changeRole = async (
         scope: 'tenant',
         OR: [{ organization_id: null }, { organization_id: parsedOrganizationId }],
       },
-      select: { id: true, code: true, scope: true },
+      select: { id: true, code: true, scope: true, role_permissions: { select: { permissions: { select: { code: true } } } } },
     });
     if (!role) throw new ApiError(404, 'الدور غير موجود أو غير مفعّل ضمن المؤسسة');
+    if (auditContext?.origin !== 'platform') {
+      assertRoleDelegation(actorPermissions, parsedOrganizationId, assignment.organization_node_id, (assignment.roles.role_permissions ?? []).map(({ permissions }) => permissions), actorDenials);
+      assertRoleDelegation(actorPermissions, parsedOrganizationId, parsedOrganizationNodeId, role.role_permissions.map(({ permissions }) => permissions), actorDenials);
+    }
 
     const membership = await tx.user_organizations.findFirst({
       where: { user_id: parsedUserId, organization_id: parsedOrganizationId, is_active: true },
@@ -227,9 +310,9 @@ export const changeRole = async (
       throw new ApiError(409, 'هذا التعيين موجود بالفعل');
     }
 
-    if (assignment.roles.code === 'admin' && role.code !== 'admin') {
-      const activeAdminCount = await countActiveAdmins(tx, parsedOrganizationId);
-      if (activeAdminCount <= 1) throw new ApiError(400, 'لا يمكن تغيير دور آخر مدير نشط في هذه المؤسسة');
+    if (assignment.roles.code === 'admin' && assignment.organization_node_id === null && (role.code !== 'admin' || parsedOrganizationNodeId !== null)) {
+      const remainingAdmins = await countActiveAdmins(tx, parsedOrganizationId, { excludeUserId: parsedUserId });
+      if (remainingAdmins < 1) throw new ApiError(400, 'لا يمكن تغيير دور آخر مدير نشط في هذه المؤسسة');
     }
 
     const now = new Date();
@@ -250,53 +333,79 @@ export const changeRole = async (
       action: 'user_role.changed',
       entityType: 'user_role',
       entityId: updated.id,
-      metadata: {
+      metadata: withAuditOrigin({
         userId: parsedUserId,
         previousRoleId: assignment.role_id,
         previousRoleCode: assignment.roles.code,
         roleId: role.id,
         roleCode: role.code,
         organizationNodeId: parsedOrganizationNodeId,
-      },
+      }, auditContext),
+    });
+      await revokeAllSessionsForUser(tx, parsedUserId, authUserId ?? null, 'roles_changed');
+
+      return updated;
     });
 
-    return updated;
-  });
-
-  return mapUserRole(changed);
+    return mapUserRole(changed);
+  } catch (error: unknown) {
+    if (extractErrorCode(error) === 'SUPER_ADMIN_TENANT_FORBIDDEN') {
+      await recordBlockedSuperAdminAuditEvent({
+        actorUserId: authUserId ?? null,
+        action: 'super_admin.tenant_role_blocked',
+        entityType: 'user',
+        entityId: parsedUserId,
+        targetUserId: parsedUserId,
+        reason: 'SUPER_ADMIN_TENANT_FORBIDDEN',
+        operation: 'tenant.role.change',
+      });
+    }
+    throw error;
+  }
 };
 
 export const revokeRole = async (
   organizationId: OrganizationId,
   userRoleId: UserRoleId,
-  actorUserId?: number | null
+  actorUserId?: number | null,
+  actorPermissions?: readonly EffectivePermission[],
+  actorDenials: readonly PermissionDenial[] = []
 ): Promise<void> => {
   const parsedOrganizationId = toSafeInteger(organizationId);
   const parsedUserRoleId = toSafeInteger(userRoleId);
 
-  // Lookup, last-admin guard, delete and audit must all execute inside the
-  // same transaction (Phase 3 atomicity contract): the role code and target
-  // user_id used for the audit metadata are fetched INSIDE the transaction,
-  // immediately before the delete.
   await prisma.$transaction(async (tx) => {
+    await lockSuperAdminInvariant(tx);
+    if (parsedOrganizationId) {
+      await lockTenantOrganization(tx, parsedOrganizationId);
+    }
     const userRole = parsedOrganizationId && parsedUserRoleId
       ? await tx.user_roles.findFirst({
           where: { id: parsedUserRoleId, organization_id: parsedOrganizationId },
-          select: { id: true, role_id: true, user_id: true },
+          select: { id: true, role_id: true, user_id: true, organization_node_id: true },
         })
       : null;
     if (!userRole) throw new ApiError(404, 'تعيين الدور غير موجود ضمن مؤسستك');
+    if (actorUserId && actorUserId === userRole.user_id) {
+      throw new ApiError(403, 'لا يمكنك إلغاء أدوارك بنفسك');
+    }
+    await lockTargetUserRow(tx, userRole.user_id);
 
-    const role = await tx.roles.findUnique({ where: { id: userRole.role_id }, select: { code: true } });
-    if (role?.code === 'admin') {
-      // Canonical active-admin count (single authoritative implementation in
-      // membershipService.countActiveAdmins): an admin only keeps the tenant
-      // administrable while their USER record is active AND their membership
-      // in this organization is active (Fix 1.4). Counting raw user_roles rows
-      // would let a stale admin row (active user, removed membership) mask the
-      // removal of the last functioning admin and lock the tenant out.
-      const remainingActiveAdmins = await countActiveAdmins(tx, parsedOrganizationId as number);
-      if (remainingActiveAdmins <= 1) throw new ApiError(400, 'لا يمكن إلغاء آخر مدير في هذه المؤسسة');
+    const role = await tx.roles.findUnique({
+      where: { id: userRole.role_id },
+      select: { code: true, role_permissions: { select: { permissions: { select: { code: true } } } } },
+    });
+    assertRoleDelegation(
+      actorPermissions,
+      parsedOrganizationId as number,
+      userRole.organization_node_id,
+      role?.role_permissions?.map(({ permissions }) => permissions) ?? [],
+      actorDenials
+    );
+
+    if (role?.code === 'admin' && userRole.organization_node_id === null) {
+      const remainingActiveAdmins = await countActiveAdmins(tx, parsedOrganizationId as number, { excludeUserId: userRole.user_id });
+      if (remainingActiveAdmins < 1) throw new ApiError(400, 'لا يمكن إلغاء آخر مدير في هذه المؤسسة');
     }
 
     await tx.user_roles.delete({ where: { id: userRole.id } });
@@ -313,5 +422,6 @@ export const revokeRole = async (
         roleCode: role?.code ?? null,
       },
     });
+    await revokeAllSessionsForUser(tx, userRole.user_id, actorUserId ?? null, 'roles_changed');
   });
 };

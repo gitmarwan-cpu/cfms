@@ -799,9 +799,26 @@ export interface OrganizationSettings {
 export interface OrgUnitType { id: number; code: string; nameAr: string; nameEn: string | null; hierarchyLevel: number; isActive: boolean; allowedParentTypeId: number | null; }
 export interface SlaRule { id: number; name: string; complaintType: 'complaint' | 'proposal' | null; categoryItemId: number | null; priorityItemId: number | null; isSensitive: boolean | null; firstResponseHours: number; resolutionHours: number; escalationIntervalHours: number; maxEscalationLevel: number; isActive: boolean; createdAt: string; updatedAt: string; }
 export interface AuditLog { id: number; actor: UserRef | null; action: string; entityType: string; entityId: number | null; metadata: unknown; createdAt: string; }
+export interface RoleTemplate {
+  key: string;
+  nameAr: string;
+  nameEn: string | null;
+  description: string | null;
+  category?: string;
+  recommendedScope: 'all' | 'department' | 'assigned';
+  version?: number;
+  updatePolicy?: string;
+  permissionIds: number[];
+  permissions: Permission[];
+}
 
 const unwrap = async <T>(request: Promise<{ data: { data: T } }>): Promise<T> => (await request).data.data;
 export const fetchRoles = () => unwrap<Role[]>(axiosClient.get('/roles'));
+export const fetchRoleTemplates = () => unwrap<RoleTemplate[]>(axiosClient.get('/roles/templates'));
+export const applyRoleTemplate = (
+  key: string,
+  payload: Partial<Pick<Role, 'code' | 'nameAr' | 'nameEn' | 'description'>> & { permissionIds?: number[] } = {}
+) => unwrap<Role>(axiosClient.post(`/roles/templates/${encodeURIComponent(key)}/apply`, payload));
 export const fetchPermissions = () => unwrap<Permission[]>(axiosClient.get('/roles/permissions'));
 export const createRole = (payload: Pick<Role, 'code' | 'nameAr' | 'nameEn' | 'description'> & { permissionIds: number[] }) => unwrap<Role>(axiosClient.post('/roles', payload));
 export const updateRole = (id: number, payload: Partial<Pick<Role, 'nameAr' | 'nameEn' | 'description' | 'isActive'>> & { permissionIds?: number[] }) => unwrap<Role>(axiosClient.put(`/roles/${id}`, payload));

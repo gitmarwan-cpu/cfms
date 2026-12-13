@@ -9,6 +9,7 @@ import {
   type CreateOrganizationPayload,
 } from './organizationService';
 import { transitionTenantLifecycle } from './tenantLifecycleService';
+import { syncAutoProvisionedTemplatesForTenant } from './tenantRoleTemplateService';
 import { validatePasswordPolicy } from '../validations/passwordPolicy';
 
 const ORGANIZATION_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -240,6 +241,8 @@ export const provisionTenant = async (payload: TenantProvisioningPayload, actorU
         entityId: organization.id,
         metadata: { slug: organization.slug, lifecycleStatus: 'provisioning' },
       });
+
+      await syncAutoProvisionedTemplatesForTenant(tx, organization.id, parsedActorUserId);
 
       const activeOrganization = await transitionTenantLifecycle(
         organization.id,

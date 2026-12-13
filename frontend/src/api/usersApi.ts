@@ -89,14 +89,36 @@ export interface UserRoleAssignment {
   userId: number;
   roleId: number;
   organizationId: number;
-  orgUnitId: number | null;
+  organizationNodeId?: number | null;
+  orgUnitId?: number | null;
   createdAt: string;
   updatedAt: string;
   role: { id: number; code: string; nameAr: string; nameEn: string | null };
-  orgUnit: { id: number; name: string; code: string } | null;
+  organizationNode?: { id: number; legalName: string; shortName: string | null; code: string | null } | null;
+  orgUnit?: { id: number; name: string; code: string } | null;
 }
 
 /** A tenant-membership row (user_organizations) as returned by the backend. */
+export interface Membership {
+  id: number;
+  userId: number;
+  organizationId: number;
+  isPrimary: boolean;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+  organization: { id: number; legalName: string; shortName: string | null } | null;
+}
+
+export interface UserPermissionOverride {
+  id: number;
+  effect: 'grant' | 'deny';
+  organizationNodeId: number | null;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  permission: { id: number; code: string; module: string; descriptionAr: string | null };
+}
+
 export interface UserSession {
   id: string;
   deviceId: string | null;
@@ -112,18 +134,12 @@ export interface UserSession {
 
 export interface UserSessionListResponse {
   data: UserSession[];
-  pagination: { total: number; page: number; limit: number; totalPages: number };
-}
-
-export interface Membership {
-  id: number;
-  userId: number;
-  organizationId: number;
-  isPrimary: boolean;
-  isActive: boolean;
-  createdAt: string;
-  updatedAt: string;
-  organization: { id: number; legalName: string; shortName: string | null } | null;
+  pagination: {
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+  };
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -215,6 +231,17 @@ export const setPrimaryMembership = (membershipId: number): Promise<Membership> 
 export const resetUserPassword = async (userId: number, newPassword: string): Promise<void> => {
   await axiosClient.post(`/users/${userId}/reset-password`, { newPassword });
 };
+
+export const fetchUserPermissionOverrides = (userId: number): Promise<UserPermissionOverride[]> =>
+  unwrap<UserPermissionOverride[]>(axiosClient.get(`/users/${userId}/permissions`));
+
+export const setUserPermissionOverride = (
+  userId: number,
+  input: { permissionId: number; effect: 'grant' | 'deny'; organizationNodeId?: number | null; expiresAt?: string | null }
+): Promise<{ id: number }> => unwrap<{ id: number }>(axiosClient.post(`/users/${userId}/permissions`, input));
+
+export const revokeUserPermissionOverride = (overrideId: number): Promise<void> =>
+  axiosClient.delete(`/users/permissions/${overrideId}`).then(() => undefined);
 
 export const fetchUserSessions = async (
   userId: number,

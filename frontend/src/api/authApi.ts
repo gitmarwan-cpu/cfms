@@ -13,10 +13,11 @@ export interface AuthUser {
   fullName: string;
   email: string;
   isActive: boolean;
+  isSuperAdmin?: boolean;
   orgUnitId: number | null;
   defaultOrganizationId: number | null;
   roleCodes: string[];
-  permissions?: { code: string; organizationId: number; orgUnitId: number | null }[];
+  permissions?: { code: string; organizationId: number; orgUnitId: number | null; deniedOrgUnitIds?: number[] }[];
   /** Platform-scoped roles and permissions — independent from tenant RBAC. */
   platformRoleCodes: string[];
   platformPermissions: string[];

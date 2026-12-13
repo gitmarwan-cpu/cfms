@@ -1,7 +1,7 @@
 import express from 'express';
 import * as authController from '../controllers/authController';
 import validate from '../middlewares/validate';
-import { authenticate, authorizePermission } from '../middlewares/auth';
+import { authenticate, authorizeAnyPermissionAtAnyScope } from '../middlewares/auth';
 import { resolveAuthenticatedTenant } from '../middlewares/tenant';
 import {
   forgotPasswordRateLimiter,
@@ -21,7 +21,7 @@ router.post('/login', loginRateLimiter, validate(loginValidation), authControlle
 router.post('/logout', authenticate, authController.logout);
 router.post('/forgot-password', forgotPasswordRateLimiter, validate(forgotPasswordValidation), authController.forgotPassword);
 router.post('/reset-password', passwordResetRateLimiter, validate(resetPasswordValidation), authController.resetPassword);
-router.post('/register', authenticate, resolveAuthenticatedTenant, authorizePermission('users.manage'), validate(registerValidation), authController.register);
+router.post('/register', authenticate, resolveAuthenticatedTenant, authorizeAnyPermissionAtAnyScope('users.create', 'users.manage'), validate(registerValidation), authController.register);
 // Account-level (not tenant-scoped): authenticate only — the password belongs
 // to the user, not to any organization context.
 router.post('/change-password', authenticate, validate(changePasswordValidation), authController.changePassword);

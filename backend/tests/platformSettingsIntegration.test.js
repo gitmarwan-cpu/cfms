@@ -23,6 +23,10 @@ const mockPrisma = {
   users: {
     findUnique: jest.fn(),
   },
+  user_sessions: {
+    findFirst: jest.fn(),
+    update: jest.fn(),
+  },
   platform_settings: {
     findUnique: jest.fn(),
     upsert: jest.fn(),
@@ -40,6 +44,7 @@ jest.mock('../src/prisma/client', () => ({
 const mockRbacService = {
   getEffectiveRoleCodes: jest.fn(),
   getEffectivePermissions: jest.fn(),
+  getEffectivePermissionProfile: jest.fn(),
   getEffectivePlatformRoleCodes: jest.fn(),
   getEffectivePlatformPermissions: jest.fn(),
 };
@@ -124,8 +129,9 @@ describe('Platform Email Settings HTTP Integration Tests (Isolated Express Pipel
   };
 
   // JWT helper
+  const TEST_SESSION_ID = '11111111-1111-4111-8111-111111111111';
   const createToken = (userId, secret = TEST_JWT_SECRET, expiresIn = '1h') =>
-    jwt.sign({ sub: userId }, secret, { expiresIn });
+    jwt.sign({ sub: userId, jti: TEST_SESSION_ID }, secret, { expiresIn });
 
   let adminToken;
   let regularToken;
@@ -150,6 +156,9 @@ describe('Platform Email Settings HTTP Integration Tests (Isolated Express Pipel
     consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
     consoleWarnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
 
+    mockPrisma.user_sessions.findFirst.mockResolvedValue({ id: TEST_SESSION_ID });
+    mockPrisma.user_sessions.update.mockResolvedValue({ id: TEST_SESSION_ID });
+
     // Default mock user resolution
     mockPrisma.users.findUnique.mockImplementation(async ({ where }) => {
       if (where.id === adminUser.id) return adminUser;
@@ -167,6 +176,7 @@ describe('Platform Email Settings HTTP Integration Tests (Isolated Express Pipel
     });
 
     mockRbacService.getEffectivePermissions.mockResolvedValue([]);
+    mockRbacService.getEffectivePermissionProfile.mockResolvedValue({ permissions: [], denials: [] });
 
     mockRbacService.getEffectivePlatformRoleCodes.mockImplementation(async (userId) => {
       if (userId === adminUser.id) return ['platform_admin'];

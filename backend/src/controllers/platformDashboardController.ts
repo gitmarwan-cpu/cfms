@@ -4,7 +4,9 @@ import * as platformDashboardService from '../services/platformDashboardService'
 import * as platformGovernanceService from '../services/platformGovernanceService';
 import * as approvalService from '../services/approvalService';
 import * as approvalExecutionService from '../services/approvalExecutionService';
+import * as approvalReviewService from '../services/approvalReviewService';
 import * as impersonationService from '../services/impersonationService';
+import * as platformNotificationService from '../services/platformNotificationService';
 
 const getDashboard = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const data = await platformDashboardService.getPlatformDashboardData(req.user!.id);
@@ -62,10 +64,30 @@ const listApprovals = catchAsync(async (req: AppRequest, res: AppResponse) => {
 const getApproval = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const canInspectPayload = Boolean(req.user?.isActive !== false && req.user?.isSuperAdmin === true);
   const row = await approvalService.getApprovalRequestById(req.params.id);
+  const reviewSummary = canInspectPayload
+    ? await approvalReviewService.buildApprovalReviewSummary(row)
+    : null;
   res.status(200).json({
     success: true,
-    data: mapApprovalRequest(row, canInspectPayload),
+    data: {
+      ...mapApprovalRequest(row, canInspectPayload),
+      reviewSummary,
+    },
   });
+});
+
+const listNotifications = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const result = await platformNotificationService.listPlatformNotifications(req.user!.id, {
+    page: typeof req.query.page === 'string' ? req.query.page : undefined,
+    limit: typeof req.query.limit === 'string' ? req.query.limit : undefined,
+    unreadOnly: typeof req.query.unreadOnly === 'string' ? req.query.unreadOnly : undefined,
+  });
+  res.status(200).json({ success: true, ...result });
+});
+
+const markNotificationRead = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  await platformNotificationService.markPlatformNotificationRead(req.user!.id, req.params.id);
+  res.status(200).json({ success: true });
 });
 
 const createApproval = catchAsync(async (req: AppRequest, res: AppResponse) => {
@@ -135,6 +157,8 @@ export {
   rejectApproval,
   cancelApproval,
   executeApproval,
+  listNotifications,
+  markNotificationRead,
   getImpersonationStatus,
   startImpersonation,
 };

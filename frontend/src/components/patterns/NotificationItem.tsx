@@ -1,5 +1,6 @@
-import { Bell, Building2, ClipboardList, Timer, Users, type LucideIcon } from 'lucide-react';
+import { Bell, Building2, ClipboardList, ShieldCheck, Timer, Users, type LucideIcon } from 'lucide-react';
 import type { Notification } from '../../api/adminApi';
+import type { PlatformNotification } from '../../api/platformApi';
 import { cn } from '../../utils/cn';
 import { formatDateTime } from '../../utils/dateTime';
 
@@ -8,6 +9,7 @@ const TYPE_ICONS: Record<string, LucideIcon> = {
   membership: Users,
   sla: Timer,
   organization: Building2,
+  approval_request: ShieldCheck,
 };
 
 function iconForType(type: string): LucideIcon {
@@ -15,9 +17,11 @@ function iconForType(type: string): LucideIcon {
   return TYPE_ICONS[prefix] ?? Bell;
 }
 
-export interface NotificationItemProps {
-  notification: Notification;
-  onOpen: (notification: Notification) => void;
+export type AnyNotification = Notification | PlatformNotification;
+
+export interface NotificationItemProps<T extends AnyNotification = AnyNotification> {
+  notification: T;
+  onOpen: (notification: T) => void;
   /** Compact layout for dropdown/popover contexts (header notification center). */
   compact?: boolean;
 }
@@ -27,7 +31,11 @@ export interface NotificationItemProps {
  * header notification center and the Notifications page.
  * Unread state is always communicated by icon + text + accent, never by color alone.
  */
-export function NotificationItem({ notification, onOpen, compact = false }: NotificationItemProps) {
+export function NotificationItem<T extends AnyNotification = AnyNotification>({
+  notification,
+  onOpen,
+  compact = false,
+}: NotificationItemProps<T>) {
   const Icon = iconForType(notification.type ?? '');
   const unread = !notification.readAt;
   return (

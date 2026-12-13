@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
@@ -31,6 +31,8 @@ import {
   type PlatformDashboardData,
 } from '../../api/platformApi';
 import { ConfirmDialog, DataState, Dialog, FormDialog } from '../../components/admin/AdminUi';
+import ApprovalReviewDetails from '../../components/admin/platform/ApprovalReviewDetails';
+import { PLATFORM_NOTIFICATIONS_REFRESH_EVENT } from '../../components/admin/NotificationCenter';
 import { PageHeader } from '../../components/patterns/PageHeader';
 import { Textarea } from '../../components/ui/FormField';
 import { StatusBadge, type StatusTone } from '../../components/ui/StatusBadge';
@@ -65,9 +67,11 @@ const ALERT_TONE: Record<'info' | 'warning' | 'danger', StatusTone> = {
 
 export default function PlatformDashboardPage() {
   const location = useLocation();
+  const navigate = useNavigate();
   const { user, hasPlatformPermission } = useAuth();
   const isSuperAdmin = Boolean(user?.isSuperAdmin && user?.isActive);
   const approvalsSectionRef = useRef<HTMLElement | null>(null);
+  const handledReviewKeyRef = useRef<string | null>(null);
   const [approvalsHighlighted, setApprovalsHighlighted] = useState(false);
   const [dashboard, setDashboard] = useState<PlatformDashboardData | null>(null);
   const [approvals, setApprovals] = useState<PlatformApprovalRequest[]>([]);
@@ -198,10 +202,16 @@ export default function PlatformDashboardPage() {
     }
     const params = new URLSearchParams(location.search);
     const reviewIdParam = Number(params.get('approvalId'));
-    if (Number.isSafeInteger(reviewIdParam) && reviewIdParam > 0) {
+    const reviewNonce =
+      location.state && typeof location.state === 'object' && 'reviewNonce' in location.state
+        ? String((location.state as { reviewNonce?: unknown }).reviewNonce ?? '')
+        : '';
+    const navigationKey = `${location.pathname}${location.search}${location.hash}|${reviewNonce}`;
+    if (Number.isSafeInteger(reviewIdParam) && reviewIdParam > 0 && handledReviewKeyRef.current !== navigationKey) {
+      handledReviewKeyRef.current = navigationKey;
       void openApprovalReview(reviewIdParam);
     }
-  }, [dashboard, loading, location.hash, location.search, openApprovalReview, scrollToApprovalsSection]);
+  }, [dashboard, loading, location.hash, location.pathname, location.search, location.state, openApprovalReview, scrollToApprovalsSection]);
 
   const handleReviewPendingApprovals = async () => {
     setApprovalActionError('');
@@ -232,6 +242,9 @@ export default function PlatformDashboardPage() {
     setReviewNotice('');
     setReviewRejectOpen(false);
     setReviewRejectReason('');
+    if (new URLSearchParams(location.search).has('approvalId')) {
+      navigate('/admin/platform#approvals', { replace: true });
+    }
   };
 
   const executeReviewAction = async (type: 'approve' | 'reject' | 'execute' | 'cancel') => {
@@ -261,6 +274,7 @@ export default function PlatformDashboardPage() {
       setReviewRejectReason('');
       setNotice(successMessage);
       setReviewNotice(successMessage);
+      window.dispatchEvent(new CustomEvent(PLATFORM_NOTIFICATIONS_REFRESH_EVENT));
       try {
         const refreshed = await fetchPlatformApproval(reviewItem.id);
         setReviewItem(refreshed);
@@ -308,6 +322,7 @@ export default function PlatformDashboardPage() {
       }
       setPendingDecision(null);
       setRejectReason('');
+      window.dispatchEvent(new CustomEvent(PLATFORM_NOTIFICATIONS_REFRESH_EVENT));
       load();
     } catch (err) {
       const apiErr = err as ApiClientError;
@@ -315,6 +330,7 @@ export default function PlatformDashboardPage() {
       setPendingDecision(null);
       setRejectReason('');
       if (apiErr.status === 409 || apiErr.status === 410) {
+        window.dispatchEvent(new CustomEvent(PLATFORM_NOTIFICATIONS_REFRESH_EVENT));
         load();
       }
     } finally {
@@ -954,36 +970,14 @@ export default function PlatformDashboardPage() {
                   )}
 
                   <div>
-                    <span className="admin-detail-label">تفاصيل العملية المطلوبة</span>
-                    {isSuperAdmin ? (
-                      reviewItem.payloadSnapshot ? (
-                        <div style={{ marginTop: '6px' }}>
-                          {payloadSummary && (
-                            <p style={{ margin: '0 0 6px', fontWeight: 600 }}>{payloadSummary}</p>
-                          )}
-                          <pre
-                            dir="ltr"
-                            style={{
-                              margin: 0,
-                              padding: '10px',
-                              borderRadius: '6px',
-                              background: 'var(--color-surface-muted, #f6f8fa)',
-                              border: '1px solid var(--color-border)',
-                              fontSize: '12px',
-                              overflowX: 'auto',
-                            }}
-                          >
-                            {JSON.stringify(reviewItem.payloadSnapshot, null, 2)}
-                          </pre>
-                        </div>
-                      ) : (
-                        <p className="admin-muted" style={{ margin: '4px 0 0' }}>لا توجد بيانات إضافية.</p>
-                      )
-                    ) : (
-                      <p className="admin-muted" style={{ margin: '4px 0 0' }}>
-                        تفاصيل الحمولة الحساسة محصورة بحساب المدير الأعلى للمنصة (Super Admin).
-                      </p>
-                    )}
+                    <span className="admin-detail-label">تفاصيل العملية المطلوبة · Operation Review</span>
+                    <div style={{ marginTop: '6px' }}>
+                      <ApprovalReviewDetails
+                        reviewSummary={reviewItem.reviewSummary}
+                        fallbackSummary={payloadSummary}
+                        isSuperAdmin={isSuperAdmin}
+                      />
+                    </div>
                   </div>
 
                   {!isSuperAdmin && (

@@ -551,6 +551,16 @@ const syncGlobalSystemRoleForTemplate = async (
   return existingRole.id;
 };
 
+export const getRoleTemplateForReview = async (keyParam: string) => {
+  const key = String(keyParam || '').trim().toLowerCase();
+  const [catalog, permissionsByCode] = await Promise.all([
+    readCatalog(),
+    listTenantPermissionsMap(),
+  ]);
+  const found = catalog.find((item) => item.key === key);
+  return found ? hydrateTemplate(found, permissionsByCode) : null;
+};
+
 export const listAdminRoleTemplates = async () => {
   const [catalog, permissionsByCode, tenants] = await Promise.all([
     readCatalog(),

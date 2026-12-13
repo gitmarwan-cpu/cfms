@@ -769,6 +769,69 @@ export interface PlatformDashboardData {
   recentActivities: PlatformAuditLog[];
 }
 
+export interface ReviewPermissionItem {
+  id: number;
+  code: string;
+  module: string;
+  descriptionAr: string | null;
+}
+
+export interface ReviewPermissionDiff {
+  added: ReviewPermissionItem[];
+  removed: ReviewPermissionItem[];
+  unchanged: ReviewPermissionItem[];
+  omitted: boolean;
+}
+
+export interface ReviewFieldChange {
+  key: string;
+  labelAr: string;
+  labelEn: string;
+  previousValue: string | null;
+  newValue: string | null;
+  status: 'changed' | 'unchanged' | 'added' | 'removed' | 'omitted' | 'info';
+  explanationAr?: string;
+  explanationEn?: string;
+  dir?: 'rtl' | 'ltr';
+}
+
+export interface ReviewPolicyItem {
+  key: string;
+  labelAr: string;
+  labelEn: string;
+  previousCode: string | null;
+  previousLabelAr: string | null;
+  previousLabelEn: string | null;
+  newCode: string | null;
+  newLabelAr: string | null;
+  newLabelEn: string | null;
+  explanationAr: string;
+  explanationEn: string;
+  changed: boolean;
+  omitted: boolean;
+}
+
+export interface ApprovalReviewSummary {
+  action: string;
+  operationMode: 'update' | 'create' | 'state_change' | 'action';
+  actionTitleAr: string;
+  actionTitleEn: string;
+  targetSummary: {
+    entityType: string;
+    entityId: number | null;
+    titleAr: string;
+    titleEn: string;
+    subtitle?: string | null;
+    currentStatusLabelAr?: string | null;
+    currentStatusLabelEn?: string | null;
+  };
+  expectedImpactAr: string;
+  expectedImpactEn: string;
+  fieldChanges: ReviewFieldChange[];
+  policyChanges: ReviewPolicyItem[];
+  permissionDiff: ReviewPermissionDiff | null;
+}
+
 export interface PlatformApprovalRequest {
   id: number;
   action: string;
@@ -776,6 +839,7 @@ export interface PlatformApprovalRequest {
   entityType: string;
   entityId: number | null;
   payloadSnapshot?: Record<string, unknown> | null;
+  reviewSummary?: ApprovalReviewSummary | null;
   reason: string | null;
   status: 'pending' | 'approved' | 'rejected' | 'cancelled' | 'expired' | 'executed';
   expiresAt: string;
@@ -788,6 +852,31 @@ export interface PlatformApprovalRequest {
   requester: PlatformAuditLogActor | null;
   approver: PlatformAuditLogActor | null;
   rejecter: PlatformAuditLogActor | null;
+}
+
+export interface PlatformNotification {
+  id: number;
+  organizationId: null;
+  userId: number;
+  type: string;
+  title: string;
+  message: string;
+  entityType: string | null;
+  entityId: number | null;
+  metadata?: Record<string, unknown> | null;
+  readAt: string | null;
+  createdAt: string;
+}
+
+export interface PlatformNotificationListResponse {
+  notifications: PlatformNotification[];
+  unreadCount: number;
+  pagination: {
+    total: number;
+    page: number;
+    limit: number;
+    totalPages: number;
+  };
 }
 
 export interface CreatePlatformApprovalInput {
@@ -847,6 +936,24 @@ export const executePlatformApproval = (id: number): Promise<PlatformApprovalReq
 
 export const fetchImpersonationStatus = (): Promise<ImpersonationStatus> =>
   unwrap<ImpersonationStatus>(axiosClient.get('/platform/impersonation/status'));
+
+export const fetchPlatformNotifications = async (
+  params: { page?: number; limit?: number; unreadOnly?: boolean } = {}
+): Promise<PlatformNotificationListResponse> => {
+  const response = await axiosClient.get<{
+    data: PlatformNotification[];
+    unreadCount: number;
+    pagination: PlatformNotificationListResponse['pagination'];
+  }>('/platform/notifications', { params });
+  return {
+    notifications: response.data.data,
+    unreadCount: response.data.unreadCount,
+    pagination: response.data.pagination,
+  };
+};
+
+export const markPlatformNotificationRead = (id: number): Promise<void> =>
+  axiosClient.patch(`/platform/notifications/${id}/read`).then(() => undefined);
 
 // ── WP-04C: Standard Tenant Role Templates ────────────────────────────────────
 

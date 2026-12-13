@@ -22,7 +22,7 @@ export default function Header({
   isMobileOpen = false,
 }: HeaderProps) {
   const location = useLocation();
-  const { currentOrganizationId } = useAuth();
+  const { user, currentOrganizationId } = useAuth();
   const isPlatformRoute = location.pathname === '/admin/platform' || location.pathname.startsWith('/admin/platform/');
 
   return (
@@ -54,7 +54,10 @@ export default function Header({
         <kbd className="header__kbd" dir="ltr" aria-hidden="true">Ctrl K</kbd>
       </button>
       <ThemeToggle />
-      {!isPlatformRoute && <NotificationCenter key={String(currentOrganizationId ?? 'none')} />}
+      <NotificationCenter
+        key={isPlatformRoute ? `platform-${user?.id ?? 'anon'}` : String(currentOrganizationId ?? 'none')}
+        scope={isPlatformRoute ? 'platform' : 'tenant'}
+      />
       <UserMenu />
     </header>
   );

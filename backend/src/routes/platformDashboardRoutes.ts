@@ -33,6 +33,9 @@ router.post('/approvals/:id/reject', authenticate, authorizeSuperAdmin, platform
 router.post('/approvals/:id/cancel', authenticate, authorizeSuperAdmin, platformDashboardController.cancelApproval);
 router.post('/approvals/:id/execute', authenticate, authorizeSuperAdmin, platformDashboardController.executeApproval);
 
+router.get('/notifications', authenticate, authorizeSuperAdmin, platformDashboardController.listNotifications);
+router.patch('/notifications/:id/read', authenticate, authorizeSuperAdmin, platformDashboardController.markNotificationRead);
+
 router.get('/impersonation/status', ...platformAccess, platformDashboardController.getImpersonationStatus);
 router.post('/impersonation/start', ...platformAccess, platformDashboardController.startImpersonation);
 

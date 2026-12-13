@@ -3,6 +3,10 @@ import { Prisma } from '@prisma/client';
 import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
 import { recordAuditEvent } from './auditService';
+import {
+  notifyPendingApprovalReviewersInTx,
+  resolvePendingApprovalNotificationsInTx,
+} from './platformNotificationService';
 
 export const FOUR_EYES_ACTIONS = [
   'tenant.archive',
@@ -368,6 +372,7 @@ const persistExpiredPendingRequest = async (requestId: number): Promise<void> =>
     where: { id: requestId, status: 'pending', expires_at: { lte: now } },
     data: { status: 'expired', resolved_at: now, updated_at: now },
   });
+  await resolvePendingApprovalNotificationsInTx(prisma, requestId);
 };
 
 const lockApprovalRowForUpdate = async (tx: Prisma.TransactionClient, requestId: number): Promise<void> => {
@@ -386,6 +391,7 @@ const expirePendingIfElapsed = async (
       where: { id: existing.id, status: 'pending' },
       data: { status: 'expired', resolved_at: now, updated_at: now },
     });
+    await resolvePendingApprovalNotificationsInTx(tx, existing.id);
     throw new ApiError(410, 'انتهت صلاحية طلب الموافقة', { code: 'FOUR_EYES_EXPIRED' });
   }
 };
@@ -488,6 +494,8 @@ export const createApprovalRequest = async (
       },
     });
 
+    await notifyPendingApprovalReviewersInTx(tx, created);
+
     return created;
   });
 };
@@ -555,6 +563,7 @@ export const getApprovalRequestById = async (requestIdInput: unknown) => {
         where: { id: requestId, status: 'pending', expires_at: { lte: now } },
         data: { status: 'expired', resolved_at: now, updated_at: now },
       });
+      await resolvePendingApprovalNotificationsInTx(prisma, requestId);
     }
     return {
       ...existing,
@@ -635,6 +644,8 @@ export const approveApprovalRequest = async (requestIdInput: unknown, approverUs
         },
       });
 
+      await resolvePendingApprovalNotificationsInTx(tx, existing.id);
+
       return tx.approval_requests.findUnique({ where: { id: requestId } });
     });
   } catch (error) {
@@ -694,6 +705,8 @@ export const rejectApprovalRequest = async (requestIdInput: unknown, actorUserId
         metadata: { source: 'platform', targetAction: existing.action, reason: normalizedReason },
       });
 
+      await resolvePendingApprovalNotificationsInTx(tx, existing.id);
+
       return tx.approval_requests.findUnique({ where: { id: requestId } });
     });
   } catch (error) {
@@ -746,6 +759,8 @@ export const cancelApprovalRequest = async (requestIdInput: unknown, actorUserId
         entityId: existing.id,
         metadata: { source: 'platform', targetAction: existing.action },
       });
+
+      await resolvePendingApprovalNotificationsInTx(tx, existing.id);
 
       return tx.approval_requests.findUnique({ where: { id: requestId } });
     });

@@ -1,0 +1,892 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const express = require('express');
+const jwt = require('jsonwebtoken');
+const request = require('supertest');
+
+const SESSION_ID = '66666666-6666-4666-8666-666666666666';
+
+const mockTx = {
+  $queryRaw: jest.fn().mockResolvedValue([{ id: 1 }]),
+  $executeRaw: jest.fn().mockResolvedValue(1),
+  organizations: {
+    findUnique: jest.fn(),
+    findFirst: jest.fn(),
+    update: jest.fn(),
+  },
+  users: {
+    findUnique: jest.fn(),
+    findMany: jest.fn(),
+    count: jest.fn(),
+    update: jest.fn(),
+  },
+  roles: {
+    findFirst: jest.fn(),
+    findUnique: jest.fn(),
+    update: jest.fn(),
+  },
+  permissions: {
+    findMany: jest.fn(),
+    count: jest.fn(),
+  },
+  role_permissions: {
+    findMany: jest.fn(),
+    deleteMany: jest.fn(),
+    createMany: jest.fn(),
+  },
+  user_organizations: {
+    count: jest.fn(),
+  },
+  user_roles: {
+    count: jest.fn(),
+  },
+  user_platform_roles: {
+    findMany: jest.fn(),
+    findUnique: jest.fn(),
+    findFirst: jest.fn(),
+    create: jest.fn(),
+    delete: jest.fn(),
+  },
+  user_sessions: {
+    updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+  },
+  approval_requests: {
+    create: jest.fn(),
+    findMany: jest.fn(),
+    findUnique: jest.fn(),
+    updateMany: jest.fn(),
+  },
+  platform_settings: {
+    findUnique: jest.fn(),
+    upsert: jest.fn(),
+  },
+  audit_logs: {
+    create: jest.fn().mockResolvedValue({ id: 9101 }),
+  },
+};
+
+const mockPrisma = {
+  users: {
+    findUnique: jest.fn(),
+    findMany: jest.fn(),
+    count: jest.fn(),
+    aggregate: jest.fn(),
+  },
+  organizations: {
+    findUnique: jest.fn(),
+    groupBy: jest.fn(),
+    count: jest.fn(),
+  },
+  user_organizations: {
+    count: jest.fn(),
+    findFirst: jest.fn(),
+  },
+  user_roles: {
+    findMany: jest.fn(),
+  },
+  user_platform_roles: {
+    findMany: jest.fn(),
+  },
+  user_permission_overrides: {
+    findMany: jest.fn(),
+  },
+  roles: {
+    count: jest.fn(),
+    findUnique: jest.fn(),
+    findFirst: jest.fn(),
+  },
+  permissions: {
+    findMany: jest.fn(),
+    count: jest.fn(),
+  },
+  user_sessions: {
+    findFirst: jest.fn(),
+    update: jest.fn(),
+    count: jest.fn(),
+  },
+  approval_requests: {
+    count: jest.fn(),
+    findMany: jest.fn(),
+    findUnique: jest.fn(),
+    updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+  },
+  audit_logs: {
+    count: jest.fn(),
+    findMany: jest.fn(),
+    create: jest.fn().mockResolvedValue({ id: 9102 }),
+  },
+  platform_settings: {
+    findUnique: jest.fn(),
+    upsert: jest.fn(),
+  },
+  $transaction: jest.fn((cb) => cb(mockTx)),
+};
+
+jest.mock('../src/prisma/client', () => ({ __esModule: true, default: mockPrisma }));
+
+const platformDashboardRoutes = require('../src/routes/platformDashboardRoutes').default;
+const { computeApprovalPayloadHash } = require('../src/services/approvalService.ts');
+const { errorHandler } = require('../src/middlewares/errorHandler');
+
+const buildApp = () => {
+  const app = express();
+  app.use(express.json());
+  app.use('/api/platform', platformDashboardRoutes);
+  app.use(errorHandler);
+  return app;
+};
+
+const signToken = (userId) =>
+  jwt.sign({ sub: String(userId), jti: SESSION_ID }, process.env.JWT_SECRET, { expiresIn: '1h' });
+
+const mockActor = ({ id, isSuperAdmin = false, platformPerms = [], tenantPerms = [] }) => {
+  const actorRow = {
+    id,
+    full_name: `User ${id}`,
+    email: `user${id}@cfms.local`,
+    is_active: true,
+    is_super_admin: isSuperAdmin,
+    create_date: new Date(),
+    write_date: new Date(),
+    create_uid: null,
+    write_uid: null,
+    primary_organization_node_id: null,
+    default_organization_id: isSuperAdmin ? null : 1,
+  };
+  const platformRoleRows = platformPerms.length > 0
+    ? [
+        {
+          roles: {
+            code: 'platform_operator',
+            scope: 'platform',
+            role_permissions: platformPerms.map((code) => ({ permissions: { code, module: 'platform' } })),
+          },
+        },
+      ]
+    : [];
+
+  mockPrisma.user_sessions.findFirst.mockResolvedValue({ id: SESSION_ID });
+  mockPrisma.user_sessions.update.mockResolvedValue({ id: SESSION_ID });
+  mockPrisma.users.findUnique.mockResolvedValue(actorRow);
+  mockTx.users.findUnique.mockResolvedValue(actorRow);
+  mockPrisma.user_roles.findMany.mockResolvedValue(
+    tenantPerms.length > 0
+      ? [
+          {
+            organization_id: 1,
+            organization_node_id: null,
+            roles: {
+              code: 'admin',
+              scope: 'tenant',
+              role_permissions: tenantPerms.map((code) => ({ permissions: { code, module: 'complaints' } })),
+            },
+          },
+        ]
+      : []
+  );
+  mockPrisma.user_permission_overrides.findMany.mockResolvedValue([]);
+  mockPrisma.user_platform_roles.findMany.mockResolvedValue(platformRoleRows);
+  mockTx.user_platform_roles.findMany.mockResolvedValue(platformRoleRows);
+  mockTx.permissions.findMany.mockResolvedValue(platformPerms.map((code) => ({ code })));
+};
+
+const createPlatformSettingsStore = () => {
+  const store = new Map();
+  const findUnique = jest.fn(async ({ where }) => {
+    const key = where?.category;
+    if (!key || !store.has(key)) return null;
+    return { category: key, settings: JSON.parse(JSON.stringify(store.get(key))) };
+  });
+  const upsert = jest.fn(async ({ where, create, update }) => {
+    const key = where?.category ?? create?.category;
+    const nextSettings = store.has(key) ? update.settings : create.settings;
+    store.set(key, JSON.parse(JSON.stringify(nextSettings)));
+    return { category: key, settings: JSON.parse(JSON.stringify(nextSettings)) };
+  });
+  return { store, findUnique, upsert };
+};
+
+describe('Platform Approval Notifications & Structured Four-Eyes Review', () => {
+  let settingsStore;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    settingsStore = createPlatformSettingsStore();
+
+    mockPrisma.$transaction.mockImplementation((cb) => cb(mockTx));
+    mockPrisma.platform_settings.findUnique.mockImplementation(settingsStore.findUnique);
+    mockPrisma.platform_settings.upsert.mockImplementation(settingsStore.upsert);
+    mockTx.platform_settings.findUnique.mockImplementation(settingsStore.findUnique);
+    mockTx.platform_settings.upsert.mockImplementation(settingsStore.upsert);
+
+    mockTx.$queryRaw.mockResolvedValue([{ id: 1 }]);
+    mockTx.$executeRaw.mockResolvedValue(1);
+    mockPrisma.permissions.findMany.mockResolvedValue([]);
+    mockTx.permissions.findMany.mockResolvedValue([]);
+    mockTx.approval_requests.findMany.mockResolvedValue([]);
+    mockTx.user_sessions.updateMany.mockResolvedValue({ count: 0 });
+    mockTx.audit_logs.create.mockResolvedValue({ id: 9101 });
+  });
+
+  describe('Platform internal notifications for Four-Eyes approvals', () => {
+    it('notifies only other active super admins, avoids duplicates, marks read individually, and resolves on decision', async () => {
+      const app = buildApp();
+      const approvalsDb = new Map();
+      let nextApprovalId = 410;
+
+      // Active Super Admins: 1 (requester), 2 (reviewer A), 3 (reviewer B).
+      // Non-super-admin operator (4) and inactive super admin (5) are filtered out by query.
+      mockTx.users.findMany.mockImplementation(async ({ where }) => {
+        const excluded = new Set(where?.id?.notIn || []);
+        return [
+          { id: 1, is_active: true, is_super_admin: true },
+          { id: 2, is_active: true, is_super_admin: true },
+          { id: 3, is_active: true, is_super_admin: true },
+        ].filter((u) => u.is_active && u.is_super_admin && !excluded.has(u.id));
+      });
+
+      mockTx.approval_requests.create.mockImplementation(async ({ data }) => {
+        const row = {
+          id: nextApprovalId++,
+          organization_id: data.organization_id ?? null,
+          action: data.action,
+          entity_type: data.entity_type,
+          entity_id: data.entity_id ?? null,
+          requested_by_user_id: data.requested_by_user_id,
+          approved_by_user_id: null,
+          status: 'pending',
+          payload_snapshot: data.payload_snapshot,
+          payload_hash: data.payload_hash,
+          reason: data.reason ?? null,
+          decision_notes: null,
+          expires_at: data.expires_at,
+          decided_at: null,
+          created_at: new Date('2026-12-14T00:10:00.000Z'),
+          updated_at: new Date('2026-12-14T00:10:00.000Z'),
+        };
+        approvalsDb.set(row.id, row);
+        return row;
+      });
+
+      mockTx.approval_requests.findMany.mockImplementation(async () =>
+        Array.from(approvalsDb.values()).filter((r) => r.status === 'pending')
+      );
+
+      mockTx.approval_requests.findUnique.mockImplementation(async ({ where }) => {
+        const row = approvalsDb.get(where.id);
+        if (!row) return null;
+        return {
+          ...row,
+          requested_by: { id: row.requested_by_user_id, full_name: `User ${row.requested_by_user_id}`, email: `user${row.requested_by_user_id}@cfms.local` },
+          approved_by: row.approved_by_user_id
+            ? { id: row.approved_by_user_id, full_name: `User ${row.approved_by_user_id}`, email: `user${row.approved_by_user_id}@cfms.local` }
+            : null,
+        };
+      });
+
+      mockTx.approval_requests.updateMany.mockImplementation(async ({ where, data }) => {
+        const row = approvalsDb.get(where.id);
+        if (!row || (where.status && row.status !== where.status)) return { count: 0 };
+        Object.assign(row, data);
+        return { count: 1 };
+      });
+
+      // Step 1: Super Admin 1 creates a Four-Eyes approval request.
+      mockActor({ id: 1, isSuperAdmin: true });
+      mockTx.organizations.findUnique.mockResolvedValue({ id: 7, deleted_at: null });
+      const createRes = await request(app)
+        .post('/api/platform/approvals')
+        .set('Authorization', `Bearer ${signToken(1)}`)
+        .send({
+          action: 'tenant.archive',
+          entityType: 'organization',
+          entityId: 7,
+          organizationId: 7,
+          payload: { reason: 'إغلاق المؤسسة بعد انتهاء التعاقد' },
+          reason: 'إغلاق المؤسسة بعد انتهاء التعاقد',
+        });
+
+      expect(createRes.status).toBe(201);
+      const approvalId = createRes.body.data.id;
+
+      // Requester (user 1) must NOT receive any notification for their own request.
+      const requesterNotifs = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(1)}`);
+      expect(requesterNotifs.status).toBe(200);
+      expect(requesterNotifs.body.data).toHaveLength(0);
+      expect(requesterNotifs.body.unreadCount).toBe(0);
+
+      // Reviewer 2 receives 1 unread notification with direct ?approvalId link.
+      mockActor({ id: 2, isSuperAdmin: true });
+      const rev2List1 = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(rev2List1.status).toBe(200);
+      expect(rev2List1.body.unreadCount).toBe(1);
+      expect(rev2List1.body.data).toHaveLength(1);
+      expect(rev2List1.body.data[0].entityType).toBe('approval_request');
+      expect(rev2List1.body.data[0].entityId).toBe(approvalId);
+      expect(rev2List1.body.data[0].metadata.actionUrl).toBe(`/admin/platform?approvalId=${approvalId}#approvals`);
+      expect(rev2List1.body.data[0].readAt).toBeNull();
+
+      // Re-fetching / reconciling does NOT create duplicates.
+      const rev2List2 = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(rev2List2.status).toBe(200);
+      expect(rev2List2.body.data).toHaveLength(1);
+      expect(rev2List2.body.unreadCount).toBe(1);
+
+      // Reviewer 3 cannot mark Reviewer 2's notification as read (404 isolation).
+      const rev2NotifId = rev2List1.body.data[0].id;
+      mockActor({ id: 3, isSuperAdmin: true });
+      const crossUserMark = await request(app)
+        .patch(`/api/platform/notifications/${rev2NotifId}/read`)
+        .set('Authorization', `Bearer ${signToken(3)}`);
+      expect(crossUserMark.status).toBe(404);
+
+      // Reviewer 3 sees their own unread notification; marking it read only updates Reviewer 3.
+      const rev3List1 = await request(app)
+        .get('/api/platform/notifications?unreadOnly=true')
+        .set('Authorization', `Bearer ${signToken(3)}`);
+      expect(rev3List1.status).toBe(200);
+      expect(rev3List1.body.data).toHaveLength(1);
+      const rev3NotifId = rev3List1.body.data[0].id;
+
+      const rev3Read = await request(app)
+        .patch(`/api/platform/notifications/${rev3NotifId}/read`)
+        .set('Authorization', `Bearer ${signToken(3)}`);
+      expect(rev3Read.status).toBe(200);
+
+      const rev3ListAfterRead = await request(app)
+        .get('/api/platform/notifications?unreadOnly=true')
+        .set('Authorization', `Bearer ${signToken(3)}`);
+      expect(rev3ListAfterRead.body.unreadCount).toBe(0);
+      expect(rev3ListAfterRead.body.data).toHaveLength(0);
+
+      // Reviewer 2 still has unreadCount = 1 until approval is resolved.
+      mockActor({ id: 2, isSuperAdmin: true });
+      const rev2BeforeDecision = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(rev2BeforeDecision.body.unreadCount).toBe(1);
+
+      // Reviewer 2 rejects the approval -> pending notification for Reviewer 2 auto-resolves as read.
+      const rejectRes = await request(app)
+        .post(`/api/platform/approvals/${approvalId}/reject`)
+        .set('Authorization', `Bearer ${signToken(2)}`)
+        .send({ decisionNotes: 'تمديد العقد قيد المراجعة' });
+      expect(rejectRes.status).toBe(200);
+      expect(rejectRes.body.data.status).toBe('rejected');
+
+      const rev2AfterDecision = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(rev2AfterDecision.status).toBe(200);
+      expect(rev2AfterDecision.body.unreadCount).toBe(0);
+      expect(rev2AfterDecision.body.data[0].readAt).not.toBeNull();
+    });
+
+    it('excludes target user of user.mfa_reset from eligible reviewers and notifications', async () => {
+      const app = buildApp();
+
+      mockTx.users.findMany.mockImplementation(async ({ where }) => {
+        const excluded = new Set(where?.id?.notIn || []);
+        return [
+          { id: 1, is_active: true, is_super_admin: true },
+          { id: 2, is_active: true, is_super_admin: true },
+          { id: 3, is_active: true, is_super_admin: true },
+        ].filter((u) => !excluded.has(u.id));
+      });
+      mockTx.users.findUnique.mockImplementation(async ({ where }) => ({
+        id: where.id,
+        full_name: `User ${where.id}`,
+        email: `user${where.id}@cfms.local`,
+        is_active: true,
+        is_super_admin: true,
+      }));
+      mockTx.approval_requests.create.mockResolvedValue({
+        id: 512,
+        organization_id: null,
+        action: 'user.mfa_reset',
+        entity_type: 'user',
+        entity_id: 2,
+        requested_by_user_id: 1,
+        approved_by_user_id: null,
+        status: 'pending',
+        payload_snapshot: { reason: 'فقدان جهاز المصادقة' },
+        payload_hash: computeApprovalPayloadHash({ reason: 'فقدان جهاز المصادقة' }),
+        reason: 'فقدان جهاز المصادقة',
+        decision_notes: null,
+        expires_at: new Date(Date.now() + 3600000),
+        decided_at: null,
+        created_at: new Date(),
+        updated_at: new Date(),
+      });
+
+      mockActor({ id: 1, isSuperAdmin: true });
+      const createRes = await request(app)
+        .post('/api/platform/approvals')
+        .set('Authorization', `Bearer ${signToken(1)}`)
+        .send({
+          action: 'user.mfa_reset',
+          entityType: 'user',
+          entityId: 2,
+          payload: { reason: 'فقدان جهاز المصادقة' },
+          reason: 'فقدان جهاز المصادقة',
+        });
+      expect(createRes.status).toBe(201);
+
+      // User 2 is target of MFA reset => must NOT receive pending review notification
+      mockActor({ id: 2, isSuperAdmin: true });
+      const targetUserNotifs = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(targetUserNotifs.status).toBe(200);
+      expect(targetUserNotifs.body.data).toHaveLength(0);
+
+      // User 3 is independent Super Admin => receives notification
+      mockActor({ id: 3, isSuperAdmin: true });
+      const rev3Notifs = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(3)}`);
+      expect(rev3Notifs.status).toBe(200);
+      expect(rev3Notifs.body.data).toHaveLength(1);
+      expect(rev3Notifs.body.data[0].entityId).toBe(512);
+    });
+
+    it('enforces RBAC: rejects unauthenticated, non-super-admin operators, and tenant users', async () => {
+      const app = buildApp();
+
+      const unauthRes = await request(app).get('/api/platform/notifications');
+      expect(unauthRes.status).toBe(401);
+
+      // Ordinary platform operator without is_super_admin
+      mockActor({ id: 4, isSuperAdmin: false, platformPerms: ['platform.dashboard.read'] });
+      const operatorListRes = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(4)}`);
+      expect(operatorListRes.status).toBe(403);
+
+      const operatorReadRes = await request(app)
+        .patch('/api/platform/notifications/1/read')
+        .set('Authorization', `Bearer ${signToken(4)}`);
+      expect(operatorReadRes.status).toBe(403);
+
+      // Tenant user
+      mockActor({ id: 15, isSuperAdmin: false, tenantPerms: ['users.read'] });
+      const tenantListRes = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(15)}`);
+      expect(tenantListRes.status).toBe(403);
+    });
+  });
+
+  describe('Structured Approval Review Details & RBAC Redaction', () => {
+    it('redacts both payloadSnapshot and reviewSummary for non-super-admin platform operators', async () => {
+      const app = buildApp();
+      mockActor({ id: 4, isSuperAdmin: false, platformPerms: ['platform.tenant.lifecycle'] });
+
+      mockPrisma.approval_requests.findUnique.mockResolvedValue({
+        id: 801,
+        organization_id: null,
+        action: 'platform_role.update',
+        entity_type: 'role',
+        entity_id: 2,
+        requested_by_user_id: 1,
+        approved_by_user_id: null,
+        status: 'pending',
+        payload_snapshot: { nameAr: 'مدير عمليات محدث', permissionIds: [10, 11] },
+        payload_hash: 'hash',
+        reason: 'تعديل حساس',
+        decision_notes: null,
+        expires_at: new Date(Date.now() + 3600000),
+        decided_at: null,
+        created_at: new Date(),
+        updated_at: new Date(),
+        requested_by: { id: 1, full_name: 'Admin 1', email: 'a1@cfms.local' },
+        approved_by: null,
+      });
+
+      const res = await request(app)
+        .get('/api/platform/approvals/801')
+        .set('Authorization', `Bearer ${signToken(4)}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.data.payloadSnapshot).toBeNull();
+      expect(res.body.data.reviewSummary).toBeNull();
+    });
+
+    it('resolves real permission codes, field diffs, and omitted optional fields for platform_role.update', async () => {
+      const app = buildApp();
+      mockActor({ id: 2, isSuperAdmin: true });
+
+      mockPrisma.approval_requests.findUnique.mockResolvedValue({
+        id: 802,
+        organization_id: null,
+        action: 'platform_role.update',
+        entity_type: 'role',
+        entity_id: 3,
+        requested_by_user_id: 1,
+        approved_by_user_id: null,
+        status: 'pending',
+        payload_snapshot: {
+          nameAr: 'مشغل المنصة المحدث',
+          isActive: true,
+          permissionIds: [10, 12],
+          // nameEn and description omitted intentionally
+        },
+        payload_hash: 'hash',
+        reason: 'تحديث صلاحيات المشغل',
+        decision_notes: null,
+        expires_at: new Date(Date.now() + 3600000),
+        decided_at: null,
+        created_at: new Date(),
+        updated_at: new Date(),
+        requested_by: { id: 1, full_name: 'Admin 1', email: 'a1@cfms.local' },
+        approved_by: null,
+      });
+
+      mockPrisma.roles.findUnique.mockResolvedValue({
+        id: 3,
+        code: 'platform_operator',
+        name_ar: 'مشغل المنصة',
+        name_en: 'Platform Operator',
+        description: 'إدارة حسابات المنصة',
+        is_active: true,
+        is_system: false,
+        role_permissions: [
+          {
+            permissions: {
+              id: 10,
+              code: 'platform.dashboard.read',
+              module: 'platform',
+              description_ar: 'عرض لوحة تحكم المنصة',
+            },
+          },
+          {
+            permissions: {
+              id: 11,
+              code: 'platform.audit.read',
+              module: 'platform',
+              description_ar: 'عرض سجل التدقيق',
+            },
+          },
+        ],
+      });
+
+      mockPrisma.permissions.findMany.mockResolvedValue([
+        {
+          id: 10,
+          code: 'platform.dashboard.read',
+          module: 'platform',
+          description_ar: 'عرض لوحة تحكم المنصة',
+        },
+        {
+          id: 12,
+          code: 'platform.tenants.read',
+          module: 'platform',
+          description_ar: 'عرض بيانات المؤسسات',
+        },
+      ]);
+
+      const res = await request(app)
+        .get('/api/platform/approvals/802')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+
+      expect(res.status).toBe(200);
+      const summary = res.body.data.reviewSummary;
+      expect(summary).toBeTruthy();
+      expect(summary.operationMode).toBe('update');
+
+      // Permission diff uses real permission codes, never just numeric IDs
+      expect(summary.permissionDiff.omitted).toBe(false);
+      expect(summary.permissionDiff.added.map((p) => p.code)).toEqual(['platform.tenants.read']);
+      expect(summary.permissionDiff.removed.map((p) => p.code)).toEqual(['platform.audit.read']);
+      expect(summary.permissionDiff.unchanged.map((p) => p.code)).toEqual(['platform.dashboard.read']);
+      expect(summary.permissionDiff.added[0].descriptionAr).toBe('عرض بيانات المؤسسات');
+
+      // Field diffs include previous vs new and explicit 'omitted' marker for unsubmitted fields
+      const nameArField = summary.fieldChanges.find((f) => f.key === 'nameAr');
+      expect(nameArField.previousValue).toBe('مشغل المنصة');
+      expect(nameArField.newValue).toBe('مشغل المنصة المحدث');
+      expect(nameArField.status).toBe('changed');
+
+      const nameEnField = summary.fieldChanges.find((f) => f.key === 'nameEn');
+      expect(nameEnField.status).toBe('omitted');
+      expect(nameEnField.previousValue).toBe('Platform Operator');
+      expect(nameEnField.newValue).toBeNull();
+    });
+
+    it('explains role template policies, scopes, permission diffs, and omitted policy fields for role_template.update', async () => {
+      const app = buildApp();
+      mockActor({ id: 2, isSuperAdmin: true });
+
+      // Existing custom template stored in platform_settings
+      settingsStore.store.set('tenant_role_templates', {
+        templates: [
+          {
+            key: 'tenant_supervisor',
+            nameAr: 'مشرف الجهة',
+            nameEn: 'Tenant Supervisor',
+            description: 'إشراف الوحدات',
+            category: 'supervision',
+            recommendedScope: 'department',
+            updatePolicy: 'manual_opt_in',
+            status: 'published',
+            publishedScope: 'all_tenants',
+            targetOrganizationIds: [],
+            isBuiltIn: false,
+            syncedGlobalRoleId: null,
+            version: 1,
+            publishedAt: null,
+            publishedByUserId: null,
+            versionHistory: [],
+            updatedAt: new Date().toISOString(),
+            updatedByUserId: 1,
+            permissionCodes: ['complaints.read', 'complaints.assign'],
+          },
+        ],
+      });
+
+      mockPrisma.permissions.findMany.mockImplementation(async ({ where }) => {
+        const allPerms = [
+          { id: 21, code: 'complaints.read', module: 'complaints', description_ar: 'قراءة الشكاوى' },
+          { id: 22, code: 'complaints.assign', module: 'complaints', description_ar: 'إسناد الشكاوى' },
+          { id: 23, code: 'complaints.escalate', module: 'complaints', description_ar: 'تصعيد الشكاوى' },
+        ];
+        if (where?.code?.in) {
+          return allPerms.filter((p) => where.code.in.includes(p.code));
+        }
+        if (where?.id?.in) {
+          return allPerms.filter((p) => where.id.in.includes(p.id));
+        }
+        return allPerms;
+      });
+
+      mockPrisma.approval_requests.findUnique.mockResolvedValue({
+        id: 803,
+        organization_id: null,
+        action: 'role_template.update',
+        entity_type: 'role_template',
+        entity_id: null,
+        requested_by_user_id: 1,
+        approved_by_user_id: null,
+        status: 'pending',
+        payload_snapshot: {
+          key: 'tenant_supervisor',
+          nameAr: 'مشرف الجهة المعتمد',
+          updatePolicy: 'sync_system_role',
+          permissionIds: [21, 23],
+          // recommendedScope and category omitted intentionally
+        },
+        payload_hash: 'hash',
+        reason: 'مواءمة صلاحيات المشرف',
+        decision_notes: null,
+        expires_at: new Date(Date.now() + 3600000),
+        decided_at: null,
+        created_at: new Date(),
+        updated_at: new Date(),
+        requested_by: { id: 1, full_name: 'Admin 1', email: 'a1@cfms.local' },
+        approved_by: null,
+      });
+
+      const res = await request(app)
+        .get('/api/platform/approvals/803')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+
+      expect(res.status).toBe(200);
+      const summary = res.body.data.reviewSummary;
+      expect(summary.action).toBe('role_template.update');
+      expect(summary.permissionDiff.added.map((p) => p.code)).toEqual(['complaints.escalate']);
+      expect(summary.permissionDiff.removed.map((p) => p.code)).toEqual(['complaints.assign']);
+      expect(summary.permissionDiff.unchanged.map((p) => p.code)).toEqual(['complaints.read']);
+
+      const updatePolicy = summary.policyChanges.find((p) => p.key === 'updatePolicy');
+      expect(updatePolicy.changed).toBe(true);
+      expect(updatePolicy.omitted).toBe(false);
+      expect(updatePolicy.previousCode).toBe('manual_opt_in');
+      expect(updatePolicy.newCode).toBe('sync_system_role');
+      expect(updatePolicy.explanationAr).toContain('الدور النظامي');
+
+      const scopePolicy = summary.policyChanges.find((p) => p.key === 'recommendedScope');
+      expect(scopePolicy.omitted).toBe(true);
+      expect(scopePolicy.changed).toBe(false);
+      expect(scopePolicy.previousCode).toBe('department');
+      expect(scopePolicy.explanationAr).toContain('وحدة تنظيمية');
+    });
+
+    it('builds structured review summaries for super_admin.status_change, tenant.archive, and user.mfa_reset', async () => {
+      const app = buildApp();
+      mockActor({ id: 2, isSuperAdmin: true });
+
+      // 1) super_admin.status_change
+      mockPrisma.users.findUnique.mockImplementation(async ({ where }) => {
+        if (where.id === 9) {
+          return {
+            id: 9,
+            full_name: 'Nadia Platform',
+            email: 'nadia@cfms.local',
+            is_active: true,
+            is_super_admin: false,
+          };
+        }
+        return {
+          id: 2,
+          full_name: 'Reviewer 2',
+          email: 'user2@cfms.local',
+          is_active: true,
+          is_super_admin: true,
+          default_organization_id: null,
+        };
+      });
+
+      mockPrisma.approval_requests.findUnique.mockResolvedValueOnce({
+        id: 804,
+        organization_id: null,
+        action: 'super_admin.status_change',
+        entity_type: 'user',
+        entity_id: 9,
+        requested_by_user_id: 1,
+        approved_by_user_id: null,
+        status: 'pending',
+        payload_snapshot: { isSuperAdmin: true },
+        payload_hash: 'hash',
+        reason: 'ترقية مدير أعلى',
+        decision_notes: null,
+        expires_at: new Date(Date.now() + 3600000),
+        decided_at: null,
+        created_at: new Date(),
+        updated_at: new Date(),
+        requested_by: { id: 1, full_name: 'Admin 1', email: 'a1@cfms.local' },
+        approved_by: null,
+      });
+
+      const saRes = await request(app)
+        .get('/api/platform/approvals/804')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(saRes.status).toBe(200);
+      expect(saRes.body.data.reviewSummary.operationMode).toBe('state_change');
+      const saField = saRes.body.data.reviewSummary.fieldChanges.find((f) => f.key === 'isSuperAdmin');
+      expect(saField.status).toBe('changed');
+      expect(saField.previousValue).toContain('بدون Super Admin');
+      expect(saField.newValue).toContain('Super Admin');
+
+      // 2) tenant.archive
+      mockPrisma.organizations.findUnique.mockResolvedValueOnce({
+        id: 7,
+        legal_name: 'Alpha Org',
+        short_name: 'Alpha',
+        slug: 'ALPHA',
+        lifecycle_status: 'active',
+        is_active: true,
+      });
+      mockPrisma.approval_requests.findUnique.mockResolvedValueOnce({
+        id: 805,
+        organization_id: 7,
+        action: 'tenant.archive',
+        entity_type: 'organization',
+        entity_id: 7,
+        requested_by_user_id: 1,
+        approved_by_user_id: null,
+        status: 'pending',
+        payload_snapshot: { reason: 'أرشفة نهاية العام' },
+        payload_hash: 'hash',
+        reason: 'أرشفة نهاية العام',
+        decision_notes: null,
+        expires_at: new Date(Date.now() + 3600000),
+        decided_at: null,
+        created_at: new Date(),
+        updated_at: new Date(),
+        requested_by: { id: 1, full_name: 'Admin 1', email: 'a1@cfms.local' },
+        approved_by: null,
+      });
+
+      const archiveRes = await request(app)
+        .get('/api/platform/approvals/805')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(archiveRes.status).toBe(200);
+      expect(archiveRes.body.data.reviewSummary.targetSummary.titleAr).toContain('ALPHA');
+      expect(archiveRes.body.data.reviewSummary.expectedImpactAr).toContain('مؤرشفة');
+
+      // 3) user.mfa_reset
+      mockPrisma.users.findUnique.mockImplementation(async ({ where }) => {
+        if (where.id === 9) {
+          return {
+            id: 9,
+            full_name: 'Nadia Platform',
+            email: 'nadia@cfms.local',
+            mfa_enabled: true,
+            mfa_enrolled_at: new Date(),
+          };
+        }
+        return {
+          id: 2,
+          full_name: 'Reviewer 2',
+          email: 'user2@cfms.local',
+          is_active: true,
+          is_super_admin: true,
+          default_organization_id: null,
+        };
+      });
+      mockPrisma.approval_requests.findUnique.mockResolvedValueOnce({
+        id: 806,
+        organization_id: null,
+        action: 'user.mfa_reset',
+        entity_type: 'user',
+        entity_id: 9,
+        requested_by_user_id: 1,
+        approved_by_user_id: null,
+        status: 'pending',
+        payload_snapshot: { reason: 'فقدان الهاتف' },
+        payload_hash: 'hash',
+        reason: 'فقدان الهاتف',
+        decision_notes: null,
+        expires_at: new Date(Date.now() + 3600000),
+        decided_at: null,
+        created_at: new Date(),
+        updated_at: new Date(),
+        requested_by: { id: 1, full_name: 'Admin 1', email: 'a1@cfms.local' },
+        approved_by: null,
+      });
+
+      const mfaRes = await request(app)
+        .get('/api/platform/approvals/806')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(mfaRes.status).toBe(200);
+      expect(mfaRes.body.data.reviewSummary.action).toBe('user.mfa_reset');
+      expect(mfaRes.body.data.reviewSummary.fieldChanges.some((f) => f.key === 'mfaEnabled')).toBe(true);
+      expect(mfaRes.body.data.reviewSummary.fieldChanges.some((f) => f.key === 'reason')).toBe(true);
+    });
+  });
+
+  describe('Frontend review & notifications integration contract', () => {
+    it('replaces raw JSON.stringify payload rendering and wires platform NotificationCenter', () => {
+      const dashboardPath = path.resolve(__dirname, '../../frontend/src/pages/admin/PlatformDashboardPage.tsx');
+      const reviewDetailsPath = path.resolve(__dirname, '../../frontend/src/components/admin/platform/ApprovalReviewDetails.tsx');
+      const notificationCenterPath = path.resolve(__dirname, '../../frontend/src/components/admin/NotificationCenter.tsx');
+      const headerPath = path.resolve(__dirname, '../../frontend/src/components/shell/Header.tsx');
+
+      const dashboardSource = fs.readFileSync(dashboardPath, 'utf8');
+      const reviewDetailsSource = fs.readFileSync(reviewDetailsPath, 'utf8');
+      const notificationCenterSource = fs.readFileSync(notificationCenterPath, 'utf8');
+      const headerSource = fs.readFileSync(headerPath, 'utf8');
+
+      expect(dashboardSource).not.toContain('JSON.stringify');
+      expect(reviewDetailsSource).not.toContain('JSON.stringify');
+      expect(dashboardSource).toContain('<ApprovalReviewDetails');
+      expect(dashboardSource).toContain('PLATFORM_NOTIFICATIONS_REFRESH_EVENT');
+
+      expect(notificationCenterSource).toContain("scope?: 'tenant' | 'platform'");
+      expect(notificationCenterSource).toContain('fetchPlatformNotifications');
+      expect(notificationCenterSource).toContain('markPlatformNotificationRead');
+      expect(notificationCenterSource).toContain('/admin/platform?approvalId=');
+      expect(notificationCenterSource).toContain('PLATFORM_NOTIFICATIONS_REFRESH_EVENT');
+
+      expect(headerSource).toContain("scope={isPlatformRoute ? 'platform' : 'tenant'}");
+    });
+  });
+});

@@ -563,7 +563,7 @@ describe('isolated PostgreSQL test infrastructure unit contracts', () => {
       expect(m34).toContain('JOIN pg_catalog.pg_namespace');
       expect(m34).toContain('FROM pg_catalog.pg_roles');
       expect(m34).toContain('LEFT JOIN pg_catalog.pg_roles');
-      expect(m34).toContain('v_actual_policy.polcmd IS DISTINCT FROM CASE');
+      expect(m34).toContain('v_actual_policy.polcmd::text IS DISTINCT FROM CASE');
       expect(m34).toContain('v_actual_policy.polpermissive IS DISTINCT FROM v_expected_policy.permissive');
       expect(m34).toContain('v_actual_roles IS DISTINCT FROM v_expected_policy.roles');
       expect(m34).toContain('pg_catalog.pg_get_expr');

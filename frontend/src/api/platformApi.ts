@@ -609,6 +609,7 @@ export interface PlatformAuditLog {
   action: string;
   entityType: string;
   entityId: number | null;
+  ipAddress: string | null;
   metadata: Record<string, unknown> | null;
   createdAt: string;
 }
@@ -619,6 +620,10 @@ export interface PlatformAuditListParams {
   entityType?: string;
   entityId?: string;
   organizationId?: string;
+  action?: string;
+  search?: string;
+  dateFrom?: string;
+  dateTo?: string;
 }
 
 export interface PlatformAuditListResponse {
@@ -640,6 +645,10 @@ export const fetchPlatformAuditLogs = async (
   if (params.entityType) query.entityType = params.entityType;
   if (params.entityId) query.entityId = params.entityId;
   if (params.organizationId) query.organizationId = params.organizationId;
+  if (params.action) query.action = params.action;
+  if (params.search) query.search = params.search;
+  if (params.dateFrom) query.dateFrom = params.dateFrom;
+  if (params.dateTo) query.dateTo = params.dateTo;
 
   const response = await axiosClient.get<ApiEnvelope<PlatformAuditLog[]>>('/platform/audit-logs', { params: query });
   return {

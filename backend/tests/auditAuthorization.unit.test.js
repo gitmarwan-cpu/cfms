@@ -43,4 +43,11 @@ describe('audit.view authorization contract', () => {
     const [error] = next.mock.calls[0];
     expect(error).toMatchObject({ statusCode: 403 });
   });
+
+  it('keeps audit permission tenant-scoped', () => {
+    const next = invokeAuditAuthorization({
+      permissions: [{ code: 'audit.view', organizationId: 18, orgUnitId: null }],
+    });
+    expect(next.mock.calls[0][0]).toMatchObject({ statusCode: 403 });
+  });
 });

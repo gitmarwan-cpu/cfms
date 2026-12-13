@@ -798,7 +798,7 @@ export interface OrganizationSettings {
 }
 export interface OrgUnitType { id: number; code: string; nameAr: string; nameEn: string | null; hierarchyLevel: number; isActive: boolean; allowedParentTypeId: number | null; }
 export interface SlaRule { id: number; name: string; complaintType: 'complaint' | 'proposal' | null; categoryItemId: number | null; priorityItemId: number | null; isSensitive: boolean | null; firstResponseHours: number; resolutionHours: number; escalationIntervalHours: number; maxEscalationLevel: number; isActive: boolean; createdAt: string; updatedAt: string; }
-export interface AuditLog { id: number; actor: UserRef | null; action: string; entityType: string; entityId: number | null; metadata: unknown; createdAt: string; }
+export interface AuditLog { id: number; actor: UserRef | null; action: string; entityType: string; entityId: number | null; ipAddress?: string | null; metadata: unknown; createdAt: string; }
 export interface RoleTemplate {
   key: string;
   nameAr: string;
@@ -846,7 +846,7 @@ export const fetchSlaRules = () => unwrap<SlaRule[]>(axiosClient.get('/sla-rules
 export const createSlaRule = (payload: Record<string, unknown>) => unwrap<SlaRule>(axiosClient.post('/sla-rules', payload));
 export const updateSlaRule = (id: number, payload: Record<string, unknown>) => unwrap<SlaRule>(axiosClient.patch(`/sla-rules/${id}`, payload));
 export const evaluateSla = () => unwrap<{ evaluated: number; overdue: number; escalated: number }>(axiosClient.post('/sla-rules/evaluate'));
-export const fetchAuditLogs = async (params: { page?: number; limit?: number; entityType?: string; entityId?: string } = {}) => {
+export const fetchAuditLogs = async (params: { page?: number; limit?: number; entityType?: string; entityId?: string; action?: string; search?: string; dateFrom?: string; dateTo?: string } = {}) => {
   const response = await axiosClient.get<{ data: AuditLog[]; pagination: PaginationInfo }>('/audit-logs', { params });
   return response.data;
 };

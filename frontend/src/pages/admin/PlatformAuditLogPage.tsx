@@ -17,12 +17,21 @@ const ENTITY_TYPES: { value: string; label: string }[] = [
   { value: 'user', label: 'المستخدم' },
   { value: 'user_organization', label: 'عضوية المستخدم' },
   { value: 'user_role', label: 'تعيين دور' },
+  { value: 'user_platform_role', label: 'دور منصة لمستخدم' },
+  { value: 'user_permission_override', label: 'صلاحية فردية' },
+  { value: 'user_session', label: 'جلسة مستخدم' },
   { value: 'role', label: 'الدور' },
+  { value: 'role_template', label: 'قالب دور معياري' },
   { value: 'organization', label: 'المؤسسة' },
   { value: 'organization_node', label: 'الوحدة التنظيمية' },
   { value: 'reference_item', label: 'البيانات المرجعية' },
   { value: 'notification', label: 'الإشعار' },
   { value: 'sla_rule', label: 'قاعدة SLA' },
+  { value: 'approval_request', label: 'طلب موافقة مزدوجة' },
+  { value: 'impersonation_session', label: 'جلسة دخول بالنيابة' },
+  { value: 'platform_settings', label: 'إعدادات المنصة' },
+  { value: 'platform_dashboard', label: 'لوحة عمليات المنصة' },
+  { value: 'platform_metrics', label: 'مؤشرات المنصة' },
 ];
 
 export default function PlatformAuditLogPage() {
@@ -32,11 +41,22 @@ export default function PlatformAuditLogPage() {
   const [entityType, setEntityType] = useState('');
   const [entityId, setEntityId] = useState('');
   const [organizationId, setOrganizationId] = useState('');
+  const [search, setSearch] = useState('');
+  const [actionFilter, setActionFilter] = useState('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [detail, setDetail] = useState<PlatformAuditLog | null>(null);
 
-  const hasFilters = entityType !== '' || entityId.trim() !== '' || organizationId.trim() !== '';
+  const hasFilters =
+    entityType !== ''
+    || entityId.trim() !== ''
+    || organizationId.trim() !== ''
+    || search.trim() !== ''
+    || actionFilter.trim() !== ''
+    || dateFrom !== ''
+    || dateTo !== '';
 
   const load = () => {
     setLoading(true);
@@ -47,6 +67,10 @@ export default function PlatformAuditLogPage() {
       entityType: entityType || undefined,
       entityId: entityId.trim() || undefined,
       organizationId: organizationId.trim() || undefined,
+      search: search.trim() || undefined,
+      action: actionFilter.trim() || undefined,
+      dateFrom: dateFrom ? new Date(dateFrom).toISOString() : undefined,
+      dateTo: dateTo ? new Date(`${dateTo}T23:59:59.999Z`).toISOString() : undefined,
     })
       .then((res) => {
         setItems(res.data);
@@ -56,13 +80,17 @@ export default function PlatformAuditLogPage() {
       .finally(() => setLoading(false));
   };
 
-  useEffect(load, [page, entityType, entityId, organizationId]);
+  useEffect(load, [page, entityType, entityId, organizationId, search, actionFilter, dateFrom, dateTo]);
 
   const resetFilters = () => {
     setPage(1);
     setEntityType('');
     setEntityId('');
     setOrganizationId('');
+    setSearch('');
+    setActionFilter('');
+    setDateFrom('');
+    setDateTo('');
   };
 
   const getEntityLabel = (type: string) => {
@@ -127,6 +155,29 @@ export default function PlatformAuditLogPage() {
       />
       <FilterBar onReset={hasFilters ? resetFilters : undefined} resetLabel="مسح عوامل التصفية">
         <label className="field au-filter-field">
+          <span className="au-filter-label">بحث عام</span>
+          <input
+            value={search}
+            onChange={(event) => {
+              setPage(1);
+              setSearch(event.target.value);
+            }}
+            placeholder="المستخدم، العملية، الكيان..."
+          />
+        </label>
+        <label className="field au-filter-field">
+          <span className="au-filter-label">العملية</span>
+          <input
+            dir="ltr"
+            value={actionFilter}
+            onChange={(event) => {
+              setPage(1);
+              setActionFilter(event.target.value);
+            }}
+            placeholder="مثال: role_template.published"
+          />
+        </label>
+        <label className="field au-filter-field">
           <span className="au-filter-label">نوع الكيان</span>
           <select
             value={entityType}
@@ -166,6 +217,28 @@ export default function PlatformAuditLogPage() {
             }}
             placeholder="مثال: 1"
             inputMode="numeric"
+          />
+        </label>
+        <label className="field au-filter-field">
+          <span className="au-filter-label">من تاريخ</span>
+          <input
+            type="date"
+            value={dateFrom}
+            onChange={(event) => {
+              setPage(1);
+              setDateFrom(event.target.value);
+            }}
+          />
+        </label>
+        <label className="field au-filter-field">
+          <span className="au-filter-label">إلى تاريخ</span>
+          <input
+            type="date"
+            value={dateTo}
+            onChange={(event) => {
+              setPage(1);
+              setDateTo(event.target.value);
+            }}
           />
         </label>
         {hasFilters && (
@@ -217,6 +290,10 @@ export default function PlatformAuditLogPage() {
               <div>
                 <div className="admin-detail-label">معرّف الكيان</div>
                 <div className="admin-detail-value">{detail.entityId ?? '—'}</div>
+              </div>
+              <div>
+                <div className="admin-detail-label">عنوان IP</div>
+                <div className="admin-detail-value" dir="ltr">{detail.ipAddress || '—'}</div>
               </div>
               <div>
                 <div className="admin-detail-label">المؤسسة</div>

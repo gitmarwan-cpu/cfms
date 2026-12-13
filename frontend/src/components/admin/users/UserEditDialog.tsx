@@ -1,5 +1,6 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { FormDialog } from '../AdminUi';
+import { fetchOrganizationNodes, type OrganizationNodeDto } from '../../../api/adminApi';
 import { updateUser, type ManagedUser, type UpdateUserInput } from '../../../api/usersApi';
 import type { ApiClientError } from '../../../api/axiosClient';
 
@@ -12,19 +13,32 @@ interface UserEditDialogProps {
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /**
- * Edit-user dialog backed by PUT /users/:userId (users.manage).
- *
- * Supports: fullName, email.
- * primaryOrganizationNodeId is intentionally omitted from this dialog because
- * the organization hierarchy selector requires a backend org-structure endpoint
- * call to list available nodes. The field can be added when that context is
- * available. Raw numeric ID entry is not shown to the user.
+ * Edit-user dialog backed by PUT /users/:userId (users.update / users.manage).
+ * Supports: fullName, email, primaryOrganizationNodeId.
  */
 export default function UserEditDialog({ user, onClose, onSaved }: UserEditDialogProps) {
   const [fullName, setFullName] = useState(user.fullName);
   const [email, setEmail] = useState(user.email);
+  const [primaryNodeId, setPrimaryNodeId] = useState<string>(
+    user.primaryOrganizationNodeId ? String(user.primaryOrganizationNodeId) : ''
+  );
+  const [nodes, setNodes] = useState<OrganizationNodeDto[]>([]);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let mounted = true;
+    fetchOrganizationNodes()
+      .then((list) => {
+        if (mounted) setNodes(list);
+      })
+      .catch(() => {
+        if (mounted) setNodes([]);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -42,9 +56,13 @@ export default function UserEditDialog({ user, onClose, onSaved }: UserEditDialo
       return;
     }
 
+    const nextNodeId = primaryNodeId ? Number(primaryNodeId) : null;
     const payload: UpdateUserInput = {};
     if (trimmedName !== user.fullName) payload.fullName = trimmedName;
     if (trimmedEmail !== user.email) payload.email = trimmedEmail;
+    if (nextNodeId !== (user.primaryOrganizationNodeId ?? null)) {
+      payload.primaryOrganizationNodeId = nextNodeId;
+    }
 
     if (Object.keys(payload).length === 0) {
       onClose();
@@ -94,24 +112,22 @@ export default function UserEditDialog({ user, onClose, onSaved }: UserEditDialo
             required
           />
         </label>
-        {user.primaryOrganizationNode && (
-          <div className="field admin-field--full">
-            <span style={{ display: 'block', fontSize: '13px', color: 'var(--color-text-muted)', marginBottom: '4px' }}>
-              العقدة التنظيمية الحالية
-            </span>
-            <span style={{ fontSize: '14px' }}>
-              {user.primaryOrganizationNode.legalName}
-              {user.primaryOrganizationNode.code && (
-                <span style={{ color: 'var(--color-text-muted)', marginInlineEnd: '6px' }}>
-                  ({user.primaryOrganizationNode.code})
-                </span>
-              )}
-            </span>
-            <small style={{ display: 'block', marginTop: '4px', color: 'var(--color-text-muted)' }}>
-              لتغيير العقدة التنظيمية، استخدم قسم «الهيكل التنظيمي».
-            </small>
-          </div>
-        )}
+        <label className="field admin-field--full">
+          الوحدة التنظيمية الأساسية
+          <select
+            value={primaryNodeId}
+            onChange={(e) => setPrimaryNodeId(e.target.value)}
+          >
+            <option value="">غير محددة (على مستوى المؤسسة)</option>
+            {nodes
+              .filter((node) => node.isActive || node.id === user.primaryOrganizationNodeId)
+              .map((node) => (
+                <option key={node.id} value={node.id}>
+                  {node.name}{node.code ? ` (${node.code})` : ''}{!node.isActive ? ' — غير مفعّلة' : ''}
+                </option>
+              ))}
+          </select>
+        </label>
       </div>
     </FormDialog>
   );

@@ -56,13 +56,14 @@ export default function UserCreateDialog({ roles, onClose, onCreated }: UserCrea
   const authorizedNodes = useMemo(() => {
     if (!user?.permissions || currentOrganizationId === null) return [];
     const managePerms = user.permissions.filter(
-      (p) => p.code === 'users.manage' && p.organizationId === currentOrganizationId
+      (p) => (p.code === 'users.create' || p.code === 'users.manage') && p.organizationId === currentOrganizationId
     );
+    const deniedIds = new Set(managePerms.flatMap((p) => p.deniedOrgUnitIds ?? []));
     const isTenantWide = managePerms.some((p) => p.orgUnitId === null);
     const allowedNodeIds = new Set(
       managePerms.map((p) => p.orgUnitId).filter((id): id is number => typeof id === 'number')
     );
-    return nodes.filter((n) => n.isActive && (isTenantWide || allowedNodeIds.has(n.id)));
+    return nodes.filter((n) => n.isActive && !deniedIds.has(n.id) && (isTenantWide || allowedNodeIds.has(n.id)));
   }, [nodes, user?.permissions, currentOrganizationId]);
 
   const toggleNode = (nodeId: number) => {

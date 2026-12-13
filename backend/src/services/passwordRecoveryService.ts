@@ -3,8 +3,8 @@ import bcrypt from 'bcryptjs';
 import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
 import { validatePasswordPolicy } from '../validations/passwordPolicy';
-import { recordAuditEvent } from './auditService';
-import { revokeAllSessionsForUser } from './sessionService';
+import { recordAuditEvent } from './auditService'; import { revokeAllSessionsForUser } from './sessionService';
+import { runWithRlsContext } from '../utils/rlsContext';
 
 const PASSWORD_SALT_ROUNDS = 10;
 const RESET_TOKEN_BYTES = 32;
@@ -62,7 +62,7 @@ export const resetPasswordWithToken = async (token: string, newPassword: string)
   const now = new Date();
   const passwordHash = await bcrypt.hash(newPassword, PASSWORD_SALT_ROUNDS);
 
-  await prisma.$transaction(async (tx) => {
+  await runWithRlsContext({ mode: 'auth_anonymous' }, () => prisma.$transaction(async (tx) => {
     const resetToken = await tx.password_reset_tokens.findFirst({
       where: {
         token_hash: tokenHash,
@@ -91,6 +91,7 @@ export const resetPasswordWithToken = async (token: string, newPassword: string)
       data: { password_hash: passwordHash, write_date: now },
       select: { id: true },
     });
+
     await revokeAllSessionsForUser(tx, resetToken.user_id, resetToken.user_id, 'password_reset');
 
     await recordAuditEvent(tx, {
@@ -101,5 +102,5 @@ export const resetPasswordWithToken = async (token: string, newPassword: string)
       entityId: resetToken.user_id,
       metadata: { method: 'email' },
     });
-  });
+  }));
 };

@@ -5,7 +5,9 @@ import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
 import { decryptSecret, encryptSecret } from '../utils/encryption';
 import { recordAuditEvent } from './auditService';
+import { consumeApprovedRequest } from './approvalService';
 import { revokeAllSessionsForUser } from './sessionService';
+import { extractErrorCode, recordBlockedSuperAdminAuditEvent } from './superAdminInvariant';
 
 type DbClient = typeof prisma | Prisma.TransactionClient;
 
@@ -158,6 +160,26 @@ export const beginTotpEnrollment = async (userId: number) => {
     // QR image rendering requires external dependency approval (`qrcode`).
     qrRenderingSupported: false,
   };
+};
+
+const MAX_MFA_RESET_REASON_LENGTH = 500;
+
+const toPositiveInt = (value: unknown): number | null => {
+  const parsed = typeof value === 'number' ? value : Number(value);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+};
+
+export const normalizeMfaResetReason = (reason: unknown): string | null => {
+  if (reason === undefined || reason === null) return null;
+  if (typeof reason !== 'string') {
+    throw new ApiError(422, 'سبب إعادة تعيين المصادقة متعددة العوامل يجب أن يكون نصاً');
+  }
+  const trimmed = reason.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > MAX_MFA_RESET_REASON_LENGTH) {
+    throw new ApiError(422, `سبب إعادة تعيين المصادقة متعددة العوامل يجب ألا يتجاوز ${MAX_MFA_RESET_REASON_LENGTH} حرف`);
+  }
+  return trimmed;
 };
 
 const lockUserRowForUpdate = async (tx: DbClient, userId: number): Promise<void> => {
@@ -467,6 +489,183 @@ export const disableTotp = async (
       },
     });
   });
+};
+
+export interface AdminMfaResetOptions {
+  reason?: unknown;
+  approvalRequestId?: unknown;
+}
+
+export interface AdminMfaResetResult {
+  userId: number;
+  mfaEnabled: false;
+  mfaEnrolledAt: null;
+  revokedSessionsCount: number;
+}
+
+/**
+ * Atomically clears all MFA credentials for a target user, revokes all active
+ * sessions, and records a platform-scoped audit entry within the caller's transaction.
+ */
+export const resetUserMfaInTransaction = async (
+  tx: Prisma.TransactionClient,
+  targetUserId: number,
+  actorUserId: number,
+  options: { reason?: string | null; approvalRequestId?: number | null } = {}
+): Promise<AdminMfaResetResult> => {
+  const parsedTargetUserId = toPositiveInt(targetUserId);
+  const parsedActorUserId = toPositiveInt(actorUserId);
+  if (!parsedTargetUserId) throw new ApiError(422, 'معرّف المستخدم غير صالح');
+  if (!parsedActorUserId) throw new ApiError(403, 'مستخدم المنصة غير صالح');
+
+  if (parsedTargetUserId === parsedActorUserId) {
+    throw new ApiError(403, 'لا يمكنك إعادة تعيين المصادقة متعددة العوامل لحسابك بنفسك', {
+      code: 'SELF_MFA_RESET_FORBIDDEN',
+    });
+  }
+
+  if (typeof (tx as any).users?.findUnique === 'function') {
+    const actor = await tx.users.findUnique({
+      where: { id: parsedActorUserId },
+      select: { id: true, is_active: true, is_super_admin: true },
+    });
+    if (!actor || !actor.is_active || !Boolean(actor.is_super_admin)) {
+      throw new ApiError(403, 'فقط المدير الأعلى النشط للمنصة يملك صلاحية إعادة تعيين المصادقة متعددة العوامل', {
+        code: 'PROTECTED_SUPER_ADMIN_REQUIRED',
+      });
+    }
+  }
+
+  await lockUserRowForUpdate(tx, parsedTargetUserId);
+
+  const targetUser = await tx.users.findUnique({
+    where: { id: parsedTargetUserId },
+    select: {
+      id: true,
+      is_active: true,
+      is_super_admin: true,
+      mfa_enabled: true,
+      mfa_enrolled_at: true,
+      mfa_secret_encrypted: true,
+    },
+  });
+  if (!targetUser) {
+    throw new ApiError(404, 'المستخدم غير موجود');
+  }
+  if (!targetUser.mfa_enabled && !targetUser.mfa_secret_encrypted && !targetUser.mfa_enrolled_at) {
+    throw new ApiError(409, 'المصادقة متعددة العوامل غير مفعّلة لهذا الحساب', {
+      code: 'MFA_NOT_ENABLED',
+    });
+  }
+
+  const now = new Date();
+  await tx.users.update({
+    where: { id: targetUser.id },
+    data: {
+      mfa_enabled: false,
+      mfa_secret_encrypted: null,
+      mfa_recovery_hashes: [],
+      mfa_enrolled_at: null,
+      write_date: now,
+      write_uid: parsedActorUserId,
+    },
+    select: { id: true },
+  });
+
+  const revokedSessionsCount = await revokeAllSessionsForUser(
+    tx,
+    targetUser.id,
+    parsedActorUserId,
+    'mfa_admin_reset'
+  );
+
+  await recordAuditEvent(tx, {
+    organizationId: null,
+    actorUserId: parsedActorUserId,
+    action: 'auth.mfa.admin_reset',
+    entityType: 'user',
+    entityId: targetUser.id,
+    metadata: {
+      source: 'platform',
+      operation: 'platform.user.mfa_reset',
+      targetUserId: targetUser.id,
+      reason: options.reason ?? null,
+      approvalRequestId: options.approvalRequestId ?? null,
+      revokedSessionsCount,
+      wasMfaEnabled: Boolean(targetUser.mfa_enabled),
+    },
+  });
+
+  return {
+    userId: targetUser.id,
+    mfaEnabled: false,
+    mfaEnrolledAt: null,
+    revokedSessionsCount,
+  };
+};
+
+/**
+ * Executes an administrative MFA reset after consuming a bound Four-Eyes approval
+ * request. Never permits self-reset or unapproved direct execution.
+ */
+export const adminResetUserMfa = async (
+  targetUserIdInput: unknown,
+  actorUserIdInput: unknown,
+  options: AdminMfaResetOptions = {}
+): Promise<AdminMfaResetResult> => {
+  const parsedTargetUserId = toPositiveInt(targetUserIdInput);
+  const parsedActorUserId = toPositiveInt(actorUserIdInput);
+  if (!parsedTargetUserId) throw new ApiError(422, 'معرّف المستخدم غير صالح');
+  if (!parsedActorUserId) throw new ApiError(403, 'مستخدم المنصة غير صالح');
+
+  const normalizedReason = normalizeMfaResetReason(options.reason);
+
+  if (parsedTargetUserId === parsedActorUserId) {
+    await recordBlockedSuperAdminAuditEvent({
+      actorUserId: parsedActorUserId,
+      action: 'mfa.reset_blocked',
+      entityType: 'user',
+      entityId: parsedTargetUserId,
+      targetUserId: parsedTargetUserId,
+      reason: 'SELF_MFA_RESET_FORBIDDEN',
+      operation: 'platform.user.mfa_reset',
+    });
+    throw new ApiError(403, 'لا يمكنك إعادة تعيين المصادقة متعددة العوامل لحسابك بنفسك', {
+      code: 'SELF_MFA_RESET_FORBIDDEN',
+    });
+  }
+
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const consumed = await consumeApprovedRequest(tx, {
+        approvalRequestId: options.approvalRequestId,
+        expectedAction: 'user.mfa_reset',
+        expectedEntityType: 'user',
+        expectedEntityId: parsedTargetUserId,
+        expectedPayload: { reason: normalizedReason },
+        executorUserId: parsedActorUserId,
+      });
+
+      return resetUserMfaInTransaction(tx, parsedTargetUserId, parsedActorUserId, {
+        reason: normalizedReason,
+        approvalRequestId: consumed.id,
+      });
+    });
+  } catch (error: unknown) {
+    const code = extractErrorCode(error);
+    if (code === 'PROTECTED_SUPER_ADMIN_REQUIRED' || code === 'SELF_MFA_RESET_FORBIDDEN') {
+      await recordBlockedSuperAdminAuditEvent({
+        actorUserId: parsedActorUserId,
+        action: 'mfa.reset_blocked',
+        entityType: 'user',
+        entityId: parsedTargetUserId,
+        targetUserId: parsedTargetUserId,
+        reason: code,
+        operation: 'platform.user.mfa_reset',
+      });
+    }
+    throw error;
+  }
 };
 
 export const assertRecentMfaVerification = async (

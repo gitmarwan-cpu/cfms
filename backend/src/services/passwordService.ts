@@ -4,6 +4,8 @@ import ApiError from '../utils/ApiError';
 import { validatePasswordPolicy } from '../validations/passwordPolicy';
 import { recordAuditEvent } from './auditService';
 import { revokeAllSessionsForUser } from './sessionService';
+import { extractErrorCode, recordBlockedSuperAdminAuditEvent } from './superAdminInvariant';
+import { assertTenantIsolatedAccountTarget } from './userAdminService';
 
 /**
  * Password lifecycle service (Phase 3).
@@ -89,8 +91,13 @@ export const changeOwnPassword = async (
  * other user (including one existing only in another tenant) yields 404 so
  * cross-tenant account existence is never leaked.
  *
- * Sessions are validated against the server-side registry and are revoked in the
- * same transaction as a password reset.
+ * Cross-boundary protection: refuses to reset passwords of users holding an
+ * active platform role (including `platform_admin`) or active memberships in
+ * multiple organizations inside a locked transaction.
+ *
+ * All existing sessions are revoked in the same transaction as the password
+ * change. JWT verification consults the server-side session registry, so this
+ * is an immediate backend-enforced invalidation rather than browser cleanup.
  */
 export const adminResetUserPassword = async (
   organizationId: unknown,
@@ -112,41 +119,51 @@ export const adminResetUserPassword = async (
 
   enforcePolicy(newPassword);
 
-  const membership = await prisma.user_organizations.findFirst({
-    where: {
-      user_id: parsedTargetUserId,
-      organization_id: parsedOrganizationId,
-      is_active: true,
-    },
-    select: { id: true },
-  });
-  // 404 — not 403/400 — so the caller cannot discover whether the user exists
-  // in a different tenant.
-  if (!membership) throw new ApiError(404, USER_NOT_FOUND);
-
-  const target = await prisma.users.findUnique({
-    where: { id: parsedTargetUserId },
-    select: { id: true },
-  });
-  if (!target) throw new ApiError(404, USER_NOT_FOUND);
-
   const passwordHash = await bcrypt.hash(newPassword, PASSWORD_SALT_ROUNDS);
 
-  await prisma.$transaction(async (tx) => {
-    await tx.users.update({
-      where: { id: target.id },
-      data: { password_hash: passwordHash, write_date: new Date() },
-      select: { id: true },
-    });
-    await revokeAllSessionsForUser(tx, target.id, actorUserId ?? null, 'password_reset');
+  try {
+    await prisma.$transaction(async (tx) => {
+      await assertTenantIsolatedAccountTarget(tx, parsedOrganizationId, parsedTargetUserId, {
+        platformAdminCode: 'PLATFORM_ADMIN_TENANT_PASSWORD_RESET_FORBIDDEN',
+        platformAdminMessage: 'لا يمكن إعادة تعيين كلمة مرور حساب يحمل دوراً على مستوى المنصة من خلال لوحة إدارة المؤسسة',
+        crossTenantOrPlatformMessage:
+          'لا يمكن إعادة تعيين كلمة مرور حساب ينتمي لأكثر من مؤسسة أو يحمل دوراً على مستوى المنصة من لوحة إدارة المؤسسة',
+      });
 
-    await recordAuditEvent(tx, {
-      organizationId: parsedOrganizationId,
-      actorUserId: actorUserId ?? null,
-      action: 'user.password_reset',
-      entityType: 'user',
-      entityId: target.id,
-      metadata: { method: 'admin', byUserId: actorUserId ?? null },
+      const target = await tx.users.findUnique({
+        where: { id: parsedTargetUserId },
+        select: { id: true },
+      });
+      if (!target) throw new ApiError(404, USER_NOT_FOUND);
+
+      await tx.users.update({
+        where: { id: target.id },
+        data: { password_hash: passwordHash, write_date: new Date() },
+        select: { id: true },
+      });
+      await revokeAllSessionsForUser(tx, target.id, actorUserId ?? null, 'password_reset');
+
+      await recordAuditEvent(tx, {
+        organizationId: parsedOrganizationId,
+        actorUserId: actorUserId ?? null,
+        action: 'user.password_reset',
+        entityType: 'user',
+        entityId: target.id,
+        metadata: { method: 'admin', byUserId: actorUserId ?? null },
+      });
     });
-  });
+  } catch (error: unknown) {
+    if (extractErrorCode(error) === 'SUPER_ADMIN_TENANT_FORBIDDEN') {
+      await recordBlockedSuperAdminAuditEvent({
+        actorUserId: actorUserId ?? null,
+        action: 'super_admin.tenant_operation_blocked',
+        entityType: 'user',
+        entityId: parsedTargetUserId,
+        targetUserId: parsedTargetUserId,
+        reason: 'SUPER_ADMIN_TENANT_FORBIDDEN',
+        operation: 'tenant.user.reset_password',
+      });
+    }
+    throw error;
+  }
 };

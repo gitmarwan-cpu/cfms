@@ -4,12 +4,12 @@ import { User, X } from 'lucide-react';
 import { DataState, ConfirmDialog } from '../../components/admin/AdminUi';
 import { PageHeader } from '../../components/patterns/PageHeader';
 import { useAuth } from '../../context/AuthContext';
-import { fetchRoles, type Role } from '../../api/adminApi';
+import { fetchPermissions, fetchRoles, type Permission, type Role } from '../../api/adminApi';
 import { activateUser, addMembership as addMembershipApi, assignUserRole, deactivateUser, fetchUser, fetchUserMemberships, fetchUserRoles, fetchUsers, removeMembership as removeMembershipApi, revokeUserRole, setPrimaryMembership as setPrimaryMembershipApi, type ManagedUser, type Membership, type UserRoleAssignment } from '../../api/usersApi';
 import type { ApiClientError } from '../../api/axiosClient';
 import UserCreateDialog from '../../components/admin/users/UserCreateDialog';
 import UserEditDialog from '../../components/admin/users/UserEditDialog';
-import { formatDate } from '../../utils/dateTime';
+import { formatDate, formatDateTime } from '../../utils/dateTime';
 import { UserDetailPanel } from "../../components/admin/users/UserDetailPanel";
 import { ResetPasswordDialog } from "../../components/admin/users/ResetPasswordDialog";
 
@@ -33,18 +33,29 @@ const DEBOUNCE_MS = 350;
 // ── Component ──────────────────────────────────────────────────────────────────
 
 export default function UsersPage() {
-  const { user, hasPermission, currentOrganization, currentOrganizationId, refreshMe } = useAuth();
+  const { user, hasPermission, hasPermissionAtAnyScope, currentOrganization, currentOrganizationId, refreshMe } = useAuth();
   const orgId = currentOrganizationId;
 
   const canView = orgId !== null && hasPermission('users.view', orgId);
   const canManage = orgId !== null && hasPermission('users.manage', orgId);
+  const canCreate = orgId !== null && (hasPermissionAtAnyScope('users.create', orgId) || hasPermissionAtAnyScope('users.manage', orgId));
+  const canUpdate = orgId !== null && (hasPermission('users.update', orgId) || canManage);
+  const canDeactivate = orgId !== null && (hasPermission('users.delete', orgId) || canManage);
+  const canAssignRoles = orgId !== null && (hasPermissionAtAnyScope('roles.assign', orgId) || canManage);
+  const canAssignPermissions = orgId !== null && (hasPermissionAtAnyScope('permissions.assign', orgId) || canManage);
+  const canViewOverrides = orgId !== null && (canAssignPermissions || canView);
+  const canViewSessions = orgId !== null && (hasPermission('sessions.view', orgId) || canManage);
+  const canRevokeSessions = orgId !== null && (hasPermission('sessions.revoke', orgId) || canManage);
 
   // ── Reference data (roles) ────────────────────────────────────────────────
   const [roles, setRoles] = useState<Role[]>([]);
+  const [permissions, setPermissions] = useState<Permission[]>([]);
 
   useEffect(() => {
     let mounted = true;
-    fetchRoles().then((r) => { if (mounted) setRoles(r); }).catch(() => { /* detail access reports failures */ });
+    Promise.all([fetchRoles(), fetchPermissions()])
+      .then(([nextRoles, nextPermissions]) => { if (mounted) { setRoles(nextRoles); setPermissions(nextPermissions); } })
+      .catch(() => { /* detail access reports failures */ });
     return () => { mounted = false; };
   }, []);
 
@@ -206,11 +217,11 @@ export default function UsersPage() {
   };
 
   // ── Role handlers ─────────────────────────────────────────────────────────
-  const assignRole = (roleId: number) => {
+  const assignRole = (roleId: number, organizationNodeId?: number | null) => {
     if (!selectedUser) return;
     setBusy(true);
     setAccessError('');
-    assignUserRole(selectedUser.id, roleId)
+    assignUserRole(selectedUser.id, roleId, organizationNodeId)
       .then(() => fetchUserRoles(selectedUser.id))
       .then(setUserRoles)
       .catch((err: ApiClientError) => setAccessError(err.message || 'تعذر إسناد الدور.'))
@@ -301,7 +312,7 @@ export default function UsersPage() {
         title="المستخدمون"
         description="إدارة مستخدمي النظام ضمن نطاق المؤسسة الحالية."
         actions={
-          canManage && (
+          canCreate && (
             <button className="btn btn-primary" onClick={() => setCreateOpen(true)} type="button">
               إضافة مستخدم
             </button>
@@ -370,6 +381,7 @@ export default function UsersPage() {
                       <th>البريد الإلكتروني</th>
                       <th>العقدة التنظيمية</th>
                       <th>الحالة</th>
+                      <th>آخر دخول</th>
                       <th>تاريخ الإنشاء</th>
                       <th aria-label="إجراءات"></th>
                     </tr>
@@ -396,6 +408,9 @@ export default function UsersPage() {
                         </td>
                         <td>
                           <StatusBadge tone={u.isActive ? 'success' : 'neutral'}>{u.isActive ? 'نشط' : 'معطّل'}</StatusBadge>
+                        </td>
+                        <td style={{ fontSize: '12px', color: 'var(--color-text-muted)' }}>
+                          {u.lastLoginAt ? formatDateTime(u.lastLoginAt) : '—'}
                         </td>
                         <td style={{ fontSize: '13px', color: 'var(--color-text-muted)' }}>
                           {formatDate(u.createdAt)}
@@ -455,6 +470,7 @@ export default function UsersPage() {
             <UserDetailPanel
               user={selectedUser}
               roles={roles}
+              permissions={permissions}
               userRoles={userRoles}
               memberships={userMemberships}
               accessLoading={accessLoading}
@@ -462,7 +478,15 @@ export default function UsersPage() {
               busy={busy}
               busyAssignmentId={busyAssignmentId}
               busyMembershipId={busyMembershipId}
-              canManage={canManage}
+              canUpdate={canUpdate}
+              canDeactivate={canDeactivate}
+              canManageMemberships={canManage}
+              canResetPassword={canManage}
+              canAssignRoles={canAssignRoles}
+              canViewOverrides={canViewOverrides}
+              canAssignPermissions={canAssignPermissions}
+              canViewSessions={canViewSessions}
+              canRevokeSessions={canRevokeSessions}
               organizationName={currentOrganization?.name}
               onEdit={() => setEditOpen(true)}
               onDeactivate={() => setConfirmDeactivate(true)}

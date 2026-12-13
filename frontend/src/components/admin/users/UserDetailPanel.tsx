@@ -1,15 +1,18 @@
 import { X } from 'lucide-react';
 import { StatusBadge } from '../../ui/StatusBadge';
 import { LoadingSkeleton } from '../AdminUi';
-import { type Role } from '../../../api/adminApi';
+import { type Permission, type Role } from '../../../api/adminApi';
 import { type ManagedUser, type Membership, type UserRoleAssignment } from '../../../api/usersApi';
+import { formatDateTime } from '../../../utils/dateTime';
 import AuditMetadata from '../AuditMetadata';
 import UserRolesPanel from './UserRolesPanel';
 import { UserMembershipsPanel } from "./UserMembershipsPanel";
+import UserSecurityPanel from './UserSecurityPanel';
 
 interface UserDetailPanelProps {
   user: ManagedUser;
   roles: Role[];
+  permissions: Permission[];
   userRoles: UserRoleAssignment[];
   memberships: Membership[];
   accessLoading: boolean;
@@ -17,14 +20,22 @@ interface UserDetailPanelProps {
   busy: boolean;
   busyAssignmentId: number | null;
   busyMembershipId: number | null;
-  canManage: boolean;
+  canUpdate: boolean;
+  canDeactivate: boolean;
+  canManageMemberships: boolean;
+  canResetPassword: boolean;
+  canAssignRoles: boolean;
+  canViewOverrides: boolean;
+  canAssignPermissions: boolean;
+  canViewSessions: boolean;
+  canRevokeSessions: boolean;
   /** Active tenant context name (passed through to the memberships panel). */
   organizationName?: string;
   onEdit: () => void;
   onDeactivate: () => void;
   onActivate: () => void;
   onClose: () => void;
-  onAssignRole: (roleId: number) => void;
+  onAssignRole: (roleId: number, organizationNodeId?: number | null) => void;
   onRevokeRole: (assignmentId: number) => void;
   onAddMembership: () => void;
   onRemoveMembership: (membershipId: number) => void;
@@ -35,6 +46,7 @@ interface UserDetailPanelProps {
 function UserDetailPanel({
   user,
   roles,
+  permissions,
   userRoles,
   memberships,
   accessLoading,
@@ -42,7 +54,15 @@ function UserDetailPanel({
   busy,
   busyAssignmentId,
   busyMembershipId,
-  canManage,
+  canUpdate,
+  canDeactivate,
+  canManageMemberships,
+  canResetPassword,
+  canAssignRoles,
+  canViewOverrides,
+  canAssignPermissions,
+  canViewSessions,
+  canRevokeSessions,
   organizationName,
   onEdit,
   onDeactivate,
@@ -69,24 +89,28 @@ function UserDetailPanel({
           </div>
           <span className="admin-actions" style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
             <StatusBadge tone={user.isActive ? 'success' : 'neutral'}>{user.isActive ? 'نشط' : 'معطّل'}</StatusBadge>
-            {canManage && (
-              <>
-                <button type="button" className="btn btn-outline" style={{ fontSize: '13px' }} onClick={onEdit}>
-                  تعديل
+            {canUpdate && (
+              <button type="button" className="btn btn-outline" style={{ fontSize: '13px' }} onClick={onEdit}>
+                تعديل
+              </button>
+            )}
+            {canResetPassword && (
+              <button type="button" className="btn btn-outline" style={{ fontSize: '13px' }} onClick={onResetPassword} disabled={busy}>
+                إعادة تعيين كلمة المرور
+              </button>
+            )}
+            {user.isActive ? (
+              canDeactivate && (
+                <button type="button" className="btn btn-outline" style={{ fontSize: '13px', color: 'var(--color-danger, #c0392b)' }} onClick={onDeactivate} disabled={busy}>
+                  إلغاء التفعيل
                 </button>
-                <button type="button" className="btn btn-outline" style={{ fontSize: '13px' }} onClick={onResetPassword} disabled={busy}>
-                  إعادة تعيين كلمة المرور
+              )
+            ) : (
+              canUpdate && (
+                <button type="button" className="btn btn-outline" style={{ fontSize: '13px' }} onClick={onActivate} disabled={busy}>
+                  {busy ? '…' : 'تفعيل'}
                 </button>
-                {user.isActive ? (
-                  <button type="button" className="btn btn-outline" style={{ fontSize: '13px', color: 'var(--color-danger, #c0392b)' }} onClick={onDeactivate} disabled={busy}>
-                    إلغاء التفعيل
-                  </button>
-                ) : (
-                  <button type="button" className="btn btn-outline" style={{ fontSize: '13px' }} onClick={onActivate} disabled={busy}>
-                    {busy ? '…' : 'تفعيل'}
-                  </button>
-                )}
-              </>
+              )
             )}
             <button type="button" className="btn btn-outline" style={{ fontSize: '13px' }} onClick={onClose} aria-label="إغلاق لوحة التفاصيل">
               <X size={14} aria-hidden="true" />
@@ -126,6 +150,12 @@ function UserDetailPanel({
                   <span className="admin-detail-label">البريد الإلكتروني</span>
                   <span className="admin-detail-value" dir="ltr" style={{ display: 'inline-block' }}>{user.email}</span>
                 </div>
+                <div>
+                  <span className="admin-detail-label">آخر تسجيل دخول</span>
+                  <span className="admin-detail-value">
+                    {user.lastLoginAt ? formatDateTime(user.lastLoginAt) : 'لم يُسجّل دخول بعد'}
+                  </span>
+                </div>
                 {user.primaryOrganizationNode ? (
                   <div>
                     <span className="admin-detail-label">العقدة التنظيمية</span>
@@ -158,7 +188,7 @@ function UserDetailPanel({
             memberships={memberships}
             busy={busy}
             busyMembershipId={busyMembershipId}
-            canManage={canManage}
+            canManage={canManageMemberships}
             organizationName={organizationName}
             onAdd={onAddMembership}
             onRemove={onRemoveMembership}
@@ -173,9 +203,19 @@ function UserDetailPanel({
               assignments={userRoles}
               busy={busy || busyAssignmentId !== null}
               busyAssignmentId={busyAssignmentId}
-              canManage={canManage}
+              canManage={canAssignRoles}
               onAssign={onAssignRole}
               onRevoke={onRevokeRole}
+            />
+          </div>
+          <div className="user-detail-roles-row">
+            <UserSecurityPanel
+              userId={user.id}
+              permissions={permissions}
+              canViewOverrides={canViewOverrides}
+              canAssignPermissions={canAssignPermissions}
+              canViewSessions={canViewSessions}
+              canRevokeSessions={canRevokeSessions}
             />
           </div>
         </div>

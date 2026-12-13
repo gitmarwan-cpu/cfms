@@ -1,7 +1,7 @@
 import express from 'express';
 import * as organizationController from '../controllers/organizationController';
 import validate from '../middlewares/validate';
-import { authenticate, authorizePermission } from '../middlewares/auth';
+import { authenticate, authorizeAnyPermissionAtAnyScope, authorizePermission } from '../middlewares/auth';
 import { resolveAuthenticatedTenant } from '../middlewares/tenant';
 import {
   updateOrganizationValidation,
@@ -14,6 +14,11 @@ const router = express.Router();
 router.use(authenticate, resolveAuthenticatedTenant);
 
 router.get('/', authorizePermission('organization.view'), organizationController.getOwnSettings);
+router.get(
+  '/dashboard-summary',
+  authorizeAnyPermissionAtAnyScope('organization.view', 'users.view', 'roles.view', 'org_structure.view', 'complaints.view_all', 'complaints.view_own'),
+  organizationController.getDashboardSummary
+);
 router.put('/', authorizePermission('organization.manage'), validate(updateOrganizationValidation), organizationController.updateSettings);
 
 router.get('/nodes', authorizePermission('org_structure.view'), organizationController.listNodes);

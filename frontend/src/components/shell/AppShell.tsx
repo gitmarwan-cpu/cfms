@@ -6,6 +6,7 @@ import Sidebar from './Sidebar';
 import Header from './Header';
 import MobileNav from './MobileNav';
 import CommandMenu from './CommandMenu';
+import ImpersonationBanner, { type ActiveImpersonationSession } from './ImpersonationBanner';
 import { useAuth } from '../../context/AuthContext';
 
 const COLLAPSE_KEY = 'cfms.sidebar.collapsed';
@@ -31,7 +32,8 @@ const writeCollapsed = (value: boolean): void => {
  *  DirectionProvider level so every primitive positions correctly. */
 export default function AppShell() {
   const location = useLocation();
-  const { currentOrganizationId } = useAuth();
+  const { user, currentOrganizationId } = useAuth();
+  const activeImpersonation = (user as { impersonationSession?: ActiveImpersonationSession | null } | null)?.impersonationSession ?? null;
   const [collapsed, setCollapsed] = useState<boolean>(readCollapsed);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
@@ -56,6 +58,7 @@ export default function AppShell() {
       <div className={cn('app-shell', collapsed && 'app-shell--collapsed')}>
         <Sidebar collapsed={collapsed} onToggleCollapse={toggleCollapse} />
         <div className="app-shell__body">
+          <ImpersonationBanner session={activeImpersonation} />
           <Header
             onMenuClick={openMobile}
             onOpenCommand={openCommand}

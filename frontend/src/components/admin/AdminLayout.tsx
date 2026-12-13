@@ -5,7 +5,7 @@ import OrganizationSwitcher from './OrganizationSwitcher';
 import ChangePasswordDialog from './ChangePasswordDialog';
 import { useEffect, useRef, useState } from 'react';
 
-type NavItem = { path: string; label: string; icon: string; exact: boolean; permission?: string; platformPermission?: string; adminOnly?: boolean };
+type NavItem = { path: string; label: string; icon: string; exact: boolean; permission?: string; anyPermission?: string[]; platformPermission?: string; adminOnly?: boolean };
 
 const NAV_ITEMS: NavItem[] = [
   {
@@ -19,7 +19,7 @@ const NAV_ITEMS: NavItem[] = [
     label: 'صندوق الشكاوى',
     icon: '📥',
     exact: false,
-    permission: 'complaints.view_all',
+    anyPermission: ['complaints.view_all', 'complaints.view_own'],
   },
   { path: '/admin/notifications', label: 'الإشعارات', icon: '🔔', exact: false },
   { path: '/admin/organization', label: 'المؤسسة', icon: '🏢', exact: false, permission: 'organization.view' },
@@ -28,7 +28,7 @@ const NAV_ITEMS: NavItem[] = [
   { path: '/admin/org-structure', label: 'الهيكل التنظيمي', icon: '▦', exact: false, permission: 'org_structure.view' },
   { path: '/admin/reference-data', label: 'البيانات المرجعية', icon: '☷', exact: false, permission: 'reference_data.view' },
   { path: '/admin/sla', label: 'SLA', icon: '⏱', exact: false, permission: 'organization.view' },
-  { path: '/admin/audit', label: 'سجل التدقيق', icon: '◷', exact: false, adminOnly: true },
+  { path: '/admin/audit', label: 'سجل التدقيق', icon: '◷', exact: false, anyPermission: ['audit_logs.view', 'audit.view'] },
   { path: '/admin/platform/tenants', label: 'دليل المستأجرين', icon: '🌍', exact: false, platformPermission: 'platform.tenant.lifecycle' },
   { path: '/admin/platform/users', label: 'مستخدمو المنصة', icon: '🧑‍💻', exact: false, platformPermission: 'platform.users.manage' },
   { path: '/admin/platform/roles', label: 'أدوار المنصة', icon: '🔐', exact: false, platformPermission: 'platform.roles.manage' },
@@ -53,9 +53,13 @@ export default function AdminLayout() {
   const canSee = (item: NavItem) => {
     if (item.adminOnly) return user?.roleCodes.includes('admin') || false;
     if (item.platformPermission) return hasPlatformPermission(item.platformPermission);
-    if (!item.permission) return true;
+    if (!item.permission && !item.anyPermission) return true;
     return user?.permissions?.some(
-      (permission) => permission.code === item.permission && permission.organizationId === currentOrganizationId
+      (permission) => (permission.code === item.permission || item.anyPermission?.includes(permission.code))
+        && permission.organizationId === currentOrganizationId
+        && (item.path === '/admin/complaints'
+          ? (permission.orgUnitId === null || typeof permission.orgUnitId === 'number')
+          : permission.orgUnitId === null && (permission.deniedOrgUnitIds?.length ?? 0) === 0)
     ) || false;
   };
 

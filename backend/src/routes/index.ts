@@ -18,6 +18,7 @@ import platformAuditRoutes from './platformAuditRoutes';
 import platformRoleRoutes from './platformRoleRoutes';
 import platformRoleTemplateRoutes from './platformRoleTemplateRoutes';
 import platformSettingsRoutes from './platformSettingsRoutes';
+import platformDashboardRoutes from './platformDashboardRoutes';
 import prisma from '../prisma/client';
 import type { AppRequest, AppResponse } from '../types/http';
 
@@ -44,6 +45,7 @@ router.use('/audit-logs', auditRoutes);
 router.use('/notifications', notificationRoutes);
 router.use('/reports', reportRoutes);
 router.use('/sla-rules', slaRoutes);
+router.use('/platform', platformDashboardRoutes);
 router.use('/platform', platformTenantRoutes);
 router.use('/platform', platformUserRoutes);
 router.use('/platform/roles', platformRoleRoutes);

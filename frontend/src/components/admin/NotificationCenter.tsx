@@ -3,10 +3,12 @@ import { Bell } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { fetchNotifications, markNotificationRead, type Notification } from '../../api/adminApi';
 import { NotificationItem } from '../patterns/NotificationItem';
+import { useAuth } from '../../context/AuthContext';
 
 const POLL_INTERVAL_MS = 60_000;
 
 export default function NotificationCenter() {
+  const { currentOrganizationId } = useAuth();
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [isOpen, setIsOpen] = useState(false);
@@ -14,6 +16,11 @@ export default function NotificationCenter() {
   const navigate = useNavigate();
 
   const loadNotifications = useCallback(() => {
+    if (currentOrganizationId === null) {
+      setNotifications([]);
+      setUnreadCount(0);
+      return;
+    }
     fetchNotifications({ limit: 20 })
       .then((result) => {
         setNotifications(result.notifications);
@@ -22,7 +29,7 @@ export default function NotificationCenter() {
       .catch(() => {
         // Silently fail polling — avoid user-facing error for background refresh
       });
-  }, []);
+  }, [currentOrganizationId]);
 
   useEffect(() => {
     loadNotifications();

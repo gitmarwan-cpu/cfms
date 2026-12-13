@@ -811,6 +811,13 @@ export interface RoleTemplate {
   permissionIds: number[];
   permissions: Permission[];
 }
+export interface TenantDashboardSummary {
+  users: { totalMembers: number; activeUsers: number; inactiveUsers: number; activeSessions: number } | null;
+  roles: { total: number; customRoles: number; systemRoles: number; activeRoles: number } | null;
+  orgStructure: { totalNodes: number; activeNodes: number } | null;
+  outbox: { pending: number; failed: number; sent: number } | null;
+  recentActivities: Array<{ id: number; action: string; entityType: string; entityId: number | null; createdAt: string; actor: UserRef | null }> | null;
+}
 
 const unwrap = async <T>(request: Promise<{ data: { data: T } }>): Promise<T> => (await request).data.data;
 export const fetchRoles = () => unwrap<Role[]>(axiosClient.get('/roles'));
@@ -819,6 +826,7 @@ export const applyRoleTemplate = (
   key: string,
   payload: Partial<Pick<Role, 'code' | 'nameAr' | 'nameEn' | 'description'>> & { permissionIds?: number[] } = {}
 ) => unwrap<Role>(axiosClient.post(`/roles/templates/${encodeURIComponent(key)}/apply`, payload));
+export const fetchTenantDashboardSummary = () => unwrap<TenantDashboardSummary>(axiosClient.get('/organization/dashboard-summary'));
 export const fetchPermissions = () => unwrap<Permission[]>(axiosClient.get('/roles/permissions'));
 export const createRole = (payload: Pick<Role, 'code' | 'nameAr' | 'nameEn' | 'description'> & { permissionIds: number[] }) => unwrap<Role>(axiosClient.post('/roles', payload));
 export const updateRole = (id: number, payload: Partial<Pick<Role, 'nameAr' | 'nameEn' | 'description' | 'isActive'>> & { permissionIds?: number[] }) => unwrap<Role>(axiosClient.put(`/roles/${id}`, payload));

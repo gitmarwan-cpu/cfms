@@ -1,9 +1,9 @@
-import { Routes, Route, Link, useParams } from 'react-router-dom';
+import { Routes, Route, Link, Navigate } from 'react-router-dom';
 import type { ReactNode } from 'react';
 import ComplaintPage from './pages/ComplaintPage';
 import TrackComplaintPage from './pages/TrackComplaintPage';
 import { OrganizationProvider, useOrganization } from './context/OrganizationContext';
-import { AuthProvider } from './context/AuthContext';
+import { AuthProvider, useAuth } from './context/AuthContext';
 import ProtectedRoute from './components/admin/ProtectedRoute';
 import AppShell from './components/shell/AppShell';
 import LoginPage from './pages/admin/LoginPage';
@@ -28,16 +28,28 @@ import PlatformTenantDetailPage from './pages/admin/PlatformTenantDetailPage';
 import TenantProvisioningPage from './pages/admin/TenantProvisioningPage';
 import PlatformMembershipsRolesPage from './pages/admin/PlatformMembershipsRolesPage';
 import PlatformRolesPage from './pages/admin/PlatformRolesPage';
+import PlatformDashboardPage from './pages/admin/PlatformDashboardPage';
 import PlatformAuditLogPage from './pages/admin/PlatformAuditLogPage';
 import PlatformEmailSettingsPage from './pages/admin/PlatformEmailSettingsPage';
+import PlatformImpersonationPage from './pages/admin/PlatformImpersonationPage';
 import PermissionGate, { PlatformPermissionGate } from './components/admin/PermissionGate';
 
-function PlatformPlaceholder({ title }: { title: string }) {
+function AdminHomeRoute() {
+  const { user } = useAuth();
+  const hasTenantMembership = (user?.organizations?.length ?? 0) > 0;
+  const hasPlatformAccess = Boolean(user?.isSuperAdmin) || (user?.platformPermissions?.length ?? 0) > 0;
+
+  if (!hasTenantMembership && hasPlatformAccess) {
+    return <Navigate to="/admin/platform" replace />;
+  }
+
   return (
-    <section className="admin-state">
-      <h1>{title}</h1>
-      <p>هذه مساحة إدارة المنصة. سيتم تفعيل الوظيفة في مرحلة لاحقة.</p>
-    </section>
+    <PermissionGate
+      anyPermission={['complaints.view_all', 'complaints.view_own', 'users.view', 'organization.view']}
+      allowNodeScope
+    >
+      <DashboardPage />
+    </PermissionGate>
   );
 }
 
@@ -152,9 +164,9 @@ export default function App() {
         }
       >
         <Route element={<AppShell />}>
-          <Route index element={<PermissionGate permission="complaints.view_all"><DashboardPage /></PermissionGate>} />
-          <Route path="complaints" element={<PermissionGate anyPermission={['complaints.view_all', 'complaints.view_own']}><ComplaintListPage /></PermissionGate>} />
-          <Route path="complaints/:id" element={<PermissionGate anyPermission={['complaints.view_all', 'complaints.view_own']}><ComplaintDetailPage /></PermissionGate>} />
+          <Route index element={<AdminHomeRoute />} />
+          <Route path="complaints" element={<PermissionGate anyPermission={['complaints.view_all', 'complaints.view_own']} allowNodeScope><ComplaintListPage /></PermissionGate>} />
+          <Route path="complaints/:id" element={<PermissionGate anyPermission={['complaints.view_all', 'complaints.view_own']} allowNodeScope><ComplaintDetailPage /></PermissionGate>} />
           <Route path="notifications" element={<NotificationsPage />} />
           <Route path="notification-outbox" element={<PermissionGate permission="notifications.outbox.view"><NotificationOutboxPage /></PermissionGate>} />
           <Route path="organization" element={<PermissionGate permission="organization.view"><OrganizationPage /></PermissionGate>} />
@@ -163,7 +175,7 @@ export default function App() {
           <Route path="org-structure" element={<PermissionGate permission="org_structure.view"><OrgStructurePage /></PermissionGate>} />
           <Route path="reference-data" element={<PermissionGate permission="reference_data.view"><ReferenceDataPage /></PermissionGate>} />
           <Route path="sla" element={<PermissionGate permission="organization.view"><SlaPage /></PermissionGate>} />
-          <Route path="audit" element={<PermissionGate permission="audit.view"><AuditLogPage /></PermissionGate>} />
+          <Route path="audit" element={<PermissionGate anyPermission={['audit_logs.view', 'audit.view']}><AuditLogPage /></PermissionGate>} />
           <Route
             path="platform"
             element={
@@ -172,11 +184,14 @@ export default function App() {
                   'platform.users.manage',
                   'platform.tenant.create',
                   'platform.tenant.lifecycle',
+                  'platform.roles.manage',
                   'platform.memberships.manage',
+                  'platform.users.view_tenant_roles',
                   'platform.audit.view',
+                  'platform.settings.manage',
                 ]}
               >
-                <PlatformPlaceholder title="إدارة المنصة" />
+                <PlatformDashboardPage />
               </PlatformPermissionGate>
             }
           />
@@ -223,7 +238,7 @@ export default function App() {
           <Route
             path="platform/memberships-roles"
             element={
-              <PlatformPermissionGate permission="platform.memberships.manage">
+              <PlatformPermissionGate anyPermission={['platform.memberships.manage', 'platform.users.view_tenant_roles']}>
                 <PlatformMembershipsRolesPage />
               </PlatformPermissionGate>
             }
@@ -249,6 +264,25 @@ export default function App() {
             element={
               <PlatformPermissionGate permission="platform.settings.manage">
                 <PlatformEmailSettingsPage />
+              </PlatformPermissionGate>
+            }
+          />
+          <Route
+            path="platform/impersonation"
+            element={
+              <PlatformPermissionGate
+                anyPermission={[
+                  'platform.users.manage',
+                  'platform.tenant.create',
+                  'platform.tenant.lifecycle',
+                  'platform.roles.manage',
+                  'platform.memberships.manage',
+                  'platform.users.view_tenant_roles',
+                  'platform.audit.view',
+                  'platform.settings.manage',
+                ]}
+              >
+                <PlatformImpersonationPage />
               </PlatformPermissionGate>
             }
           />

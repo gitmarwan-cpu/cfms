@@ -8,6 +8,7 @@ import {
   parseSlaEscalationPolicy,
   SLA_ESCALATION_POLICY_KEY,
 } from './slaEscalationPolicy';
+import { hasNodePermission, type ComplaintActorScope } from './complaintService';
 import { DEFAULT_WHATSAPP_CONFIG } from './whatsappService';
 
 export type OrganizationId = string | number;
@@ -307,7 +308,8 @@ export const getOwnOrganization = async (organizationId: OrganizationId): Promis
 export const updateOrganization = async (
   organizationId: OrganizationId,
   payload: OrganizationUpdatePayload,
-  authUserId?: number | null
+  authUserId?: number | null,
+  actorScope?: ComplaintActorScope
 ): Promise<OrganizationResponse> => {
   const parsedOrganizationId = toSafeInteger(organizationId);
   const organization = parsedOrganizationId
@@ -383,6 +385,12 @@ export const updateOrganization = async (
       } else if (databaseField === 'notification_settings') {
         let newSettings = value as Record<string, any>;
         if (Object.prototype.hasOwnProperty.call(newSettings, SLA_ESCALATION_POLICY_KEY)) {
+          if (actorScope && !hasNodePermission(actorScope, 'complaints.escalation.manage', null)) {
+            throw new ApiError(
+              403,
+              'يتطلب تعديل سياسة تصعيد مهلة المعالجة صلاحية إدارة إعدادات التصعيد (complaints.escalation.manage)'
+            );
+          }
           const policyResult = parseSlaEscalationPolicy(newSettings[SLA_ESCALATION_POLICY_KEY]);
           if (policyResult.kind === 'invalid') {
             throw new ApiError(422, `إعداد سياسة تصعيد مهلة المعالجة غير صالح: ${policyResult.reason}`);
@@ -1100,4 +1108,130 @@ export const reactivateOrganizationNode = async (
   });
 
   return mapNode(updated);
+};
+
+export const getTenantDashboardSummary = async (
+  organizationId: number,
+  userPermissions: ReadonlyArray<{ code: string; organizationId: number; orgUnitId: number | null }> = []
+) => {
+  const hasPerm = (code: string) =>
+    userPermissions.some(
+      (p) => p.organizationId === organizationId && (p.code === code || (code.startsWith('users.') && p.code === 'users.manage') || (code.startsWith('roles.') && p.code === 'roles.manage') || (code.startsWith('audit_logs.') && p.code === 'audit.view'))
+    );
+
+  const canViewUsers = hasPerm('users.view');
+  const canViewRoles = hasPerm('roles.view');
+  const canViewOrgStructure = hasPerm('org_structure.view');
+  const canViewAudit = hasPerm('audit_logs.view') || hasPerm('audit.view');
+  const canViewOutbox = hasPerm('notifications.outbox.view');
+
+  const now = new Date();
+  const [
+    usersTotal,
+    usersActive,
+    activeSessionsCount,
+    rolesRows,
+    orgNodesTotal,
+    orgNodesActive,
+    recentAuditRows,
+    outboxRows,
+  ] = await Promise.all([
+    canViewUsers
+      ? prisma.user_organizations.count({ where: { organization_id: organizationId, is_active: true } })
+      : Promise.resolve(null),
+    canViewUsers
+      ? prisma.user_organizations.count({
+          where: { organization_id: organizationId, is_active: true, users: { is_active: true } },
+        })
+      : Promise.resolve(null),
+    canViewUsers
+      ? prisma.user_sessions.count({
+          where: {
+            revoked_at: null,
+            expires_at: { gt: now },
+            users: { user_organizations: { some: { organization_id: organizationId, is_active: true } } },
+          },
+        })
+      : Promise.resolve(null),
+    canViewRoles
+      ? prisma.roles.findMany({
+          where: {
+            scope: 'tenant',
+            OR: [{ organization_id: null }, { organization_id: organizationId }],
+          },
+          select: { is_system: true, is_active: true, organization_id: true },
+        })
+      : Promise.resolve(null),
+    canViewOrgStructure
+      ? prisma.organizations.count({ where: { root_organization_id: organizationId, deleted_at: null } })
+      : Promise.resolve(null),
+    canViewOrgStructure
+      ? prisma.organizations.count({ where: { root_organization_id: organizationId, deleted_at: null, is_active: true } })
+      : Promise.resolve(null),
+    canViewAudit
+      ? prisma.audit_logs.findMany({
+          where: { organization_id: organizationId },
+          orderBy: { created_at: 'desc' },
+          take: 8,
+          select: {
+            id: true,
+            action: true,
+            entity_type: true,
+            entity_id: true,
+            created_at: true,
+            users: { select: { id: true, full_name: true, email: true } },
+          },
+        })
+      : Promise.resolve(null),
+    canViewOutbox
+      ? prisma.notification_outbox.groupBy({
+          by: ['status'],
+          where: { organization_id: organizationId },
+          _count: { _all: true },
+        })
+      : Promise.resolve(null),
+  ]);
+
+  const outboxMap: Record<string, number> = { pending: 0, failed: 0, sent: 0 };
+  if (outboxRows) {
+    for (const row of outboxRows) {
+      outboxMap[row.status] = row._count._all;
+    }
+  }
+
+  return {
+    users: usersTotal === null
+      ? null
+      : {
+          totalMembers: usersTotal,
+          activeUsers: usersActive ?? 0,
+          inactiveUsers: Math.max(0, usersTotal - (usersActive ?? 0)),
+          activeSessions: activeSessionsCount ?? 0,
+        },
+    roles: rolesRows === null
+      ? null
+      : {
+          total: rolesRows.length,
+          customRoles: rolesRows.filter((r) => r.organization_id === organizationId && !r.is_system).length,
+          systemRoles: rolesRows.filter((r) => r.is_system).length,
+          activeRoles: rolesRows.filter((r) => r.is_active).length,
+        },
+    orgStructure: orgNodesTotal === null
+      ? null
+      : {
+          totalNodes: orgNodesTotal,
+          activeNodes: orgNodesActive ?? 0,
+        },
+    outbox: outboxRows === null ? null : outboxMap,
+    recentActivities: recentAuditRows
+      ? recentAuditRows.map((row) => ({
+          id: row.id,
+          action: row.action,
+          entityType: row.entity_type,
+          entityId: row.entity_id,
+          createdAt: row.created_at,
+          actor: row.users ? { id: row.users.id, fullName: row.users.full_name, email: row.users.email } : null,
+        }))
+      : null,
+  };
 };

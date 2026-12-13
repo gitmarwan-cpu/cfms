@@ -12,6 +12,7 @@ import {
   Bell,
   Mail,
   Activity,
+  UserCheck,
 } from 'lucide-react';
 import type { AuthUser } from '../../api/authApi';
 
@@ -23,8 +24,12 @@ export interface NavItem {
   end?: boolean;
   /** Tenant-scoped visibility check. Route authorization remains authoritative. */
   tenantPermission?: string;
+  /** Alternative tenant permissions, for backwards-compatible capability aliases. */
+  tenantAnyPermission?: string[];
   /** Platform-scoped visibility check; tenant items remain unchanged. */
   platformPermission?: string;
+  /** Alternative platform permissions for platform-level landing items. */
+  anyPlatformPermission?: string[];
 }
 
 export interface NavGroup {
@@ -59,7 +64,7 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     label: 'الرقابة',
     items: [
-      { to: '/admin/audit', label: 'سجل التدقيق', icon: ScrollText, tenantPermission: 'audit.view' },
+      { to: '/admin/audit', label: 'سجل التدقيق', icon: ScrollText, tenantAnyPermission: ['audit_logs.view', 'audit.view'] },
       { to: '/admin/notification-outbox', label: 'صحة صندوق الإشعارات', icon: Activity, tenantPermission: 'notifications.outbox.view' },
       { to: '/admin/notifications', label: 'الإشعارات', icon: Bell },
     ],
@@ -67,11 +72,43 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     label: 'إدارة المنصة',
     items: [
-      { to: '/admin/platform/users', label: 'مستخدمو المنصة', icon: Users, platformPermission: 'platform.users.manage' },
+      {
+        to: '/admin/platform',
+        label: 'لوحة المنصة',
+        icon: LayoutDashboard,
+        end: true,
+        anyPlatformPermission: [
+          'platform.users.manage',
+          'platform.tenant.create',
+          'platform.tenant.lifecycle',
+          'platform.roles.manage',
+          'platform.memberships.manage',
+          'platform.users.view_tenant_roles',
+          'platform.audit.view',
+          'platform.settings.manage',
+        ],
+      },
       { to: '/admin/platform/tenants', label: 'دليل المستأجرين', icon: Building2, platformPermission: 'platform.tenant.lifecycle' },
       { to: '/admin/platform/tenants/new', label: 'تهيئة مستأجر', icon: Building2, platformPermission: 'platform.tenant.create' },
+      { to: '/admin/platform/roles', label: 'الأدوار والقوالب المعيارية', icon: ShieldCheck, platformPermission: 'platform.roles.manage' },
+      { to: '/admin/platform/users', label: 'مستخدمو المنصة', icon: Users, platformPermission: 'platform.users.manage' },
       { to: '/admin/platform/memberships-roles', label: 'العضويات والأدوار', icon: ShieldCheck, platformPermission: 'platform.memberships.manage' },
       { to: '/admin/platform/audit', label: 'سجل تدقيق المنصة', icon: ScrollText, platformPermission: 'platform.audit.view' },
+      {
+        to: '/admin/platform/impersonation',
+        label: 'حوكمة الدخول بالنيابة',
+        icon: UserCheck,
+        anyPlatformPermission: [
+          'platform.users.manage',
+          'platform.tenant.create',
+          'platform.tenant.lifecycle',
+          'platform.roles.manage',
+          'platform.memberships.manage',
+          'platform.users.view_tenant_roles',
+          'platform.audit.view',
+          'platform.settings.manage',
+        ],
+      },
     ],
   },
   {
@@ -96,20 +133,23 @@ export const getVisibleNavGroups = (
   // active tenant membership. Platform permissions alone do not imply tenant access.
   (user?.organizations?.length ? NAV_GROUPS : NAV_GROUPS.map((group) => ({
     ...group,
-    items: group.items.filter((item) => item.platformPermission),
+    items: group.items.filter((item) => item.platformPermission || item.anyPlatformPermission),
   })))
     .map((group) => ({
       ...group,
       items: group.items.filter((item) =>
         (!item.platformPermission || user?.platformPermissions.includes(item.platformPermission))
+        && (!item.anyPlatformPermission || item.anyPlatformPermission.some((code) => user?.platformPermissions.includes(code)))
         && (
-          !item.tenantPermission
+          (!item.tenantPermission && !item.tenantAnyPermission)
           || (
             tenantPermissionsReady
             && currentOrganizationId !== null
             && user?.permissions?.some(
-              (permission) => permission.code === item.tenantPermission
+              (permission) => (item.tenantAnyPermission?.includes(permission.code) || permission.code === item.tenantPermission)
                 && permission.organizationId === currentOrganizationId
+                && permission.orgUnitId === null
+                && (permission.deniedOrgUnitIds?.length ?? 0) === 0
             )
           )
         )

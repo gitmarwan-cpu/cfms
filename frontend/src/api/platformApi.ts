@@ -709,6 +709,57 @@ export const fetchPlatformPermissions = (): Promise<PlatformPermission[]> =>
 
 // ── WP-04B: Platform Dashboard & Four-Eyes Approvals ─────────────────────────
 
+export interface PlatformAlertItem {
+  id: string;
+  severity: 'info' | 'warning' | 'danger';
+  title: string;
+  description: string;
+  count: number;
+  to: string;
+}
+
+export interface PlatformDashboardData {
+  privacyPolicy: {
+    aggregationOnly: boolean;
+    complaintContentExposed: boolean;
+    smallGroupSuppressionThreshold: number;
+  };
+  organizations: {
+    total: number;
+    createdLast30Days: number;
+    totalOrgNodes: number;
+    byStatus: Record<PlatformTenantLifecycleStatus, number>;
+    suppressedByStatus: Array<{ key: string; count: number | null; suppressed: boolean }>;
+  };
+  administrators: {
+    activeTenantAdmins: number;
+    platformOperators: number;
+    activeSuperAdmins: number;
+    superAdminsWithoutMfa: number;
+  };
+  users: {
+    total: number;
+    active: number;
+    inactive: number;
+    totalMemberships: number;
+    activeMemberships: number;
+  };
+  roles: {
+    platformRoles: number;
+    standardTenantRoles: number;
+    customTenantRoles: number;
+  };
+  usage: {
+    activeSessions: number;
+    sessionsLast24h: number;
+    pendingApprovals: number;
+    approvedPendingExecution: number;
+    authFailures24h: number;
+  };
+  alerts: PlatformAlertItem[];
+  recentActivities: PlatformAuditLog[];
+}
+
 export interface PlatformApprovalRequest {
   id: number;
   action: string;
@@ -747,9 +798,43 @@ export interface CreatePlatformApprovalInput {
   ttlHours?: number;
 }
 
+export interface ImpersonationStatus {
+  available: boolean;
+  code: string;
+  reason: string;
+  requiredControls: {
+    minReasonLength: number;
+    ticketRequired: boolean;
+    recentMfaMinutes: number;
+    maxDurationMinutes: number;
+    notifyTenantOwner: boolean;
+    forbiddenActions: string[];
+  };
+}
+
+export const fetchPlatformDashboard = (): Promise<PlatformDashboardData> =>
+  unwrap<PlatformDashboardData>(axiosClient.get('/platform/dashboard'));
+
+export const fetchPlatformApprovals = (params: { status?: string; action?: string } = {}): Promise<PlatformApprovalRequest[]> =>
+  unwrap<PlatformApprovalRequest[]>(axiosClient.get('/platform/approvals', { params }));
+
 export const createPlatformApproval = (input: CreatePlatformApprovalInput): Promise<PlatformApprovalRequest> =>
   unwrap<PlatformApprovalRequest>(axiosClient.post('/platform/approvals', input));
 
+export const approvePlatformApproval = (id: number): Promise<PlatformApprovalRequest> =>
+  unwrap<PlatformApprovalRequest>(axiosClient.post(`/platform/approvals/${id}/approve`));
+
+export const rejectPlatformApproval = (id: number, reason?: string): Promise<PlatformApprovalRequest> =>
+  unwrap<PlatformApprovalRequest>(axiosClient.post(`/platform/approvals/${id}/reject`, { reason }));
+
+export const cancelPlatformApproval = (id: number): Promise<PlatformApprovalRequest> =>
+  unwrap<PlatformApprovalRequest>(axiosClient.post(`/platform/approvals/${id}/cancel`));
+
+export const executePlatformApproval = (id: number): Promise<PlatformApprovalRequest> =>
+  unwrap<PlatformApprovalRequest>(axiosClient.post(`/platform/approvals/${id}/execute`));
+
+export const fetchImpersonationStatus = (): Promise<ImpersonationStatus> =>
+  unwrap<ImpersonationStatus>(axiosClient.get('/platform/impersonation/status'));
 
 // ── WP-04C: Standard Tenant Role Templates ────────────────────────────────────
 

@@ -8,14 +8,29 @@ export interface ApiErrorDetail {
 
 export interface ApiErrorResponse {
   message?: string;
-  details?: ApiErrorDetail[];
+  details?: ApiErrorDetail[] | { code?: string; [key: string]: unknown };
 }
 
 export interface ApiClientError {
   message: string;
   details: ApiErrorDetail[];
   status?: number;
+  code?: string;
 }
+
+const NON_SESSION_EXPIRY_401_CODES = new Set([
+  'MFA_INVALID_CODE',
+  'MFA_CODE_REQUIRED',
+  'INVALID_CURRENT_PASSWORD',
+]);
+
+const extractErrorCode = (details: ApiErrorResponse['details']): string | undefined => {
+  if (!details) return undefined;
+  if (!Array.isArray(details) && typeof details === 'object' && typeof details.code === 'string') {
+    return details.code;
+  }
+  return undefined;
+};
 
 const axiosClient: AxiosInstance = axios.create({
   baseURL: import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000/api',
@@ -63,13 +78,20 @@ axiosClient.interceptors.request.use((config) => {
 axiosClient.interceptors.response.use(
   (response) => response,
   (error: AxiosError<ApiErrorResponse>) => {
-    if (error.response?.status === 401) {
+    const rawDetails = error.response?.data?.details;
+    const errorCode = extractErrorCode(rawDetails);
+    if (error.response?.status === 401 && !(errorCode && NON_SESSION_EXPIRY_401_CODES.has(errorCode))) {
       window.dispatchEvent(new CustomEvent('cfms_unauthorized'));
     }
     const message =
       error.response?.data?.message || 'حدث خطأ في الاتصال بالخادم، الرجاء المحاولة لاحقاً';
-    const details = error.response?.data?.details || [];
-    return Promise.reject({ message, details, status: error.response?.status } satisfies ApiClientError);
+    const details = Array.isArray(rawDetails) ? rawDetails : [];
+    return Promise.reject({
+      message,
+      details,
+      status: error.response?.status,
+      code: errorCode,
+    } satisfies ApiClientError);
   }
 );
 

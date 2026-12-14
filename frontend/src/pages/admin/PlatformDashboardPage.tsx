@@ -22,20 +22,25 @@ import {
   cancelPlatformApproval,
   executePlatformApproval,
   fetchImpersonationStatus,
+  fetchMfaStatus,
   fetchPlatformApproval,
   fetchPlatformApprovals,
   fetchPlatformDashboard,
   rejectPlatformApproval,
+  verifyMfaStepUp,
   type ImpersonationStatus,
+  type MfaStatus,
   type PlatformApprovalRequest,
   type PlatformDashboardData,
 } from '../../api/platformApi';
 import { ConfirmDialog, DataState, Dialog, FormDialog } from '../../components/admin/AdminUi';
+import MfaSecurityDialog, { dispatchMfaStatusChanged, MFA_STATUS_CHANGED_EVENT } from '../../components/admin/MfaSecurityDialog';
 import ApprovalReviewDetails, {
   detectReviewLocale,
   resolveReviewActionState,
   type ReviewLocale,
 } from '../../components/admin/platform/ApprovalReviewDetails';
+import { isSessionMfaRecent } from '../../components/admin/platform/roleTemplateApprovalHelpers';
 import { PLATFORM_NOTIFICATIONS_REFRESH_EVENT } from '../../components/admin/NotificationCenter';
 import { PageHeader } from '../../components/patterns/PageHeader';
 import { Textarea } from '../../components/ui/FormField';
@@ -66,6 +71,7 @@ const REVIEW_DIALOG_COPY: Record<
     rejectedBy: string;
     readOnlyNotice: string;
     selfPendingNotice: string;
+    selfAdminPendingNotice: string;
     selfMfaNotice: string;
     manualExecutionNotice: string;
     confirmApproveTitle: (id: number) => string;
@@ -103,6 +109,7 @@ const REVIEW_DIALOG_COPY: Record<
     rejectedBy: 'رُفض بواسطة',
     readOnlyNotice: 'عرض للقراءة فقط: اعتماد طلبات الموافقة المزدوجة أو رفضها أو تنفيذها محصور بحساب المدير الأعلى النشط للمنصة.',
     selfPendingNotice: 'قاعدة الموافقة المزدوجة: لا يمكنك اعتماد أو رفض طلبك بنفسك؛ بانتظار مراجع مخوّل آخر أو يمكنك إلغاء الطلب.',
+    selfAdminPendingNotice: 'مسار اعتماد إداري ذاتي استثنائي (self_administrative): يمكنك اعتماده وتنفيذه كمدير أعلى وحيد نشط مع التحقق الحديث من MFA.',
     selfMfaNotice: 'لا يمكنك اعتماد أو تنفيذ طلب إعادة تعيين المصادقة متعددة العوامل لحسابك بنفسك.',
     manualExecutionNotice: 'تم اعتماد الطلب؛ تُنفّذ هذه العملية عبر الإجراء المختص المرتبط بمعرّف الاعتماد.',
     confirmApproveTitle: (id) => `تأكيد اعتماد الطلب #${id}`,
@@ -139,6 +146,7 @@ const REVIEW_DIALOG_COPY: Record<
     rejectedBy: 'Rejected by',
     readOnlyNotice: 'Read-only view: approving, rejecting, or executing Four-Eyes requests requires an active Platform Super Admin.',
     selfPendingNotice: 'Four-Eyes rule: you cannot approve or reject your own request; wait for another authorized reviewer or cancel it.',
+    selfAdminPendingNotice: 'Exceptional self_administrative path: you may approve and execute this request as the sole active Super Admin with recent MFA verification.',
     selfMfaNotice: 'You cannot approve or execute an MFA reset request targeting your own account.',
     manualExecutionNotice: 'Approved; complete this operation through its dedicated workflow using this approval reference.',
     confirmApproveTitle: (id) => `Confirm approval of request #${id}`,
@@ -214,6 +222,12 @@ export default function PlatformDashboardPage() {
   const [reviewConfirmAction, setReviewConfirmAction] = useState<'approve' | 'reject' | 'cancel' | 'execute' | null>(null);
   const [reviewRejectReason, setReviewRejectReason] = useState('');
   const [reviewBusy, setReviewBusy] = useState(false);
+  const [selfMfaStatus, setSelfMfaStatus] = useState<MfaStatus | null>(null);
+  const [mfaDialogOpen, setMfaDialogOpen] = useState(false);
+  const [reviewMfaCode, setReviewMfaCode] = useState('');
+  const [reviewMfaBusy, setReviewMfaBusy] = useState(false);
+  const [reviewMfaError, setReviewMfaError] = useState('');
+  const [reviewMfaNotice, setReviewMfaNotice] = useState('');
   const uiLocale = detectReviewLocale();
   const reviewCopy = REVIEW_DIALOG_COPY[uiLocale];
 
@@ -271,8 +285,9 @@ export default function PlatformDashboardPage() {
         .then((rows) => ({ ok: true as const, rows }))
         .catch((err: ApiClientError) => ({ ok: false as const, message: err.message || 'تعذر تحميل طلبات الموافقة المزدوجة.' })),
       fetchImpersonationStatus().catch(() => null),
+      fetchMfaStatus().catch(() => null),
     ])
-      .then(([dash, approvalsResult, impStatus]) => {
+      .then(([dash, approvalsResult, impStatus, mfaStatus]) => {
         setDashboard(dash);
         if (approvalsResult.ok) {
           setApprovals(approvalsResult.rows);
@@ -281,6 +296,9 @@ export default function PlatformDashboardPage() {
           setApprovalsError(approvalsResult.message);
         }
         setImpersonation(impStatus);
+        if (mfaStatus) {
+          setSelfMfaStatus(mfaStatus);
+        }
       })
       .catch((err: ApiClientError) => {
         if (err.status === 403) {
@@ -296,6 +314,20 @@ export default function PlatformDashboardPage() {
     load();
   }, [load]);
 
+  useEffect(() => {
+    const handleMfaChanged = (event: Event) => {
+      const detail = (event as CustomEvent<MfaStatus | undefined>).detail;
+      if (detail) {
+        setSelfMfaStatus(detail);
+      } else {
+        fetchMfaStatus().then(setSelfMfaStatus).catch(() => {});
+      }
+      load();
+    };
+    window.addEventListener(MFA_STATUS_CHANGED_EVENT, handleMfaChanged);
+    return () => window.removeEventListener(MFA_STATUS_CHANGED_EVENT, handleMfaChanged);
+  }, [load]);
+
   const openApprovalReview = useCallback(async (approvalId: number, fallbackItem?: PlatformApprovalRequest) => {
     setReviewOpen(true);
     setReviewItem(fallbackItem ?? null);
@@ -304,15 +336,58 @@ export default function PlatformDashboardPage() {
     setReviewNotice('');
     setReviewConfirmAction(null);
     setReviewRejectReason('');
+    setReviewMfaCode('');
+    setReviewMfaError('');
+    setReviewMfaNotice('');
     try {
-      const fresh = await fetchPlatformApproval(approvalId);
+      const [fresh, mfa] = await Promise.all([
+        fetchPlatformApproval(approvalId),
+        fetchMfaStatus().catch(() => null),
+      ]);
       setReviewItem(fresh);
+      if (mfa) setSelfMfaStatus(mfa);
     } catch (err) {
       setReviewError((err as ApiClientError).message || 'تعذر تحميل تفاصيل طلب الموافقة المزدوجة.');
     } finally {
       setReviewLoading(false);
     }
   }, []);
+
+  const handleReviewMfaStepUp = async () => {
+    const trimmed = reviewMfaCode.trim();
+    setReviewMfaError('');
+    setReviewMfaNotice('');
+    if (!trimmed) {
+      setReviewMfaError(
+        uiLocale === 'en'
+          ? 'Enter your 6-digit MFA code or recovery code first.'
+          : 'أدخل رمز التحقق من تطبيق المصادقة أو رمز الاسترداد أولاً.'
+      );
+      return;
+    }
+    setReviewMfaBusy(true);
+    try {
+      const res = await verifyMfaStepUp(trimmed);
+      const next: MfaStatus = {
+        mfaEnabled: true,
+        mfaEnrolledAt: selfMfaStatus?.mfaEnrolledAt ?? null,
+        sessionMfaVerifiedAt: res.mfaVerifiedAt,
+      };
+      setSelfMfaStatus(next);
+      dispatchMfaStatusChanged(next);
+      setReviewMfaCode('');
+      setReviewError('');
+      setReviewMfaNotice(
+        uiLocale === 'en'
+          ? 'Recent MFA verified for 10 minutes.'
+          : 'تم التحقق الحديث من MFA بنجاح (صالح لمدة 10 دقائق).'
+      );
+    } catch (err) {
+      setReviewMfaError((err as ApiClientError).message || 'تعذر التحقق من رمز MFA.');
+    } finally {
+      setReviewMfaBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (loading || !dashboard) return;
@@ -760,9 +835,21 @@ export default function PlatformDashboardPage() {
                             مراجعة
                           </button>
                         ) : (
-                          <Link to={alert.to} className="btn btn-outline" style={{ fontSize: '13px' }}>
-                            مراجعة
-                          </Link>
+                          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                            {alert.id === 'super_admin_mfa_missing' && isSuperAdmin && selfMfaStatus && !selfMfaStatus.mfaEnabled && (
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                style={{ fontSize: '13px' }}
+                                onClick={() => setMfaDialogOpen(true)}
+                              >
+                                تفعيل MFA لحسابي
+                              </button>
+                            )}
+                            <Link to={alert.to} className="btn btn-outline" style={{ fontSize: '13px' }}>
+                              مراجعة
+                            </Link>
+                          </div>
                         )}
                       </div>
                     ))}
@@ -874,6 +961,11 @@ export default function PlatformDashboardPage() {
                               <td>{item.id}</td>
                               <td>
                                 <strong>{APPROVAL_ACTION_LABELS[item.action] ?? item.action}</strong>
+                                {item.approvalMode === 'self_administrative' && (
+                                  <div style={{ marginTop: '2px' }}>
+                                    <StatusBadge tone="warning">اعتماد ذاتي استثنائي</StatusBadge>
+                                  </div>
+                                )}
                                 {payloadSummary && <div className="admin-muted" style={{ fontSize: '12px' }}>{payloadSummary}</div>}
                                 {item.reason && <div className="admin-muted" style={{ fontSize: '12px' }}>السبب: {item.reason}</div>}
                               </td>
@@ -908,26 +1000,26 @@ export default function PlatformDashboardPage() {
                                 >
                                   مراجعة
                                 </button>
-                                {rowActions.canApprove && rowActions.canReject && (
-                                  <>
-                                    <button
-                                      type="button"
-                                      className="btn btn-primary"
-                                      onClick={() => setPendingDecision({ item, type: 'approve' })}
-                                    >
-                                      اعتماد
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="admin-text-button danger"
-                                      onClick={() => {
-                                        setRejectReason('');
-                                        setPendingDecision({ item, type: 'reject' });
-                                      }}
-                                    >
-                                      رفض
-                                    </button>
-                                  </>
+                                {rowActions.canApprove && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-primary"
+                                    onClick={() => setPendingDecision({ item, type: 'approve' })}
+                                  >
+                                    اعتماد
+                                  </button>
+                                )}
+                                {rowActions.canReject && (
+                                  <button
+                                    type="button"
+                                    className="admin-text-button danger"
+                                    onClick={() => {
+                                      setRejectReason('');
+                                      setPendingDecision({ item, type: 'reject' });
+                                    }}
+                                  >
+                                    رفض
+                                  </button>
                                 )}
                                 {rowActions.canExecute && (
                                   <button
@@ -1058,7 +1150,8 @@ export default function PlatformDashboardPage() {
                 canCancel,
                 canExecute,
               } = actionState;
-              const canApproveOrReject = canApprove && canReject;
+              const isSelfAdminMode = reviewItem.approvalMode === 'self_administrative';
+              const canApproveOrReject = canApprove || canReject;
               const payloadSummary = formatPayloadSummary(reviewItem);
               const requesterLabel =
                 reviewItem.requester?.fullName || reviewItem.requester?.email || `#${reviewItem.requestedByUserId}`;
@@ -1136,7 +1229,7 @@ export default function PlatformDashboardPage() {
 
                   {isSuperAdmin && reviewItem.status === 'pending' && isOwn && (
                     <div className="admin-notice" role="status">
-                      {reviewCopy.selfPendingNotice}
+                      {isSelfAdminMode ? reviewCopy.selfAdminPendingNotice : reviewCopy.selfPendingNotice}
                     </div>
                   )}
 
@@ -1152,8 +1245,83 @@ export default function PlatformDashboardPage() {
                     </div>
                   )}
 
+                  {isSuperAdmin && !isTerminal && isSelfAdminMode && (canApprove || canExecute) && (
+                    <div
+                      style={{
+                        padding: '10px 12px',
+                        borderRadius: 'var(--radius-sm, 6px)',
+                        border: '1px solid var(--color-border)',
+                        background: 'var(--color-bg, #f8fafc)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '8px',
+                      }}
+                    >
+                      {!selfMfaStatus?.mfaEnabled ? (
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
+                          <span style={{ fontSize: '0.88rem', color: 'var(--color-danger)' }}>
+                            {uiLocale === 'en'
+                              ? 'MFA is not enabled on your account. Enable MFA before approving or executing.'
+                              : 'المصادقة متعددة العوامل (MFA) غير مفعّلة على حسابك؛ فعّلها أولاً لاعتماد وتنفيذ الطلب.'}
+                          </span>
+                          <button type="button" className="btn btn-primary" onClick={() => setMfaDialogOpen(true)}>
+                            {uiLocale === 'en' ? 'Enable MFA Now' : 'تفعيل MFA الآن'}
+                          </button>
+                        </div>
+                      ) : isSessionMfaRecent(selfMfaStatus.sessionMfaVerifiedAt) ? (
+                        <div className="admin-success" role="status" style={{ margin: 0 }}>
+                          <CheckCircle2 size={14} aria-hidden="true" style={{ verticalAlign: 'middle', marginInlineEnd: '6px' }} />
+                          {uiLocale === 'en'
+                            ? 'Recent MFA verified (valid for 10 minutes).'
+                            : 'تم التحقق الحديث من MFA للجلسة الحالية (صالح لمدة 10 دقائق).'}
+                        </div>
+                      ) : (
+                        <>
+                          <div style={{ fontSize: '0.88rem', fontWeight: 600 }}>
+                            {uiLocale === 'en'
+                              ? 'Recent MFA verification (10-minute window) is required before approving/executing:'
+                              : 'يلزم تحقق حديث من MFA (آخر 10 دقائق) قبل الاعتماد أو التنفيذ:'}
+                          </div>
+                          {reviewMfaError && (
+                            <div className="alert alert-danger" role="alert" style={{ margin: 0 }}>
+                              {reviewMfaError}
+                            </div>
+                          )}
+                          <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                            <input
+                              dir="ltr"
+                              type="text"
+                              inputMode="numeric"
+                              autoComplete="one-time-code"
+                              value={reviewMfaCode}
+                              onChange={(e) => setReviewMfaCode(e.target.value)}
+                              placeholder={uiLocale === 'en' ? '6-digit code or recovery code' : 'رمز MFA (6 أرقام أو رمز استرداد)'}
+                              disabled={reviewMfaBusy}
+                              style={{ flex: '1 1 200px' }}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-outline"
+                              disabled={reviewMfaBusy}
+                              onClick={() => void handleReviewMfaStepUp()}
+                            >
+                              {reviewMfaBusy
+                                ? (uiLocale === 'en' ? 'Verifying…' : 'جارٍ التحقق…')
+                                : (uiLocale === 'en' ? 'Verify MFA Now' : 'تحقق من MFA الآن')}
+                            </button>
+                          </div>
+                        </>
+                      )}
+                      {reviewMfaNotice && (
+                        <div className="admin-success" role="status" style={{ margin: 0 }}>
+                          {reviewMfaNotice}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Inline Confirmation Steps */}
-                  {!isTerminal && reviewConfirmAction === 'reject' && canApproveOrReject && (
+                  {!isTerminal && reviewConfirmAction === 'reject' && canReject && (
                     <form
                       onSubmit={(event) => {
                         event.preventDefault();
@@ -1199,7 +1367,7 @@ export default function PlatformDashboardPage() {
                     </form>
                   )}
 
-                  {!isTerminal && reviewConfirmAction === 'approve' && canApproveOrReject && (
+                  {!isTerminal && reviewConfirmAction === 'approve' && canApprove && (
                     <div
                       role="region"
                       aria-label={reviewCopy.confirmApproveTitle(reviewItem.id)}
@@ -1359,25 +1527,25 @@ export default function PlatformDashboardPage() {
 
                       {!isTerminal && (canApproveOrReject || canExecute) && (
                         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                          {canApproveOrReject && (
-                            <>
-                              <button
-                                type="button"
-                                className="btn admin-btn-danger"
-                                disabled={reviewBusy || reviewLoading}
-                                onClick={() => setReviewConfirmAction('reject')}
-                              >
-                                {reviewCopy.rejectBtn}
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-primary"
-                                disabled={reviewBusy || reviewLoading}
-                                onClick={() => setReviewConfirmAction('approve')}
-                              >
-                                {reviewCopy.approveBtn}
-                              </button>
-                            </>
+                          {canReject && (
+                            <button
+                              type="button"
+                              className="btn admin-btn-danger"
+                              disabled={reviewBusy || reviewLoading}
+                              onClick={() => setReviewConfirmAction('reject')}
+                            >
+                              {reviewCopy.rejectBtn}
+                            </button>
+                          )}
+                          {canApprove && (
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              disabled={reviewBusy || reviewLoading}
+                              onClick={() => setReviewConfirmAction('approve')}
+                            >
+                              {reviewCopy.approveBtn}
+                            </button>
                           )}
                           {canExecute && (
                             <button
@@ -1449,6 +1617,24 @@ export default function PlatformDashboardPage() {
           onClose={() => setPendingDecision(null)}
           onConfirm={executeDecision}
           busy={decisionBusy}
+        />
+      )}
+
+      {mfaDialogOpen && (
+        <MfaSecurityDialog
+          onClose={() => setMfaDialogOpen(false)}
+          onStatusChange={(next) => {
+            setSelfMfaStatus(next);
+            setReviewError('');
+            setApprovalActionError('');
+            if (next.mfaEnabled && isSessionMfaRecent(next.sessionMfaVerifiedAt)) {
+              setReviewMfaNotice(
+                uiLocale === 'en'
+                  ? 'MFA enabled and current session verified.'
+                  : 'تم تفعيل MFA وتوثيق جلستك الحالية بنجاح.'
+              );
+            }
+          }}
         />
       )}
     </div>

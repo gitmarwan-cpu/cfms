@@ -73,6 +73,7 @@ const assertPlatformLifecycleAuthority = async (actorUserId: number, client: DbC
 export interface TenantLifecycleApprovalOptions {
   requireApproval?: boolean;
   approvalRequestId?: unknown;
+  sessionId?: string | null;
 }
 
 export const transitionTenantLifecycle = async (
@@ -103,6 +104,7 @@ export const transitionTenantLifecycle = async (
         expectedEntityId: parsedOrganizationId,
         expectedPayload: { reason: normalizedReason },
         executorUserId: parsedActorUserId,
+        sessionId: approvalOptions.sessionId,
       });
     }
 

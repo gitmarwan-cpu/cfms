@@ -5,7 +5,7 @@ import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
 import { decryptSecret, encryptSecret } from '../utils/encryption';
 import { recordAuditEvent } from './auditService';
-import { consumeApprovedRequest } from './approvalService';
+import { consumeApprovedRequest, persistExpiredApprovalRequest } from './approvalService';
 import { revokeAllSessionsForUser } from './sessionService';
 import { extractErrorCode, recordBlockedSuperAdminAuditEvent } from './superAdminInvariant';
 
@@ -494,6 +494,7 @@ export const disableTotp = async (
 export interface AdminMfaResetOptions {
   reason?: unknown;
   approvalRequestId?: unknown;
+  sessionId?: string | null;
 }
 
 export interface AdminMfaResetResult {
@@ -644,6 +645,7 @@ export const adminResetUserMfa = async (
         expectedEntityId: parsedTargetUserId,
         expectedPayload: { reason: normalizedReason },
         executorUserId: parsedActorUserId,
+        sessionId: options.sessionId,
       });
 
       return resetUserMfaInTransaction(tx, parsedTargetUserId, parsedActorUserId, {
@@ -653,6 +655,10 @@ export const adminResetUserMfa = async (
     });
   } catch (error: unknown) {
     const code = extractErrorCode(error);
+    if (code === 'FOUR_EYES_EXPIRED' && options.approvalRequestId) {
+      const reqId = toPositiveInt(options.approvalRequestId);
+      if (reqId) await persistExpiredApprovalRequest(reqId);
+    }
     if (code === 'PROTECTED_SUPER_ADMIN_REQUIRED' || code === 'SELF_MFA_RESET_FORBIDDEN') {
       await recordBlockedSuperAdminAuditEvent({
         actorUserId: parsedActorUserId,
@@ -668,12 +674,13 @@ export const adminResetUserMfa = async (
   }
 };
 
-export const assertRecentMfaVerification = async (
+export const assertRecentMfaVerificationInTx = async (
+  tx: DbClient,
   sessionId: string | null | undefined,
   userId: number,
   maxAgeMs: number = RECENT_MFA_WINDOW_MS
 ): Promise<Date> => {
-  const user = await prisma.users.findUnique({
+  const user = await tx.users.findUnique({
     where: { id: userId },
     select: { id: true, is_active: true, mfa_enabled: true },
   });
@@ -688,12 +695,12 @@ export const assertRecentMfaVerification = async (
     });
   }
 
-  const session = await prisma.user_sessions.findFirst({
-    where: { id: sessionId, user_id: userId, revoked_at: null },
+  const now = new Date();
+  const session = await tx.user_sessions.findFirst({
+    where: { id: sessionId, user_id: userId, revoked_at: null, expires_at: { gt: now } },
     select: { mfa_verified_at: true },
   });
-  const now = Date.now();
-  if (!session?.mfa_verified_at || now - session.mfa_verified_at.getTime() > maxAgeMs) {
+  if (!session?.mfa_verified_at || now.getTime() - session.mfa_verified_at.getTime() > maxAgeMs) {
     throw new ApiError(403, 'انتهت صلاحية التحقق الحديث من المصادقة متعددة العوامل؛ أعد التحقق خلال آخر 10 دقائق', {
       code: 'MFA_STEP_UP_REQUIRED',
     });
@@ -701,3 +708,9 @@ export const assertRecentMfaVerification = async (
 
   return session.mfa_verified_at;
 };
+
+export const assertRecentMfaVerification = async (
+  sessionId: string | null | undefined,
+  userId: number,
+  maxAgeMs: number = RECENT_MFA_WINDOW_MS
+): Promise<Date> => assertRecentMfaVerificationInTx(prisma, sessionId, userId, maxAgeMs);

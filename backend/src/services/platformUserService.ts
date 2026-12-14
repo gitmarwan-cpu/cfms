@@ -3,7 +3,9 @@ import { Prisma } from '@prisma/client';
 import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
 import { recordAuditEvent } from './auditService';
-import { consumeApprovedRequest } from './approvalService';
+import { consumeApprovedRequest, persistExpiredApprovalRequest } from './approvalService';
+import { MIN_SELF_ADMIN_REASON_LENGTH } from './governancePolicyRegistry';
+import { assertRecentMfaVerificationInTx, RECENT_MFA_WINDOW_MS } from './mfaService';
 import { countActiveAdmins, lockTenantOrganization } from './membershipService';
 import { getEffectivePlatformPermissions, isPlatformPermission } from './rbacService';
 import { revokeAllSessionsForUser } from './sessionService';
@@ -505,6 +507,11 @@ export const assignPlatformRoleInTransaction = async (
 export interface PlatformApprovalOptions {
   requireApproval?: boolean;
   approvalRequestId?: unknown;
+  sessionId?: string | null;
+}
+
+export interface PlatformSecondarySuperAdminProvisionPayload extends PlatformUserCreatePayload {
+  reason: string;
 }
 
 export const assignPlatformRole = async (
@@ -542,6 +549,7 @@ export const assignPlatformRole = async (
           expectedEntityId: parsedUserId,
           expectedPayload: { operation: 'assign', roleId: parsedRoleId },
           executorUserId: parsedActorUserId,
+          sessionId: approvalOptions.sessionId,
         });
       }
       return assignPlatformRoleInTransaction(tx, parsedUserId, parsedRoleId, parsedActorUserId);
@@ -549,6 +557,10 @@ export const assignPlatformRole = async (
 
     return mapPlatformRoleAssignment(assignment);
   } catch (error) {
+    if (extractErrorCode(error) === 'FOUR_EYES_EXPIRED' && approvalOptions?.approvalRequestId) {
+      const reqId = toPositiveInteger(approvalOptions.approvalRequestId);
+      if (reqId) await persistExpiredApprovalRequest(reqId);
+    }
     if (extractErrorCode(error) === 'PROTECTED_SUPER_ADMIN_REQUIRED') {
       await recordBlockedSuperAdminAuditEvent({
         actorUserId: parsedActorUserId,
@@ -681,11 +693,16 @@ export const revokePlatformRole = async (
           expectedEntityId: parsedUserId,
           expectedPayload: { operation: 'revoke', roleId: parsedRoleId },
           executorUserId: parsedActorUserId,
+          sessionId: approvalOptions.sessionId,
         });
       }
       await revokePlatformRoleInTransaction(tx, parsedUserId, parsedRoleId, parsedActorUserId);
     });
   } catch (error: unknown) {
+    if (extractErrorCode(error) === 'FOUR_EYES_EXPIRED' && approvalOptions?.approvalRequestId) {
+      const reqId = toPositiveInteger(approvalOptions.approvalRequestId);
+      if (reqId) await persistExpiredApprovalRequest(reqId);
+    }
     if (extractErrorCode(error) === 'PROTECTED_SUPER_ADMIN_REQUIRED') {
       await recordBlockedSuperAdminAuditEvent({
         actorUserId: parsedActorUserId,
@@ -1046,12 +1063,17 @@ export const updateSuperAdminStatus = async (
           expectedEntityId: parsedUserId,
           expectedPayload: { isSuperAdmin },
           executorUserId: parsedActorUserId,
+          sessionId: approvalOptions.sessionId,
         });
       }
       return updateSuperAdminStatusInTransaction(tx, parsedUserId, isSuperAdmin, parsedActorUserId);
     });
   } catch (error: unknown) {
     const code = extractErrorCode(error);
+    if (code === 'FOUR_EYES_EXPIRED' && approvalOptions?.approvalRequestId) {
+      const reqId = toPositiveInteger(approvalOptions.approvalRequestId);
+      if (reqId) await persistExpiredApprovalRequest(reqId);
+    }
     if (
       code === 'LAST_ACTIVE_SUPER_ADMIN' ||
       code === 'PROTECTED_SUPER_ADMIN_REQUIRED' ||
@@ -1065,6 +1087,146 @@ export const updateSuperAdminStatus = async (
         targetUserId: parsedUserId,
         reason: code,
         operation: isSuperAdmin ? 'platform.super_admin.grant' : 'platform.super_admin.revoke',
+      });
+    }
+    throw error;
+  }
+};
+
+/**
+ * Safe, monitored provisioning path allowing the sole active Super Admin to
+ * create a dedicated second Super Administrator account without a Four-Eyes
+ * deadlock when no second Super Admin exists yet.
+ *
+ * Strictly requires:
+ * - Active Super Admin caller under Level 1 advisory lock
+ * - Exactly 1 active Super Admin currently in the system
+ * - Recent MFA step-up verification (<= 10 minutes)
+ * - Mandatory documented reason (>= 10 characters)
+ * - Dedicated non-colliding email and password policy compliance
+ */
+export const provisionSecondarySuperAdmin = async (
+  payload: PlatformSecondarySuperAdminProvisionPayload,
+  actorUserId: number,
+  options: { sessionId?: string | null } = {}
+) => {
+  const parsedActorUserId = assertUserId(actorUserId);
+  const normalized = normalizeCreatePayload(payload);
+  const trimmedReason = typeof payload.reason === 'string' ? payload.reason.trim() : '';
+  if (trimmedReason.length < MIN_SELF_ADMIN_REASON_LENGTH || trimmedReason.length > 500) {
+    throw new ApiError(
+      422,
+      `يتطلب إنشاء حساب مدير أعلى ثانٍ سبباً موثقاً بين ${MIN_SELF_ADMIN_REASON_LENGTH} و 500 حرف`,
+      { code: 'GOVERNANCE_SELF_ADMIN_REASON_REQUIRED' }
+    );
+  }
+
+  const passwordHash = await bcrypt.hash(normalized.password, 10);
+
+  try {
+    const created = await prisma.$transaction(async (tx) => {
+      await lockSuperAdminInvariant(tx);
+
+      const actor = await tx.users.findUnique({
+        where: { id: parsedActorUserId },
+        select: { id: true, is_active: true, is_super_admin: true },
+      });
+      if (!actor || !actor.is_active || !Boolean(actor.is_super_admin)) {
+        throw new ApiError(403, 'فقط المدير الأعلى النشط للمنصة يملك صلاحية تهيئة مدير أعلى ثانٍ', {
+          code: 'PROTECTED_SUPER_ADMIN_REQUIRED',
+        });
+      }
+
+      const activeSuperAdmins = await countActiveSuperAdmins(tx);
+      if (activeSuperAdmins === 0) {
+        throw new ApiError(409, 'يجب تهيئة المدير الأعلى الأول عبر مسار CLI المخصص أولاً', {
+          code: 'INITIAL_SUPER_ADMIN_BOOTSTRAP_REQUIRED',
+        });
+      }
+      if (activeSuperAdmins > 1) {
+        throw new ApiError(
+          409,
+          'يوجد أكثر من مدير أعلى نشط بالفعل؛ يجب استخدام مسار الموافقة المزدوجة (Four-Eyes) لمنح صفة المدير الأعلى',
+          { code: 'FOUR_EYES_REQUIRED_MULTIPLE_SUPER_ADMINS' }
+        );
+      }
+
+      const mfaVerifiedAt = await assertRecentMfaVerificationInTx(
+        tx,
+        options.sessionId,
+        parsedActorUserId,
+        RECENT_MFA_WINDOW_MS
+      );
+
+      const existingEmail = await tx.users.findFirst({
+        where: { email: { equals: normalized.email, mode: 'insensitive' } },
+        select: { id: true },
+      });
+      if (existingEmail) {
+        throw new ApiError(409, 'البريد الإلكتروني مستخدم بالفعل؛ يجب تخصيص حساب مستقل للمدير الأعلى', {
+          code: 'SUPER_ADMIN_EMAIL_COLLISION',
+        });
+      }
+
+      const now = new Date();
+      const user = await tx.users.create({
+        data: {
+          full_name: normalized.fullName,
+          email: normalized.email,
+          password_hash: passwordHash,
+          is_active: true,
+          is_super_admin: true,
+          default_organization_id: null,
+          primary_organization_node_id: null,
+          create_date: now,
+          write_date: now,
+          create_uid: parsedActorUserId,
+          write_uid: parsedActorUserId,
+        },
+        select: USER_FIELDS,
+      });
+
+      await recordAuditEvent(tx, {
+        organizationId: null,
+        actorUserId: parsedActorUserId,
+        action: 'super_admin.secondary_provisioned',
+        entityType: 'user',
+        entityId: user.id,
+        metadata: {
+          source: 'platform',
+          method: 'sole_super_admin_bootstrap',
+          outcome: 'success',
+          targetUserId: user.id,
+          reason: trimmedReason,
+          mfaVerifiedAt: mfaVerifiedAt.toISOString(),
+        },
+      });
+
+      return user;
+    });
+
+    return mapUser(created);
+  } catch (error: unknown) {
+    const code = extractErrorCode(error);
+    if (
+      code === 'PROTECTED_SUPER_ADMIN_REQUIRED'
+      || code === 'FOUR_EYES_REQUIRED_MULTIPLE_SUPER_ADMINS'
+      || code === 'MFA_ENROLLMENT_REQUIRED'
+      || code === 'MFA_STEP_UP_REQUIRED'
+    ) {
+      await recordBlockedSuperAdminAuditEvent({
+        actorUserId: parsedActorUserId,
+        action: 'super_admin.secondary_provision_blocked',
+        entityType: 'user',
+        entityId: null,
+        targetUserId: parsedActorUserId,
+        reason: code,
+        operation: 'platform.super_admin.secondary_provision',
+      });
+    }
+    if (isEmailUniqueConstraintError(error)) {
+      throw new ApiError(409, 'البريد الإلكتروني مستخدم بالفعل؛ يجب تخصيص حساب مستقل للمدير الأعلى', {
+        code: 'SUPER_ADMIN_EMAIL_COLLISION',
       });
     }
     throw error;

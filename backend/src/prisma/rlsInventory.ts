@@ -14,6 +14,10 @@ export const HISTORICAL_ONLY_GRANT_SCRIPT_CUTOFF: Readonly<Record<string, string
   [HISTORICAL_M27_GRANT_FILE]: HISTORICAL_M27_CUTOFF,
 });
 
+export const SUPERSEDED_GRANT_SCRIPT_BY_MIGRATION: Readonly<Record<string, string>> = Object.freeze({
+  'post-20261126140000-runtime-grants.sql': '20261214100000_platform_governance_foundation',
+});
+
 export const GRANT_SCRIPT_MIN_MIGRATION: Readonly<Record<string, string>> = Object.freeze({
   'baseline-runtime-grants.sql': '20261126140000_rbac_rls_02_approvals_impersonation',
   'post-20261125100000-runtime-grants.sql': '20261129210000_harden_super_admin_isolation_trigger',
@@ -25,6 +29,7 @@ export const GRANT_SCRIPT_MIN_MIGRATION: Readonly<Record<string, string>> = Obje
   'post-20261207140000-email-hmac-grants.sql': '20261207140000_email_hmac_rotation_and_security_hardening',
   'post-20261207160000-email-pii-retention-grants.sql': '20261207160000_email_pii_retention_and_purge',
   'post-20261207180000-email-org-offboarding-grants.sql': '20261207180000_email_org_offboarding_lifecycle',
+  'post-20261214100000-governance-grants.sql': '20261214100000_platform_governance_foundation',
 });
 
 export type DerivedPolicyEntry = {
@@ -189,12 +194,19 @@ export const selectGrantFilesForMigrations = (
   selectedMigrations: string[],
   untilMigration?: string
 ): string[] => {
-  if (untilMigration === undefined) {
-    return grantFiles.filter(
-      (fileName) => !Object.prototype.hasOwnProperty.call(HISTORICAL_ONLY_GRANT_SCRIPT_CUTOFF, fileName)
-    );
-  }
   const selectedSet = new Set(selectedMigrations);
+  if (untilMigration === undefined) {
+    return grantFiles.filter((fileName) => {
+      if (Object.prototype.hasOwnProperty.call(HISTORICAL_ONLY_GRANT_SCRIPT_CUTOFF, fileName)) {
+        return false;
+      }
+      const supersededBy = SUPERSEDED_GRANT_SCRIPT_BY_MIGRATION[fileName];
+      if (supersededBy && selectedSet.has(supersededBy)) {
+        return false;
+      }
+      return true;
+    });
+  }
   const lastSelected = selectedMigrations[selectedMigrations.length - 1];
   const applicable: string[] = [];
   for (const fileName of grantFiles) {
@@ -203,6 +215,10 @@ export const selectGrantFilesForMigrations = (
       if (untilMigration === exactCutoff && selectedSet.has(exactCutoff) && lastSelected === exactCutoff) {
         applicable.push(fileName);
       }
+      continue;
+    }
+    const supersededBy = SUPERSEDED_GRANT_SCRIPT_BY_MIGRATION[fileName];
+    if (supersededBy && selectedSet.has(supersededBy)) {
       continue;
     }
     if (!Object.prototype.hasOwnProperty.call(GRANT_SCRIPT_MIN_MIGRATION, fileName)) {

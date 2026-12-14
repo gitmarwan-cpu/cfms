@@ -1,8 +1,19 @@
 import { Prisma } from '@prisma/client';
 import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
-import { consumeApprovedRequest, type FourEyesAction } from './approvalService';
+import {
+  consumeApprovedRequest,
+  persistExpiredApprovalRequest,
+  type ApprovalOperationOptions,
+  type FourEyesAction,
+} from './approvalService';
+import {
+  assertActorCanExecutePolicy,
+  type GovernanceAction,
+  type GovernanceActorProfile,
+} from './governancePolicyRegistry';
 import { normalizeMfaResetReason, resetUserMfaInTransaction } from './mfaService';
+import { lockSuperAdminInvariant } from './superAdminInvariant';
 import { transitionTenantLifecycle } from './tenantLifecycleService';
 import {
   assignPlatformRoleInTransaction,
@@ -309,7 +320,11 @@ const resolveBoundExecutionTarget = (existing: {
  * If validation, binding, or the target operation fails, the transaction rolls back
  * so the approval request is never marked `executed` without completing its effect.
  */
-export const executeApprovalRequest = async (requestIdInput: unknown, executorUserId: number) => {
+export const executeApprovalRequest = async (
+  requestIdInput: unknown,
+  executorUserId: number,
+  options: ApprovalOperationOptions = {}
+) => {
   const requestId = toPositiveInt(requestIdInput);
   const parsedExecutorId = toPositiveInt(executorUserId);
   if (!requestId) throw new ApiError(404, 'طلب الموافقة غير موجود');
@@ -317,10 +332,12 @@ export const executeApprovalRequest = async (requestIdInput: unknown, executorUs
 
   try {
     return await prisma.$transaction(async (tx: Prisma.TransactionClient) => {
+      await lockSuperAdminInvariant(tx);
       if (typeof (tx as any).$queryRaw === 'function') {
         await (tx as any).$queryRaw`SELECT id FROM approval_requests WHERE id = ${requestId} FOR UPDATE`;
       }
 
+      let executorProfile: GovernanceActorProfile | null = null;
       if (typeof (tx as any).users?.findUnique === 'function') {
         const executor = await (tx as any).users.findUnique({
           where: { id: parsedExecutorId },
@@ -331,6 +348,12 @@ export const executeApprovalRequest = async (requestIdInput: unknown, executorUs
             code: 'PROTECTED_SUPER_ADMIN_REQUIRED',
           });
         }
+        executorProfile = {
+          id: executor.id,
+          isActive: true,
+          isSuperAdmin: true,
+          platformPermissions: new Set<string>(),
+        };
       }
 
       const existing = await tx.approval_requests.findUnique({ where: { id: requestId } });
@@ -338,11 +361,22 @@ export const executeApprovalRequest = async (requestIdInput: unknown, executorUs
         throw new ApiError(404, 'طلب الموافقة المزدوجة غير موجود', { code: 'FOUR_EYES_NOT_FOUND' });
       }
 
+      if (executorProfile) {
+        assertActorCanExecutePolicy(executorProfile, existing.action as GovernanceAction);
+      }
+
       const now = new Date();
       if (existing.status === 'pending' && existing.expires_at <= now) {
         await tx.approval_requests.updateMany({
           where: { id: existing.id, status: 'pending' },
           data: { status: 'expired', resolved_at: now, updated_at: now },
+        });
+        throw new ApiError(410, 'انتهت صلاحية طلب الموافقة المزدوجة', { code: 'FOUR_EYES_EXPIRED' });
+      }
+      if (existing.status === 'approved' && existing.expires_at <= now) {
+        await tx.approval_requests.updateMany({
+          where: { id: existing.id, status: 'approved' },
+          data: { status: 'expired', updated_at: now },
         });
         throw new ApiError(410, 'انتهت صلاحية طلب الموافقة المزدوجة', { code: 'FOUR_EYES_EXPIRED' });
       }
@@ -367,6 +401,7 @@ export const executeApprovalRequest = async (requestIdInput: unknown, executorUs
         expectedEntityId: boundTarget.expectedEntityId,
         expectedPayload: boundTarget.expectedPayload,
         executorUserId: parsedExecutorId,
+        sessionId: options.sessionId,
       });
 
       switch (boundTarget.kind) {
@@ -436,16 +471,8 @@ export const executeApprovalRequest = async (requestIdInput: unknown, executorUs
       return tx.approval_requests.findUnique({ where: { id: requestId } });
     });
   } catch (error) {
-    if (
-      (error as ApiError)?.details
-      && ((error as ApiError).details as { code?: string }).code === 'FOUR_EYES_EXPIRED'
-      && typeof (prisma as any).approval_requests?.updateMany === 'function'
-    ) {
-      const now = new Date();
-      await (prisma as any).approval_requests.updateMany({
-        where: { id: requestId, status: 'pending', expires_at: { lte: now } },
-        data: { status: 'expired', resolved_at: now, updated_at: now },
-      });
+    if ((error as ApiError)?.details && ((error as ApiError).details as { code?: string }).code === 'FOUR_EYES_EXPIRED') {
+      await persistExpiredApprovalRequest(requestId);
     }
     throw error;
   }

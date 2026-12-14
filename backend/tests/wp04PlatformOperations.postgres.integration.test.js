@@ -179,18 +179,17 @@ describe('WP-04B PostgreSQL/RLS Integration — Platform Dashboard & Four-Eyes A
   });
 
   it('enforces Four-Eyes lifecycle, requester/approver separation, single execution, RLS isolation, and DB immutability triggers', async () => {
-    // Non-Super-Admin platform operator cannot create approval requests
-    const opCreateRes = await request(app)
+    // Non-Super-Admin platform operator (only platform.tenant.lifecycle) cannot create out-of-scope requests
+    const opForbiddenCreateRes = await request(app)
       .post('/api/platform/approvals')
       .set('Authorization', `Bearer ${platformOperator.token}`)
       .send({
-        action: 'tenant.archive',
-        organizationId: targetOrg.id,
-        entityType: 'organization',
-        entityId: targetOrg.id,
-        payload: { reason: 'operator attempt' },
+        action: 'platform_role.update',
+        entityType: 'role',
+        entityId: 1,
+        payload: { nameAr: 'تعديل غير مصرح' },
       });
-    expect(opCreateRes.status).toBe(403);
+    expect(opForbiddenCreateRes.status).toBe(403);
 
     // Super Admin 1 creates request
     const payload = { reason: 'Contract ended cleanly' };
@@ -298,12 +297,15 @@ describe('WP-04B PostgreSQL/RLS Integration — Platform Dashboard & Four-Eyes A
       )
     ).rejects.toMatchObject({ statusCode: 409 });
 
-    // Terminal state mutation blocked at DB trigger / RLS level
-    await expect(
-      asPlatform(sa2.user.id, () =>
-        prisma.$executeRaw`UPDATE approval_requests SET status = 'pending' WHERE id = ${requestId}`
-      )
-    ).rejects.toThrow();
+    // Terminal state mutation blocked at DB RLS level (0 rows affected) and status remains executed
+    const terminalUpdateCount = await asPlatform(sa2.user.id, () =>
+      prisma.$executeRaw`UPDATE approval_requests SET status = 'pending' WHERE id = ${requestId}`
+    );
+    expect(terminalUpdateCount).toBe(0);
+    const unchangedExecuted = await asPlatform(sa2.user.id, () =>
+      prisma.approval_requests.findUnique({ where: { id: requestId } })
+    );
+    expect(unchangedExecuted.status).toBe('executed');
 
     // Immutable approval audit trail entries exist and cannot be updated/deleted
     const approvalAudits = await asPlatform(sa1.user.id, () =>

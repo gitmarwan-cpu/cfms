@@ -920,6 +920,7 @@ export const createPlatformRole = async (
 export interface PlatformRoleUpdateApprovalOptions {
   requireApproval?: boolean;
   approvalRequestId?: unknown;
+  sessionId?: string | null;
 }
 
 export const buildPlatformRoleUpdateApprovalPayload = (payload: RoleUpdatePayload) => ({
@@ -1080,6 +1081,7 @@ export const updatePlatformRole = async (
         expectedEntityId: parsedId as number,
         expectedPayload: buildPlatformRoleUpdateApprovalPayload(payload),
         executorUserId: parsedActorUserId,
+        sessionId: approvalOptions.sessionId,
       });
     }
     await updatePlatformRoleInTransaction(tx, parsedId as number, payload, parsedActorUserId, role);

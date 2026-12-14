@@ -27,11 +27,11 @@ router.get('/metrics', ...platformAccess, platformDashboardController.getMetrics
 
 router.get('/approvals', ...platformAccess, platformDashboardController.listApprovals);
 router.get('/approvals/:id', ...platformAccess, platformDashboardController.getApproval);
-router.post('/approvals', authenticate, authorizeSuperAdmin, platformDashboardController.createApproval);
-router.post('/approvals/:id/approve', authenticate, authorizeSuperAdmin, platformDashboardController.approveApproval);
-router.post('/approvals/:id/reject', authenticate, authorizeSuperAdmin, platformDashboardController.rejectApproval);
-router.post('/approvals/:id/cancel', authenticate, authorizeSuperAdmin, platformDashboardController.cancelApproval);
-router.post('/approvals/:id/execute', authenticate, authorizeSuperAdmin, platformDashboardController.executeApproval);
+router.post('/approvals', ...platformAccess, platformDashboardController.createApproval);
+router.post('/approvals/:id/approve', ...platformAccess, platformDashboardController.approveApproval);
+router.post('/approvals/:id/reject', ...platformAccess, platformDashboardController.rejectApproval);
+router.post('/approvals/:id/cancel', ...platformAccess, platformDashboardController.cancelApproval);
+router.post('/approvals/:id/execute', ...platformAccess, platformDashboardController.executeApproval);
 
 router.get('/notifications', authenticate, authorizeSuperAdmin, platformDashboardController.listNotifications);
 router.patch('/notifications/:id/read', authenticate, authorizeSuperAdmin, platformDashboardController.markNotificationRead);

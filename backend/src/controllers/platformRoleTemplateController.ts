@@ -22,6 +22,7 @@ const updateTemplate = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const data = await tenantRoleTemplateService.updateRoleTemplate(req.params.key, req.body, req.user!.id, {
     requireApproval: true,
     approvalRequestId: req.body?.approvalRequestId,
+    sessionId: req.sessionId,
   });
   res.status(200).json({ success: true, message: 'تم تحديث قالب الدور المعياري بنجاح', data });
 });

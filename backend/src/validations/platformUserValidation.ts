@@ -33,6 +33,15 @@ const provisionPlatformUserValidation = [
   body('roleId').isInt({ min: 1 }).withMessage('معرّف الدور مطلوب'),
 ];
 
+const provisionSecondarySuperAdminValidation = [
+  ...createPlatformUserValidation,
+  body('reason')
+    .isString()
+    .trim()
+    .isLength({ min: 10, max: 500 })
+    .withMessage('سبب إنشاء حساب المدير الأعلى الثاني مطلوب (10-500 حرف)'),
+];
+
 const platformRoleAssignmentValidation = [
   ...platformOrganizationUserParams,
   body('roleId').isInt({ min: 1 }).withMessage('معرّف الدور مطلوب'),
@@ -91,6 +100,7 @@ export {
   listMembershipUserOptionsValidation,
   createPlatformUserValidation,
   provisionPlatformUserValidation,
+  provisionSecondarySuperAdminValidation,
   updatePlatformUserValidation,
   platformSuperAdminStatusValidation,
   platformUserMfaResetValidation,

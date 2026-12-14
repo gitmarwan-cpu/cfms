@@ -10,6 +10,7 @@ import {
   listMembershipUserOptionsValidation,
   createPlatformUserValidation,
   provisionPlatformUserValidation,
+  provisionSecondarySuperAdminValidation,
   updatePlatformUserValidation,
   platformSuperAdminStatusValidation,
   platformUserMfaResetValidation,
@@ -46,6 +47,13 @@ router.post(
   ...platformUsers,
   validate(provisionPlatformUserValidation),
   platformUserController.provisionPlatformUser
+);
+router.post(
+  '/users/super-admin-provision',
+  authenticate,
+  authorizeSuperAdmin,
+  validate(provisionSecondarySuperAdminValidation),
+  platformUserController.provisionSecondarySuperAdmin
 );
 router.get('/users/:userId', ...platformUsers, validate(platformUserIdParamValidation), platformUserController.getUserById);
 router.put('/users/:userId', ...platformUsers, validate(updatePlatformUserValidation), platformUserController.updateUser);

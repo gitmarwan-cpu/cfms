@@ -53,6 +53,17 @@ const provisionPlatformUser = catchAsync(async (req: AppRequest, res: AppRespons
   res.status(201).json({ success: true, message: 'تم توفير مستخدم المنصة بنجاح', data: provisionedUser });
 });
 
+const provisionSecondarySuperAdmin = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  const provisionedUser = await platformUserService.provisionSecondarySuperAdmin(req.body, req.user!.id, {
+    sessionId: req.sessionId,
+  });
+  res.status(201).json({
+    success: true,
+    message: 'تم إنشاء حساب المدير الأعلى الثاني وتوثيقه في سجل التدقيق بنجاح',
+    data: provisionedUser,
+  });
+});
+
 const deactivateUser = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const user = await platformUserService.deactivateUser(req.params.userId, req.user!.id);
   res.status(200).json({ success: true, message: 'تم إلغاء تفعيل المستخدم بنجاح', data: user });
@@ -68,7 +79,7 @@ const assignPlatformRole = catchAsync(async (req: AppRequest, res: AppResponse) 
     req.params.userId,
     req.body.roleId,
     req.user!.id,
-    { requireApproval: true, approvalRequestId: req.body?.approvalRequestId }
+    { requireApproval: true, approvalRequestId: req.body?.approvalRequestId, sessionId: req.sessionId }
   );
   res.status(201).json({ success: true, message: 'تم إسناد دور المنصة بنجاح', data: assignment });
 });
@@ -78,7 +89,7 @@ const revokePlatformRole = catchAsync(async (req: AppRequest, res: AppResponse) 
     req.params.userId,
     req.params.roleId,
     req.user!.id,
-    { requireApproval: true, approvalRequestId: req.body?.approvalRequestId ?? req.query?.approvalRequestId }
+    { requireApproval: true, approvalRequestId: req.body?.approvalRequestId ?? req.query?.approvalRequestId, sessionId: req.sessionId }
   );
   res.status(200).json({ success: true, message: 'تم إلغاء دور المنصة بنجاح' });
 });
@@ -150,7 +161,7 @@ const updateSuperAdminStatus = catchAsync(async (req: AppRequest, res: AppRespon
     req.params.userId,
     req.body.isSuperAdmin,
     req.user!.id,
-    { requireApproval: true, approvalRequestId: req.body?.approvalRequestId }
+    { requireApproval: true, approvalRequestId: req.body?.approvalRequestId, sessionId: req.sessionId }
   );
   res.status(200).json({
     success: true,
@@ -165,6 +176,7 @@ const resetUserMfa = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const result = await mfaService.adminResetUserMfa(req.params.userId, req.user!.id, {
     reason: req.body?.reason,
     approvalRequestId: req.body?.approvalRequestId,
+    sessionId: req.sessionId,
   });
   res.status(200).json({
     success: true,
@@ -180,6 +192,7 @@ export {
   getUserById,
   createUser,
   provisionPlatformUser,
+  provisionSecondarySuperAdmin,
   updateUser,
   updateSuperAdminStatus,
   resetUserMfa,

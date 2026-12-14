@@ -91,6 +91,7 @@ export interface RoleTemplateUpdatePayload {
 export interface RoleTemplateUpdateApprovalOptions {
   requireApproval?: boolean;
   approvalRequestId?: unknown;
+  sessionId?: string | null;
 }
 
 export interface PublishRoleTemplateInput {
@@ -853,6 +854,7 @@ export const updateRoleTemplate = async (
         expectedEntityId: null,
         expectedPayload: buildRoleTemplateUpdateApprovalPayload(key, input),
         executorUserId: actorUserId,
+        sessionId: approvalOptions.sessionId,
       });
     }
     return updateRoleTemplateInTransaction(tx, key, input, actorUserId);

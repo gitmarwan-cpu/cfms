@@ -786,12 +786,12 @@ describe('isolated PostgreSQL test infrastructure unit contracts', () => {
         'baseline-runtime-grants.sql',
         'post-20261125100000-runtime-grants.sql',
         'post-rbac-audit-01-runtime-grants.sql',
-        'post-20261126140000-runtime-grants.sql',
         'post-20261207100000-email-outbox-grants.sql',
         'post-20261207120000-email-bounce-grants.sql',
         'post-20261207140000-email-hmac-grants.sql',
         'post-20261207160000-email-pii-retention-grants.sql',
         'post-20261207180000-email-org-offboarding-grants.sql',
+        'post-20261214100000-governance-grants.sql',
       ]);
       expect(harness.runSqlFile.mock.calls.map((call) => path.basename(call[0].filePath))).not.toContain(
         'post-rbac-rls-01-verification.sql'

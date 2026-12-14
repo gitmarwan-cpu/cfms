@@ -486,7 +486,7 @@ describe('Platform Approval Notifications & Structured Four-Eyes Review', () => 
   });
 
   describe('Structured Approval Review Details & RBAC Redaction', () => {
-    it('redacts both payloadSnapshot and reviewSummary for non-super-admin platform operators', async () => {
+    it('blocks non-super-admin platform operators from viewing another user request they are unauthorized to review', async () => {
       const app = buildApp();
       mockActor({ id: 4, isSuperAdmin: false, platformPerms: ['platform.tenant.lifecycle'] });
 
@@ -515,9 +515,8 @@ describe('Platform Approval Notifications & Structured Four-Eyes Review', () => 
         .get('/api/platform/approvals/801')
         .set('Authorization', `Bearer ${signToken(4)}`);
 
-      expect(res.status).toBe(200);
-      expect(res.body.data.payloadSnapshot).toBeNull();
-      expect(res.body.data.reviewSummary).toBeNull();
+      expect(res.status).toBe(403);
+      expect(res.body.details?.code).toBe('APPROVAL_VIEW_FORBIDDEN');
     });
 
     it('resolves real permission codes, field diffs, and omitted optional fields for platform_role.update', async () => {

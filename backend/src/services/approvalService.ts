@@ -4,22 +4,30 @@ import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
 import { recordAuditEvent } from './auditService';
 import {
+  APPROVAL_MODES,
+  GOVERNANCE_ACTIONS,
+  assertActorCanApprovePolicy,
+  assertActorCanRequestPolicy,
+  canActorApproveAction,
+  canActorViewApprovalRequest,
+  getGovernancePolicy,
+  isSelfAdministrativeAllowed,
+  type ApprovalMode,
+  type GovernanceAction,
+  type GovernanceActorProfile,
+} from './governancePolicyRegistry';
+import { assertRecentMfaVerificationInTx } from './mfaService';
+import {
   notifyPendingApprovalReviewersInTx,
   resolvePendingApprovalNotificationsInTx,
 } from './platformNotificationService';
+import { getEffectivePlatformPermissions } from './rbacService';
+import { countActiveSuperAdmins, lockSuperAdminInvariant } from './superAdminInvariant';
 
-export const FOUR_EYES_ACTIONS = [
-  'tenant.archive',
-  'tenant.delete',
-  'super_admin.status_change',
-  'platform_user.role_change',
-  'platform_role.update',
-  'tenant.data_export',
-  'role_template.update',
-  'user.mfa_reset',
-] as const;
+export const FOUR_EYES_ACTIONS = GOVERNANCE_ACTIONS;
 
-export type FourEyesAction = typeof FOUR_EYES_ACTIONS[number];
+export type FourEyesAction = GovernanceAction;
+export { APPROVAL_MODES, type ApprovalMode };
 
 export const APPROVAL_STATUSES = [
   'pending',
@@ -351,26 +359,103 @@ const validateAndNormalizeApprovalTargetAndPayload = (
   }
 };
 
-const assertActiveSuperAdminInTx = async (tx: Prisma.TransactionClient, actorUserId: number): Promise<void> => {
-  if (typeof (tx as any).users?.findUnique !== 'function') return;
+export const computeApprovalDedupeKey = (
+  action: FourEyesAction,
+  organizationId: number | null,
+  entityType: string,
+  entityId: number | null,
+  payload: Record<string, unknown>
+): string => {
+  if (action === 'role_template.update') {
+    return `${action}:role_template:${String(payload.key ?? computeApprovalPayloadHash(payload))}`;
+  }
+  if (action === 'platform_user.role_change') {
+    return `${action}:user:${entityId ?? 0}:role:${String(payload.roleId ?? computeApprovalPayloadHash(payload))}`;
+  }
+  return `${action}:${entityType}:${entityId ?? organizationId ?? computeApprovalPayloadHash(payload)}`;
+};
+
+const loadGovernanceActorInTx = async (
+  tx: DbClient,
+  actorUserId: number
+): Promise<GovernanceActorProfile | null> => {
+  if (typeof (tx as any).users?.findUnique !== 'function') return null;
   const actor = await (tx as any).users.findUnique({
     where: { id: actorUserId },
     select: { id: true, is_active: true, is_super_admin: true },
   });
-  if (!actor || !actor.is_active || !Boolean(actor.is_super_admin)) {
+  if (!actor || !actor.is_active) {
+    throw new ApiError(403, 'هذه العملية محصورة بالمدير الأعلى النشط للمنصة', {
+      code: 'PROTECTED_SUPER_ADMIN_REQUIRED',
+    });
+  }
+  if (Boolean(actor.is_super_admin)) {
+    return {
+      id: actor.id,
+      isActive: true,
+      isSuperAdmin: true,
+      platformPermissions: new Set<string>(),
+    };
+  }
+  const permissions = typeof (tx as any).user_platform_roles?.findMany === 'function'
+    ? await getEffectivePlatformPermissions(actorUserId, tx)
+    : [];
+  return {
+    id: actor.id,
+    isActive: true,
+    isSuperAdmin: false,
+    platformPermissions: new Set(permissions.map(({ code }) => code)),
+  };
+};
+
+const assertActorCanApproveAnyGovernanceAction = (actor: GovernanceActorProfile | null): void => {
+  if (actor && !GOVERNANCE_ACTIONS.some((action) => canActorApproveAction(actor, action))) {
     throw new ApiError(403, 'هذه العملية محصورة بالمدير الأعلى النشط للمنصة', {
       code: 'PROTECTED_SUPER_ADMIN_REQUIRED',
     });
   }
 };
 
-const persistExpiredPendingRequest = async (requestId: number): Promise<void> => {
+const countActiveSuperAdminsIfAvailable = async (tx: DbClient): Promise<number | undefined> => {
+  if (typeof (tx as any).users?.count !== 'function') return undefined;
+  const rawCount = await countActiveSuperAdmins(tx);
+  return typeof rawCount === 'number' && Number.isSafeInteger(rawCount) ? rawCount : undefined;
+};
+
+const isDuplicateActiveApprovalError = (error: unknown): boolean => {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') {
+    return false;
+  }
+  const target = error.meta?.target;
+  if (typeof target === 'string') return target.includes('dedupe') || target.includes('approval_requests');
+  if (Array.isArray(target)) return target.some((entry) => String(entry).includes('dedupe'));
+  return true;
+};
+
+const expireStaleApprovalsInClient = async (client: DbClient, now: Date = new Date()): Promise<void> => {
+  const approvalRepo = (client as any).approval_requests;
+  if (typeof approvalRepo?.updateMany !== 'function') return;
+  await approvalRepo.updateMany({
+    where: { status: 'pending', expires_at: { lte: now } },
+    data: { status: 'expired', resolved_at: now, updated_at: now },
+  });
+  await approvalRepo.updateMany({
+    where: { status: 'approved', expires_at: { lte: now } },
+    data: { status: 'expired', updated_at: now },
+  });
+};
+
+export const persistExpiredApprovalRequest = async (requestId: number): Promise<void> => {
   const approvalRepo = (prisma as any).approval_requests;
   if (typeof approvalRepo?.updateMany !== 'function') return;
   const now = new Date();
   await approvalRepo.updateMany({
     where: { id: requestId, status: 'pending', expires_at: { lte: now } },
     data: { status: 'expired', resolved_at: now, updated_at: now },
+  });
+  await approvalRepo.updateMany({
+    where: { id: requestId, status: 'approved', expires_at: { lte: now } },
+    data: { status: 'expired', updated_at: now },
   });
   await resolvePendingApprovalNotificationsInTx(prisma, requestId);
 };
@@ -381,7 +466,7 @@ const lockApprovalRowForUpdate = async (tx: Prisma.TransactionClient, requestId:
   }
 };
 
-const expirePendingIfElapsed = async (
+const expirePendingOrApprovedIfElapsed = async (
   tx: Prisma.TransactionClient,
   existing: { id: number; status: string; expires_at: Date },
   now: Date
@@ -394,10 +479,19 @@ const expirePendingIfElapsed = async (
     await resolvePendingApprovalNotificationsInTx(tx, existing.id);
     throw new ApiError(410, 'انتهت صلاحية طلب الموافقة', { code: 'FOUR_EYES_EXPIRED' });
   }
+  if (existing.status === 'approved' && existing.expires_at <= now) {
+    await tx.approval_requests.updateMany({
+      where: { id: existing.id, status: 'approved' },
+      data: { status: 'expired', updated_at: now },
+    });
+    await resolvePendingApprovalNotificationsInTx(tx, existing.id);
+    throw new ApiError(410, 'انتهت صلاحية طلب الموافقة', { code: 'FOUR_EYES_EXPIRED' });
+  }
 };
 
 export interface CreateApprovalRequestInput {
   action: FourEyesAction;
+  approvalMode?: ApprovalMode;
   organizationId?: number | null;
   entityType: string;
   entityId?: number | null;
@@ -406,14 +500,32 @@ export interface CreateApprovalRequestInput {
   ttlHours?: number;
 }
 
+export interface ApprovalOperationOptions {
+  sessionId?: string | null;
+}
+
+export interface GovernanceViewerContext {
+  userId: number;
+  isActive: boolean;
+  isSuperAdmin: boolean;
+  platformPermissions?: readonly string[];
+}
+
 export const createApprovalRequest = async (
   requesterUserId: number,
-  input: CreateApprovalRequestInput
+  input: CreateApprovalRequestInput,
+  options: ApprovalOperationOptions = {}
 ) => {
   const parsedRequesterId = toPositiveInt(requesterUserId);
   if (!parsedRequesterId) throw new ApiError(403, 'مقدم الطلب غير صالح');
   if (!FOUR_EYES_ACTIONS.includes(input.action)) {
     throw new ApiError(422, 'نوع العملية غير مدعوم في سير عمل الموافقة المزدوجة');
+  }
+  const approvalMode: ApprovalMode = input.approvalMode === undefined ? 'four_eyes' : input.approvalMode;
+  if (!APPROVAL_MODES.includes(approvalMode)) {
+    throw new ApiError(422, 'نمط الموافقة غير صالح؛ يجب أن يكون four_eyes أو self_administrative', {
+      code: 'GOVERNANCE_INVALID_APPROVAL_MODE',
+    });
   }
   if (typeof input.entityType !== 'string' || !input.entityType.trim()) {
     throw new ApiError(422, 'نوع الكيان المستهدف مطلوب');
@@ -429,6 +541,13 @@ export const createApprovalRequest = async (
     parsedEntityId,
     input.payload
   );
+
+  const policy = getGovernancePolicy(input.action);
+  if (!policy.executorImplemented) {
+    throw new ApiError(422, 'لا يمكن إنشاء طلب موافقة لعملية لا تملك منفذاً فعلياً مفعّلاً في النظام', {
+      code: 'GOVERNANCE_EXECUTOR_UNAVAILABLE',
+    });
+  }
 
   if (input.action === 'user.mfa_reset' && validated.entityId === parsedRequesterId) {
     throw new ApiError(403, 'لا يمكنك طلب إعادة تعيين المصادقة متعددة العوامل لحسابك بنفسك', {
@@ -447,57 +566,166 @@ export const createApprovalRequest = async (
   const now = new Date();
   const expiresAt = new Date(now.getTime() + ttlMs);
   const payloadHash = computeApprovalPayloadHash(validated.payload);
+  const dedupeKey = computeApprovalDedupeKey(
+    input.action,
+    validated.organizationId,
+    validated.entityType,
+    validated.entityId,
+    validated.payload
+  );
 
-  return prisma.$transaction(async (tx) => {
-    await assertActiveSuperAdminInTx(tx, parsedRequesterId);
+  try {
+    return await prisma.$transaction(async (tx) => {
+      await lockSuperAdminInvariant(tx);
 
-    if (validated.organizationId !== null && typeof (tx as any).organizations?.findUnique === 'function') {
-      const org = await (tx as any).organizations.findUnique({
-        where: { id: validated.organizationId },
-        select: { id: true, deleted_at: true },
-      });
-      if (!org || org.deleted_at !== null) {
-        throw new ApiError(404, 'المؤسسة المحددة غير موجودة');
+      const actor = await loadGovernanceActorInTx(tx, parsedRequesterId);
+      if (actor) {
+        assertActorCanRequestPolicy(actor, input.action);
       }
+
+      const activeSaCount = await countActiveSuperAdminsIfAvailable(tx);
+      let mfaVerifiedAt: Date | null = null;
+
+      if (approvalMode === 'self_administrative') {
+        if (!actor || !actor.isSuperAdmin || !actor.isActive) {
+          throw new ApiError(403, 'الاعتماد الإداري الذاتي محصور بالمدير الأعلى النشط الوحيد للمنصة', {
+            code: 'PROTECTED_SUPER_ADMIN_REQUIRED',
+          });
+        }
+        if (typeof activeSaCount !== 'number' || activeSaCount !== 1) {
+          const isMultiple = typeof activeSaCount === 'number' && activeSaCount > 1;
+          throw new ApiError(
+            409,
+            isMultiple
+              ? 'لا يمكن استخدام الاعتماد الإداري الذاتي عند وجود أكثر من مدير أعلى نشط؛ يجب استخدام مسار Four-Eyes'
+              : 'يتطلب الاعتماد الإداري الذاتي وجود مدير أعلى نشط وحيد فقط',
+            {
+              code: isMultiple
+                ? 'SELF_ADMIN_APPROVAL_BLOCKED_MULTIPLE_SUPER_ADMINS'
+                : 'SELF_ADMIN_APPROVAL_REQUIRES_SOLE_SUPER_ADMIN',
+            }
+          );
+        }
+        if (!isSelfAdministrativeAllowed(policy, { payload: validated.payload })) {
+          throw new ApiError(403, 'هذه العملية شديدة الحساسية ولا تقبل الاعتماد الإداري الذاتي', {
+            code: 'GOVERNANCE_SELF_ADMIN_FORBIDDEN',
+          });
+        }
+        if (!reason || reason.length < policy.minSelfAdministrativeReasonLength) {
+          throw new ApiError(
+            422,
+            `يتطلب الاعتماد الإداري الذاتي سبباً إلزامياً لا يقل عن ${policy.minSelfAdministrativeReasonLength} أحرف`,
+            { code: 'GOVERNANCE_SELF_ADMIN_REASON_REQUIRED' }
+          );
+        }
+        if (policy.requireRecentMfa) {
+          mfaVerifiedAt = await assertRecentMfaVerificationInTx(
+            tx,
+            options.sessionId,
+            parsedRequesterId,
+            policy.recentMfaWindowMs
+          );
+        }
+      } else if (typeof activeSaCount === 'number') {
+        if (activeSaCount === 0) {
+          throw new ApiError(409, 'لا يوجد مدير أعلى نشط قادر على مراجعة الطلب واعتماده', {
+            code: 'GOVERNANCE_NO_INDEPENDENT_REVIEWER',
+          });
+        }
+        if (activeSaCount === 1 && actor?.isSuperAdmin) {
+          const selfAllowed = isSelfAdministrativeAllowed(policy, { payload: validated.payload });
+          throw new ApiError(
+            409,
+            selfAllowed
+              ? 'لا يوجد مراجع مستقل ثانٍ لاعتماد الطلب بنمط Four-Eyes؛ استخدم نمط self_administrative مع سبب إلزامي وMFA حديث أو أنشئ مدير أعلى ثانياً'
+              : 'لا يوجد مراجع مستقل ثانٍ لاعتماد هذه العملية الحساسة؛ أنشئ حساب مدير أعلى ثانياً أولاً',
+            { code: 'GOVERNANCE_NO_INDEPENDENT_REVIEWER' }
+          );
+        }
+      }
+
+      if (validated.organizationId !== null && typeof (tx as any).organizations?.findUnique === 'function') {
+        const org = await (tx as any).organizations.findUnique({
+          where: { id: validated.organizationId },
+          select: { id: true, deleted_at: true },
+        });
+        if (!org || org.deleted_at !== null) {
+          throw new ApiError(404, 'المؤسسة المحددة غير موجودة');
+        }
+      }
+
+      await expireStaleApprovalsInClient(tx, now);
+
+      if (typeof (tx as any).approval_requests?.findFirst === 'function') {
+        const duplicate = await (tx as any).approval_requests.findFirst({
+          where: {
+            dedupe_key: dedupeKey,
+            status: { in: ['pending', 'approved'] },
+            expires_at: { gt: now },
+          },
+          select: { id: true, status: true },
+        });
+        if (duplicate) {
+          throw new ApiError(409, 'يوجد طلب موافقة نشط بالفعل لنفس العملية والهدف', {
+            code: 'APPROVAL_DUPLICATE_ACTIVE_REQUEST',
+            existingRequestId: duplicate.id,
+          });
+        }
+      }
+
+      const created = await tx.approval_requests.create({
+        data: {
+          action: input.action,
+          approval_mode: approvalMode,
+          organization_id: validated.organizationId,
+          entity_type: validated.entityType,
+          entity_id: validated.entityId,
+          payload_hash: payloadHash,
+          payload_snapshot: canonicalize(validated.payload) as Prisma.InputJsonValue,
+          dedupe_key: dedupeKey,
+          reason,
+          mfa_verified_at: mfaVerifiedAt,
+          requested_by_user_id: parsedRequesterId,
+          status: 'pending',
+          expires_at: expiresAt,
+          created_at: now,
+          updated_at: now,
+        },
+      });
+
+      await recordAuditEvent(tx, {
+        organizationId: validated.organizationId,
+        actorUserId: parsedRequesterId,
+        action: 'approval_request.created',
+        entityType: 'approval_request',
+        entityId: created.id,
+        metadata: {
+          source: 'platform',
+          targetAction: input.action,
+          approvalMode,
+          targetEntityType: validated.entityType,
+          targetEntityId: validated.entityId,
+          payloadHash,
+          dedupeKey,
+          ...(mfaVerifiedAt ? { mfaVerifiedAt: mfaVerifiedAt.toISOString() } : {}),
+          expiresAt: expiresAt.toISOString(),
+        },
+      });
+
+      if (approvalMode === 'four_eyes') {
+        await notifyPendingApprovalReviewersInTx(tx, created);
+      }
+
+      return created;
+    });
+  } catch (error) {
+    if (isDuplicateActiveApprovalError(error)) {
+      throw new ApiError(409, 'يوجد طلب موافقة نشط بالفعل لنفس العملية والهدف', {
+        code: 'APPROVAL_DUPLICATE_ACTIVE_REQUEST',
+      });
     }
-
-    const created = await tx.approval_requests.create({
-      data: {
-        action: input.action,
-        organization_id: validated.organizationId,
-        entity_type: validated.entityType,
-        entity_id: validated.entityId,
-        payload_hash: payloadHash,
-        payload_snapshot: canonicalize(validated.payload) as Prisma.InputJsonValue,
-        reason,
-        requested_by_user_id: parsedRequesterId,
-        status: 'pending',
-        expires_at: expiresAt,
-        created_at: now,
-        updated_at: now,
-      },
-    });
-
-    await recordAuditEvent(tx, {
-      organizationId: validated.organizationId,
-      actorUserId: parsedRequesterId,
-      action: 'approval_request.created',
-      entityType: 'approval_request',
-      entityId: created.id,
-      metadata: {
-        source: 'platform',
-        targetAction: input.action,
-        targetEntityType: validated.entityType,
-        targetEntityId: validated.entityId,
-        payloadHash,
-        expiresAt: expiresAt.toISOString(),
-      },
-    });
-
-    await notifyPendingApprovalReviewersInTx(tx, created);
-
-    return created;
-  });
+    throw error;
+  }
 };
 
 const APPROVAL_USERS_INCLUDE = {
@@ -506,17 +734,10 @@ const APPROVAL_USERS_INCLUDE = {
   rejecter: { select: { id: true, full_name: true, email: true } },
 } as const;
 
-const expireStalePendingApprovals = async (): Promise<void> => {
-  const approvalRepo = (prisma as any).approval_requests;
-  if (typeof approvalRepo?.updateMany !== 'function') return;
-  const now = new Date();
-  await approvalRepo.updateMany({
-    where: { status: 'pending', expires_at: { lte: now } },
-    data: { status: 'expired', resolved_at: now, updated_at: now },
-  });
-};
-
-export const listApprovalRequests = async (filters: { status?: string; action?: string } = {}) => {
+export const listApprovalRequests = async (
+  filters: { status?: string; action?: string } = {},
+  viewer?: GovernanceViewerContext
+) => {
   const where: Prisma.approval_requestsWhereInput = {};
   if (filters.status !== undefined) {
     if (!APPROVAL_STATUSES.includes(filters.status as ApprovalStatus)) {
@@ -531,7 +752,22 @@ export const listApprovalRequests = async (filters: { status?: string; action?: 
     where.action = filters.action;
   }
 
-  await expireStalePendingApprovals();
+  if (viewer && !viewer.isSuperAdmin) {
+    if (!viewer.isActive) return [];
+    const profile: GovernanceActorProfile = {
+      id: viewer.userId,
+      isActive: viewer.isActive,
+      isSuperAdmin: false,
+      platformPermissions: new Set(viewer.platformPermissions ?? []),
+    };
+    const approvableActions = GOVERNANCE_ACTIONS.filter((act) => canActorApproveAction(profile, act));
+    where.OR = [
+      { requested_by_user_id: viewer.userId },
+      ...(approvableActions.length > 0 ? [{ action: { in: approvableActions } }] : []),
+    ];
+  }
+
+  await expireStaleApprovalsInClient(prisma);
 
   return prisma.approval_requests.findMany({
     where,
@@ -541,7 +777,10 @@ export const listApprovalRequests = async (filters: { status?: string; action?: 
   });
 };
 
-export const getApprovalRequestById = async (requestIdInput: unknown) => {
+export const getApprovalRequestById = async (
+  requestIdInput: unknown,
+  viewer?: GovernanceViewerContext
+) => {
   const requestId = toPositiveInt(requestIdInput);
   if (!requestId) {
     throw new ApiError(404, 'طلب الموافقة غير موجود', { code: 'FOUR_EYES_NOT_FOUND' });
@@ -555,14 +794,35 @@ export const getApprovalRequestById = async (requestIdInput: unknown) => {
     throw new ApiError(404, 'طلب الموافقة غير موجود', { code: 'FOUR_EYES_NOT_FOUND' });
   }
 
+  if (viewer) {
+    const profile: GovernanceActorProfile = {
+      id: viewer.userId,
+      isActive: viewer.isActive,
+      isSuperAdmin: viewer.isSuperAdmin,
+      platformPermissions: new Set(viewer.platformPermissions ?? []),
+    };
+    if (!canActorViewApprovalRequest(profile, existing)) {
+      throw new ApiError(403, 'لا تملك صلاحية الاطلاع على طلب الموافقة هذا', {
+        code: 'APPROVAL_VIEW_FORBIDDEN',
+      });
+    }
+  }
+
   const now = new Date();
-  if (existing.status === 'pending' && existing.expires_at <= now) {
+  if ((existing.status === 'pending' || existing.status === 'approved') && existing.expires_at <= now) {
     const approvalRepo = (prisma as any).approval_requests;
     if (typeof approvalRepo?.updateMany === 'function') {
-      await approvalRepo.updateMany({
-        where: { id: requestId, status: 'pending', expires_at: { lte: now } },
-        data: { status: 'expired', resolved_at: now, updated_at: now },
-      });
+      if (existing.status === 'pending') {
+        await approvalRepo.updateMany({
+          where: { id: requestId, status: 'pending', expires_at: { lte: now } },
+          data: { status: 'expired', resolved_at: now, updated_at: now },
+        });
+      } else {
+        await approvalRepo.updateMany({
+          where: { id: requestId, status: 'approved', expires_at: { lte: now } },
+          data: { status: 'expired', updated_at: now },
+        });
+      }
       await resolvePendingApprovalNotificationsInTx(prisma, requestId);
     }
     return {
@@ -576,7 +836,11 @@ export const getApprovalRequestById = async (requestIdInput: unknown) => {
   return existing;
 };
 
-export const approveApprovalRequest = async (requestIdInput: unknown, approverUserId: number) => {
+export const approveApprovalRequest = async (
+  requestIdInput: unknown,
+  approverUserId: number,
+  options: ApprovalOperationOptions = {}
+) => {
   const requestId = toPositiveInt(requestIdInput);
   const parsedApproverId = toPositiveInt(approverUserId);
   if (!requestId) throw new ApiError(404, 'طلب الموافقة غير موجود');
@@ -585,24 +849,75 @@ export const approveApprovalRequest = async (requestIdInput: unknown, approverUs
   try {
     return await prisma.$transaction(async (tx) => {
       await lockApprovalRowForUpdate(tx, requestId);
-      await assertActiveSuperAdminInTx(tx, parsedApproverId);
+      await lockSuperAdminInvariant(tx);
+      const actor = await loadGovernanceActorInTx(tx, parsedApproverId);
+      assertActorCanApproveAnyGovernanceAction(actor);
 
       const existing = await tx.approval_requests.findUnique({ where: { id: requestId } });
       if (!existing) throw new ApiError(404, 'طلب الموافقة غير موجود');
 
-      if (existing.requested_by_user_id === parsedApproverId) {
+      const approvalMode: ApprovalMode =
+        existing.approval_mode === 'self_administrative' ? 'self_administrative' : 'four_eyes';
+      if (approvalMode === 'four_eyes' && existing.requested_by_user_id === parsedApproverId) {
         throw new ApiError(403, 'لا يمكن لمقدم الطلب اعتماد طلبه بنفسه (ضابط الموافقة المزدوجة)', {
           code: 'FOUR_EYES_SELF_APPROVAL_FORBIDDEN',
         });
       }
-      if (existing.action === 'user.mfa_reset' && existing.entity_id === parsedApproverId) {
-        throw new ApiError(403, 'لا يمكن للمستخدم اعتماد طلب إعادة تعيين المصادقة متعددة العوامل لحسابه بنفسه', {
-          code: 'SELF_MFA_RESET_FORBIDDEN',
-        });
+      const policy = getGovernancePolicy(existing.action);
+      if (actor) {
+        assertActorCanApprovePolicy(actor, existing.action as FourEyesAction);
+      }
+
+      if (approvalMode === 'four_eyes') {
+        if (existing.action === 'user.mfa_reset' && existing.entity_id === parsedApproverId) {
+          throw new ApiError(403, 'لا يمكن للمستخدم اعتماد طلب إعادة تعيين المصادقة متعددة العوامل لحسابه بنفسه', {
+            code: 'SELF_MFA_RESET_FORBIDDEN',
+          });
+        }
+      } else {
+        if (!actor || !actor.isSuperAdmin || !actor.isActive) {
+          throw new ApiError(403, 'الاعتماد الإداري الذاتي محصور بالمدير الأعلى النشط الوحيد للمنصة', {
+            code: 'PROTECTED_SUPER_ADMIN_REQUIRED',
+          });
+        }
+        if (existing.requested_by_user_id !== parsedApproverId) {
+          throw new ApiError(403, 'مسار الاعتماد الإداري الذاتي يخص مقدم الطلب نفسه فقط', {
+            code: 'SELF_ADMIN_APPROVAL_REQUESTER_MISMATCH',
+          });
+        }
+        const snapshotPayload = isPlainObject(existing.payload_snapshot) ? existing.payload_snapshot : null;
+        if (!isSelfAdministrativeAllowed(policy, { payload: snapshotPayload })) {
+          throw new ApiError(403, 'هذه العملية شديدة الحساسية ولا تقبل الاعتماد الإداري الذاتي', {
+            code: 'GOVERNANCE_SELF_ADMIN_FORBIDDEN',
+          });
+        }
+        const activeSaCount = await countActiveSuperAdminsIfAvailable(tx);
+        if (typeof activeSaCount !== 'number' || activeSaCount !== 1) {
+          const isMultiple = typeof activeSaCount === 'number' && activeSaCount > 1;
+          throw new ApiError(
+            409,
+            isMultiple
+              ? 'لا يمكن إكمال الاعتماد الإداري الذاتي بعد وجود أكثر من مدير أعلى نشط؛ ألغِ الطلب واستخدم Four-Eyes'
+              : 'يتطلب الاعتماد الإداري الذاتي وجود مدير أعلى نشط وحيد فقط',
+            {
+              code: isMultiple
+                ? 'SELF_ADMIN_APPROVAL_BLOCKED_MULTIPLE_SUPER_ADMINS'
+                : 'SELF_ADMIN_APPROVAL_REQUIRES_SOLE_SUPER_ADMIN',
+            }
+          );
+        }
+        const trimmedReason = typeof existing.reason === 'string' ? existing.reason.trim() : '';
+        if (trimmedReason.length < policy.minSelfAdministrativeReasonLength) {
+          throw new ApiError(
+            422,
+            `يتطلب الاعتماد الإداري الذاتي سبباً إلزامياً لا يقل عن ${policy.minSelfAdministrativeReasonLength} أحرف`,
+            { code: 'GOVERNANCE_SELF_ADMIN_REASON_REQUIRED' }
+          );
+        }
       }
 
       const now = new Date();
-      await expirePendingIfElapsed(tx, existing, now);
+      await expirePendingOrApprovedIfElapsed(tx, existing, now);
 
       if (existing.status !== 'pending') {
         throw new ApiError(409, 'تمت معالجة طلب الموافقة مسبقاً أو إلغاؤه', {
@@ -610,12 +925,24 @@ export const approveApprovalRequest = async (requestIdInput: unknown, approverUs
         });
       }
 
+      let approvalMfaVerifiedAt: Date | null = null;
+      if (approvalMode === 'self_administrative' && policy.requireRecentMfa) {
+        approvalMfaVerifiedAt = await assertRecentMfaVerificationInTx(
+          tx,
+          options.sessionId,
+          parsedApproverId,
+          policy.recentMfaWindowMs
+        );
+      }
+
       const updated = await tx.approval_requests.updateMany({
         where: {
           id: requestId,
           status: 'pending',
           expires_at: { gt: now },
-          requested_by_user_id: { not: parsedApproverId },
+          ...(approvalMode === 'self_administrative'
+            ? { requested_by_user_id: parsedApproverId, approval_mode: 'self_administrative' }
+            : { requested_by_user_id: { not: parsedApproverId } }),
         },
         data: {
           status: 'approved',
@@ -633,14 +960,23 @@ export const approveApprovalRequest = async (requestIdInput: unknown, approverUs
       await recordAuditEvent(tx, {
         organizationId: existing.organization_id,
         actorUserId: parsedApproverId,
-        action: 'approval_request.approved',
+        action: approvalMode === 'self_administrative'
+          ? 'approval_request.self_approved'
+          : 'approval_request.approved',
         entityType: 'approval_request',
         entityId: existing.id,
         metadata: {
           source: 'platform',
           targetAction: existing.action,
+          approvalMode,
           requestedByUserId: existing.requested_by_user_id,
           payloadHash: existing.payload_hash,
+          ...(approvalMode === 'self_administrative'
+            ? {
+                reason: existing.reason,
+                mfaVerifiedAt: approvalMfaVerifiedAt?.toISOString() ?? null,
+              }
+            : {}),
         },
       });
 
@@ -650,7 +986,7 @@ export const approveApprovalRequest = async (requestIdInput: unknown, approverUs
     });
   } catch (error) {
     if ((error as ApiError)?.details && ((error as ApiError).details as { code?: string }).code === 'FOUR_EYES_EXPIRED') {
-      await persistExpiredPendingRequest(requestId);
+      await persistExpiredApprovalRequest(requestId);
     }
     throw error;
   }
@@ -666,16 +1002,20 @@ export const rejectApprovalRequest = async (requestIdInput: unknown, actorUserId
   try {
     return await prisma.$transaction(async (tx) => {
       await lockApprovalRowForUpdate(tx, requestId);
-      await assertActiveSuperAdminInTx(tx, parsedActorId);
+      const actor = await loadGovernanceActorInTx(tx, parsedActorId);
+      assertActorCanApproveAnyGovernanceAction(actor);
 
       const existing = await tx.approval_requests.findUnique({ where: { id: requestId } });
       if (!existing) throw new ApiError(404, 'طلب الموافقة غير موجود');
+      if (actor) {
+        assertActorCanApprovePolicy(actor, existing.action as FourEyesAction);
+      }
       if (existing.requested_by_user_id === parsedActorId) {
         throw new ApiError(403, 'استخدم الإلغاء بدلاً من الرفض لطلبك الخاص');
       }
 
       const now = new Date();
-      await expirePendingIfElapsed(tx, existing, now);
+      await expirePendingOrApprovedIfElapsed(tx, existing, now);
 
       if (existing.status !== 'pending') {
         throw new ApiError(409, 'لا يمكن رفض طلب تمت معالجته مسبقاً', {
@@ -711,7 +1051,7 @@ export const rejectApprovalRequest = async (requestIdInput: unknown, actorUserId
     });
   } catch (error) {
     if ((error as ApiError)?.details && ((error as ApiError).details as { code?: string }).code === 'FOUR_EYES_EXPIRED') {
-      await persistExpiredPendingRequest(requestId);
+      await persistExpiredApprovalRequest(requestId);
     }
     throw error;
   }
@@ -726,7 +1066,7 @@ export const cancelApprovalRequest = async (requestIdInput: unknown, actorUserId
   try {
     return await prisma.$transaction(async (tx) => {
       await lockApprovalRowForUpdate(tx, requestId);
-      await assertActiveSuperAdminInTx(tx, parsedActorId);
+      await loadGovernanceActorInTx(tx, parsedActorId);
 
       const existing = await tx.approval_requests.findUnique({ where: { id: requestId } });
       if (!existing) throw new ApiError(404, 'طلب الموافقة غير موجود');
@@ -735,7 +1075,7 @@ export const cancelApprovalRequest = async (requestIdInput: unknown, actorUserId
       }
 
       const now = new Date();
-      await expirePendingIfElapsed(tx, existing, now);
+      await expirePendingOrApprovedIfElapsed(tx, existing, now);
 
       if (existing.status !== 'pending' && existing.status !== 'approved') {
         throw new ApiError(409, 'لا يمكن إلغاء طلب منتهٍ أو منفذ', {
@@ -766,15 +1106,16 @@ export const cancelApprovalRequest = async (requestIdInput: unknown, actorUserId
     });
   } catch (error) {
     if ((error as ApiError)?.details && ((error as ApiError).details as { code?: string }).code === 'FOUR_EYES_EXPIRED') {
-      await persistExpiredPendingRequest(requestId);
+      await persistExpiredApprovalRequest(requestId);
     }
     throw error;
   }
 };
 
 /**
- * Atomically verifies and consumes an approved Four-Eyes request inside the caller's
- * mutation transaction. Binds strictly to action, entityType, entityId, and payloadHash.
+ * Atomically verifies and consumes an approved governance request inside the caller's
+ * mutation transaction. Binds strictly to action, entityType, entityId, payloadHash,
+ * and the active approvalMode (`four_eyes` or `self_administrative`).
  */
 export const consumeApprovedRequest = async (
   tx: DbClient,
@@ -785,6 +1126,7 @@ export const consumeApprovedRequest = async (
     expectedEntityId,
     expectedPayload,
     executorUserId,
+    sessionId,
   }: {
     approvalRequestId: unknown;
     expectedAction: FourEyesAction;
@@ -792,6 +1134,7 @@ export const consumeApprovedRequest = async (
     expectedEntityId: number | null;
     expectedPayload: unknown;
     executorUserId: number;
+    sessionId?: string | null;
   }
 ) => {
   const parsedId = toPositiveInt(approvalRequestId);
@@ -817,11 +1160,53 @@ export const consumeApprovedRequest = async (
       code: 'FOUR_EYES_BINDING_MISMATCH',
     });
   }
-  if (!existing.approved_by_user_id || existing.approved_by_user_id === existing.requested_by_user_id) {
-    throw new ApiError(403, 'لم تكتمل موافقة شخص آخر غير مقدم الطلب', {
-      code: 'FOUR_EYES_APPROVAL_REQUIRED',
-    });
+
+  const approvalMode: ApprovalMode =
+    existing.approval_mode === 'self_administrative' ? 'self_administrative' : 'four_eyes';
+  const policy = getGovernancePolicy(expectedAction);
+
+  if (approvalMode === 'four_eyes') {
+    if (!existing.approved_by_user_id || existing.approved_by_user_id === existing.requested_by_user_id) {
+      throw new ApiError(403, 'لم تكتمل موافقة شخص آخر غير مقدم الطلب', {
+        code: 'FOUR_EYES_APPROVAL_REQUIRED',
+      });
+    }
+  } else {
+    const payloadObj = isPlainObject(expectedPayload) ? expectedPayload : null;
+    if (!isSelfAdministrativeAllowed(policy, { payload: payloadObj })) {
+      throw new ApiError(403, 'هذه العملية شديدة الحساسية ولا تقبل الاعتماد الإداري الذاتي', {
+        code: 'GOVERNANCE_SELF_ADMIN_FORBIDDEN',
+      });
+    }
+    if (
+      !existing.approved_by_user_id
+      || existing.approved_by_user_id !== existing.requested_by_user_id
+      || existing.requested_by_user_id !== executorUserId
+    ) {
+      throw new ApiError(403, 'طلب الاعتماد الإداري الذاتي لا يطابق المنفّذ المصرح له', {
+        code: 'FOUR_EYES_APPROVAL_REQUIRED',
+      });
+    }
+    const activeSaCount = await countActiveSuperAdminsIfAvailable(tx);
+    if (typeof activeSaCount !== 'number' || activeSaCount !== 1) {
+      const isMultiple = typeof activeSaCount === 'number' && activeSaCount > 1;
+      throw new ApiError(
+        409,
+        isMultiple
+          ? 'لا يمكن تنفيذ طلب الاعتماد الإداري الذاتي بعد وجود أكثر من مدير أعلى نشط'
+          : 'يتطلب تنفيذ الاعتماد الإداري الذاتي وجود مدير أعلى نشط وحيد فقط',
+        {
+          code: isMultiple
+            ? 'SELF_ADMIN_APPROVAL_BLOCKED_MULTIPLE_SUPER_ADMINS'
+            : 'SELF_ADMIN_APPROVAL_REQUIRES_SOLE_SUPER_ADMIN',
+        }
+      );
+    }
+    if (policy.requireRecentMfa) {
+      await assertRecentMfaVerificationInTx(tx, sessionId, executorUserId, policy.recentMfaWindowMs);
+    }
   }
+
   if (existing.expires_at <= now) {
     throw new ApiError(410, 'انتهت صلاحية طلب الموافقة المزدوجة', { code: 'FOUR_EYES_EXPIRED' });
   }
@@ -862,6 +1247,7 @@ export const consumeApprovedRequest = async (
     metadata: {
       source: 'platform',
       targetAction: expectedAction,
+      approvalMode,
       requestedByUserId: existing.requested_by_user_id,
       approvedByUserId: existing.approved_by_user_id,
     },

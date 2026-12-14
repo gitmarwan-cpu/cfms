@@ -312,12 +312,12 @@ describe('WP-04B & WP-04F — Platform Dashboard, Metrics, Four-Eyes Approvals &
   });
 
   it('enforces Super Admin authority and Four-Eyes separation on approval endpoints', async () => {
-    // Ordinary platform operator cannot create/approve/reject Four-Eyes requests
+    // Ordinary platform operator cannot create requests outside their permissions (e.g. platform_role.update)
     mockActor({ id: 3, isSuperAdmin: false, platformPerms: ['platform.tenant.lifecycle'] });
     const forbiddenCreate = await request(buildApp())
       .post('/api/platform/approvals')
       .set('Authorization', `Bearer ${signToken(3)}`)
-      .send({ action: 'tenant.archive', entityType: 'organization', entityId: 7, payload: { reason: 'cleanup' } });
+      .send({ action: 'platform_role.update', entityType: 'role', entityId: 12, payload: { nameAr: 'تعديل غير مصرح' } });
     expect(forbiddenCreate.status).toBe(403);
 
     // Super Admin #1 creates approval request
@@ -1393,8 +1393,8 @@ describe('WP-04B & WP-04F — Platform Dashboard, Metrics, Four-Eyes Approvals &
     const opDetailRes = await request(app)
       .get('/api/platform/approvals/501')
       .set('Authorization', `Bearer ${signToken(3)}`);
-    expect(opDetailRes.status).toBe(200);
-    expect(opDetailRes.body.data.payloadSnapshot).toBeNull();
+    expect(opDetailRes.status).toBe(403);
+    expect(opDetailRes.body.details?.code).toBe('APPROVAL_VIEW_FORBIDDEN');
 
     // 4. Stale pending request with past expires_at auto-transitions to expired on GET /:id
     mockActor({ id: 2, isSuperAdmin: true, platformPerms: ['platform.tenant.lifecycle'] });

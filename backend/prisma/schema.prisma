@@ -1161,12 +1161,15 @@ enum enum_permission_override_effect {
 model approval_requests {
   id                   Int            @id @default(autoincrement())
   action               String         @db.VarChar(100)
+  approval_mode        String         @default("four_eyes") @db.VarChar(30)
   organization_id      Int?
   entity_type          String         @db.VarChar(100)
   entity_id            Int?
   payload_hash         String         @db.VarChar(64)
   payload_snapshot     Json?
+  dedupe_key           String?        @db.VarChar(200)
   reason               String?        @db.VarChar(500)
+  mfa_verified_at      DateTime?      @db.Timestamptz(6)
   requested_by_user_id Int
   approved_by_user_id  Int?
   rejected_by_user_id  Int?
@@ -1184,6 +1187,7 @@ model approval_requests {
   @@index([status, expires_at], map: "approval_requests_status_expires")
   @@index([action, entity_type, entity_id], map: "approval_requests_action_entity")
   @@index([requested_by_user_id, status], map: "approval_requests_requester")
+  @@index([approval_mode, status], map: "approval_requests_mode_status")
 }
 
 model impersonation_sessions {

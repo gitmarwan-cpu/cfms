@@ -48,7 +48,7 @@ const transitionTenant = (nextStatus: LifecycleStatus) => catchAsync(async (req:
     req.body?.reason,
     undefined,
     nextStatus === 'archived'
-      ? { requireApproval: true, approvalRequestId: req.body?.approvalRequestId }
+      ? { requireApproval: true, approvalRequestId: req.body?.approvalRequestId, sessionId: req.sessionId }
       : undefined
   );
 

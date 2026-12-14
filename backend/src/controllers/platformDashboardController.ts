@@ -24,6 +24,7 @@ const mapApprovalRequest = (
 ) => ({
   id: row.id,
   action: row.action,
+  approvalMode: (row as { approval_mode?: string }).approval_mode ?? 'four_eyes',
   organizationId: row.organization_id,
   entityType: row.entity_type,
   entityId: row.entity_id,
@@ -31,6 +32,7 @@ const mapApprovalRequest = (
     ? approvalService.sanitizeApprovalPayloadSnapshot(row.action, row.payload_snapshot)
     : null,
   reason: row.reason,
+  mfaVerifiedAt: (row as { mfa_verified_at?: Date | null }).mfa_verified_at ?? null,
   status: row.status,
   expiresAt: row.expires_at,
   resolvedAt: row.resolved_at,
@@ -50,20 +52,33 @@ const mapApprovalRequest = (
     : null,
 });
 
+const toViewerContext = (req: AppRequest): approvalService.GovernanceViewerContext => ({
+  userId: req.user!.id,
+  isActive: req.user?.isActive !== false,
+  isSuperAdmin: req.user?.isSuperAdmin === true,
+  platformPermissions: req.user?.platformPermissions ?? [],
+});
+
 const listApprovals = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const status = typeof req.query.status === 'string' && req.query.status.trim() ? req.query.status.trim() : undefined;
   const action = typeof req.query.action === 'string' && req.query.action.trim() ? req.query.action.trim() : undefined;
-  const canInspectPayload = Boolean(req.user?.isActive !== false && req.user?.isSuperAdmin === true);
-  const rows = await approvalService.listApprovalRequests({ status, action });
+  const viewer = toViewerContext(req);
+  const rows = await approvalService.listApprovalRequests({ status, action }, viewer);
   res.status(200).json({
     success: true,
-    data: rows.map((row) => mapApprovalRequest(row, canInspectPayload)),
+    data: rows.map((row) =>
+      mapApprovalRequest(
+        row,
+        viewer.isActive && (viewer.isSuperAdmin || row.requested_by_user_id === viewer.userId)
+      )
+    ),
   });
 });
 
 const getApproval = catchAsync(async (req: AppRequest, res: AppResponse) => {
-  const canInspectPayload = Boolean(req.user?.isActive !== false && req.user?.isSuperAdmin === true);
-  const row = await approvalService.getApprovalRequestById(req.params.id);
+  const viewer = toViewerContext(req);
+  const row = await approvalService.getApprovalRequestById(req.params.id, viewer);
+  const canInspectPayload = Boolean(viewer.isActive && (viewer.isSuperAdmin || row.requested_by_user_id === viewer.userId));
   const reviewSummary = canInspectPayload
     ? await approvalReviewService.buildApprovalReviewSummary(row)
     : null;
@@ -91,12 +106,16 @@ const markNotificationRead = catchAsync(async (req: AppRequest, res: AppResponse
 });
 
 const createApproval = catchAsync(async (req: AppRequest, res: AppResponse) => {
-  const created = await approvalService.createApprovalRequest(req.user!.id, req.body);
-  res.status(201).json({ success: true, message: 'تم إنشاء طلب الموافقة المزدوجة بنجاح', data: created });
+  const created = await approvalService.createApprovalRequest(req.user!.id, req.body, {
+    sessionId: req.sessionId,
+  });
+  res.status(201).json({ success: true, message: 'تم إنشاء طلب الموافقة بنجاح', data: created });
 });
 
 const approveApproval = catchAsync(async (req: AppRequest, res: AppResponse) => {
-  const updated = await approvalService.approveApprovalRequest(req.params.id, req.user!.id);
+  const updated = await approvalService.approveApprovalRequest(req.params.id, req.user!.id, {
+    sessionId: req.sessionId,
+  });
   res.status(200).json({ success: true, message: 'تم اعتماد طلب الموافقة بنجاح', data: updated });
 });
 
@@ -111,8 +130,10 @@ const cancelApproval = catchAsync(async (req: AppRequest, res: AppResponse) => {
 });
 
 const executeApproval = catchAsync(async (req: AppRequest, res: AppResponse) => {
-  const executed = await approvalExecutionService.executeApprovalRequest(req.params.id, req.user!.id);
-  res.status(200).json({ success: true, message: 'تم تنفيذ طلب الموافقة المزدوجة بنجاح', data: executed });
+  const executed = await approvalExecutionService.executeApprovalRequest(req.params.id, req.user!.id, {
+    sessionId: req.sessionId,
+  });
+  res.status(200).json({ success: true, message: 'تم تنفيذ طلب الموافقة بنجاح', data: executed });
 });
 
 const getImpersonationStatus = catchAsync(async (_req: AppRequest, res: AppResponse) => {

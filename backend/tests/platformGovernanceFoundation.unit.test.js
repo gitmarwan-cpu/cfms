@@ -116,6 +116,7 @@ const {
   getPublicGovernancePolicySummary,
 } = require('../src/services/governancePolicyRegistry.ts');
 const {
+  cancelApprovalRequest,
   computeApprovalDedupeKey,
   computeApprovalPayloadHash,
   consumeApprovedRequest,
@@ -810,6 +811,87 @@ describe('Platform Governance Foundation (Policy Engine, Self-Administrative, Se
       expect(raceDupRes.status).toBe(409);
       expect(raceDupRes.body.details?.code).toBe('APPROVAL_DUPLICATE_ACTIVE_REQUEST');
     });
+
+    it('cancels a pending request using pre-M41 columns only, records audit, and leaves other pending requests untouched', async () => {
+      mockActor({ id: 14, isSuperAdmin: true });
+      const futureExpiry = new Date(Date.now() + 3600_000);
+      const rowsById = new Map([
+        [
+          2,
+          {
+            id: 2,
+            action: 'role_template.update',
+            organization_id: null,
+            entity_type: 'role_template',
+            entity_id: null,
+            payload_hash: 'h2',
+            payload_snapshot: { key: 'reports_viewer', permissionIds: [1, 3, 5, 149] },
+            reason: 'تحديث قالب الدور المعياري reports_viewer',
+            requested_by_user_id: 14,
+            approved_by_user_id: null,
+            rejected_by_user_id: null,
+            status: 'pending',
+            expires_at: futureExpiry,
+            resolved_at: null,
+            executed_at: null,
+            created_at: now,
+            updated_at: now,
+          },
+        ],
+        [
+          3,
+          {
+            id: 3,
+            action: 'role_template.update',
+            organization_id: null,
+            entity_type: 'role_template',
+            entity_id: null,
+            payload_hash: 'h3',
+            payload_snapshot: { key: 'reports_viewer', permissionIds: [1, 3, 5, 148] },
+            reason: 'تحديث قالب الدور المعياري reports_viewer',
+            requested_by_user_id: 14,
+            approved_by_user_id: null,
+            rejected_by_user_id: null,
+            status: 'pending',
+            expires_at: futureExpiry,
+            resolved_at: null,
+            executed_at: null,
+            created_at: now,
+            updated_at: now,
+          },
+        ],
+      ]);
+
+      mockTx.approval_requests.findUnique.mockImplementation(async (args) => {
+        expect(args.select).toBeDefined();
+        for (const m41Col of ['approval_mode', 'mfa_verified_at', 'dedupe_key']) {
+          expect(args.select).not.toHaveProperty(m41Col);
+        }
+        return rowsById.get(args.where.id) ?? null;
+      });
+      mockTx.approval_requests.updateMany.mockImplementationOnce(async (args) => {
+        const target = rowsById.get(args.where.id);
+        if (!target) return { count: 0 };
+        Object.assign(target, args.data);
+        return { count: 1 };
+      });
+
+      const cancelled = await cancelApprovalRequest(2, 14);
+      expect(cancelled?.id).toBe(2);
+      expect(cancelled?.status).toBe('cancelled');
+      expect(rowsById.get(3)?.status).toBe('pending');
+      expect(rowsById.get(3)?.payload_hash).toBe('h3');
+      expect(mockTx.audit_logs.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            action: 'approval_request.cancelled',
+            entity_type: 'approval_request',
+            entity_id: 2,
+            actor_user_id: 14,
+          }),
+        })
+      );
+    });
   });
 
   describe('7. Migration & Grant SQL structural integrity', () => {
@@ -831,6 +913,141 @@ describe('Platform Governance Foundation (Policy Engine, Self-Administrative, Se
       expect(migrationSql).toContain("approval_mode\" = 'four_eyes' AND \"approved_by_user_id\" <> \"requested_by_user_id\"");
       expect(grantSql).toContain('approval_requests_insert_guard_trg');
       expect(grantSql).toContain('IF v_trg_count <> 3');
+    });
+  });
+
+  describe('8. Frontend Role Template Governance Mode & MFA Step-Up Helpers', () => {
+    const {
+      RECENT_MFA_WINDOW_MS,
+      isSessionMfaRecent,
+      resolveDefaultRoleTemplateApprovalMode,
+      validateAndBuildRoleTemplateApprovalInput,
+    } = require('../../frontend/src/components/admin/platform/roleTemplateApprovalHelpers.ts');
+
+    const baseDraft = {
+      nameAr: 'عارض التقارير',
+      nameEn: 'Reports Viewer',
+      description: 'قالب مؤشرات بدون محتوى الشكاوى',
+      category: 'reporting',
+      recommendedScope: 'all',
+      updatePolicy: 'manual_opt_in',
+      permissionIds: [1, 3, 5, 148],
+      changeNote: 'تحديث الصلاحيات',
+    };
+
+    it('defaults to self_administrative for sole Super Admin and four_eyes when >=2 Super Admins exist', () => {
+      expect(resolveDefaultRoleTemplateApprovalMode(1)).toBe('self_administrative');
+      expect(resolveDefaultRoleTemplateApprovalMode(2)).toBe('four_eyes');
+      expect(resolveDefaultRoleTemplateApprovalMode(null)).toBe('four_eyes');
+    });
+
+    it('enforces MFA enrollment, recent 10-minute MFA step-up, and mandatory >=10-char reason for self_administrative', () => {
+      const nowMs = Date.UTC(2026, 11, 14, 20, 0, 0);
+      const recentIso = new Date(nowMs - 2 * 60 * 1000).toISOString();
+      const staleIso = new Date(nowMs - RECENT_MFA_WINDOW_MS - 1000).toISOString();
+
+      expect(isSessionMfaRecent(recentIso, nowMs)).toBe(true);
+      expect(isSessionMfaRecent(staleIso, nowMs)).toBe(false);
+
+      expect(
+        validateAndBuildRoleTemplateApprovalInput({
+          templateKey: 'reports_viewer',
+          draft: baseDraft,
+          approvalMode: 'self_administrative',
+          activeSuperAdmins: 1,
+          mfaStatus: { mfaEnabled: false, mfaEnrolledAt: null, sessionMfaVerifiedAt: null },
+          selfAdminReason: 'سبب إداري موثق لا يقل عن عشرة أحرف',
+          nowMs,
+        })
+      ).toMatchObject({ ok: false });
+
+      expect(
+        validateAndBuildRoleTemplateApprovalInput({
+          templateKey: 'reports_viewer',
+          draft: baseDraft,
+          approvalMode: 'self_administrative',
+          activeSuperAdmins: 1,
+          mfaStatus: { mfaEnabled: true, mfaEnrolledAt: recentIso, sessionMfaVerifiedAt: staleIso },
+          selfAdminReason: 'سبب إداري موثق لا يقل عن عشرة أحرف',
+          nowMs,
+        })
+      ).toMatchObject({ ok: false });
+
+      expect(
+        validateAndBuildRoleTemplateApprovalInput({
+          templateKey: 'reports_viewer',
+          draft: baseDraft,
+          approvalMode: 'self_administrative',
+          activeSuperAdmins: 1,
+          mfaStatus: { mfaEnabled: true, mfaEnrolledAt: recentIso, sessionMfaVerifiedAt: recentIso },
+          selfAdminReason: 'قصير',
+          nowMs,
+        })
+      ).toMatchObject({ ok: false });
+
+      expect(
+        validateAndBuildRoleTemplateApprovalInput({
+          templateKey: 'reports_viewer',
+          draft: baseDraft,
+          approvalMode: 'self_administrative',
+          activeSuperAdmins: 2,
+          mfaStatus: { mfaEnabled: true, mfaEnrolledAt: recentIso, sessionMfaVerifiedAt: recentIso },
+          selfAdminReason: 'سبب إداري موثق لا يقل عن عشرة أحرف',
+          nowMs,
+        })
+      ).toMatchObject({ ok: false });
+
+      const validSelfAdmin = validateAndBuildRoleTemplateApprovalInput({
+        templateKey: 'reports_viewer',
+        draft: baseDraft,
+        approvalMode: 'self_administrative',
+        activeSuperAdmins: 1,
+        mfaStatus: { mfaEnabled: true, mfaEnrolledAt: recentIso, sessionMfaVerifiedAt: recentIso },
+        selfAdminReason: 'تعديل صلاحيات عارض التقارير بواسطة المدير الوحيد',
+        nowMs,
+      });
+      expect(validSelfAdmin).toEqual({
+        ok: true,
+        input: {
+          action: 'role_template.update',
+          approvalMode: 'self_administrative',
+          entityType: 'role_template',
+          entityId: null,
+          payload: {
+            key: 'reports_viewer',
+            nameAr: 'عارض التقارير',
+            nameEn: 'Reports Viewer',
+            description: 'قالب مؤشرات بدون محتوى الشكاوى',
+            category: 'reporting',
+            recommendedScope: 'all',
+            updatePolicy: 'manual_opt_in',
+            permissionIds: [1, 3, 5, 148],
+            changeNote: 'تحديث الصلاحيات',
+          },
+          reason: 'تعديل صلاحيات عارض التقارير بواسطة المدير الوحيد',
+        },
+      });
+    });
+
+    it('preserves four_eyes flow when >=2 active Super Admins exist', () => {
+      const validFourEyes = validateAndBuildRoleTemplateApprovalInput({
+        templateKey: 'reports_viewer',
+        draft: baseDraft,
+        approvalMode: 'four_eyes',
+        activeSuperAdmins: 2,
+        mfaStatus: null,
+        selfAdminReason: '',
+      });
+      expect(validFourEyes).toEqual({
+        ok: true,
+        input: expect.objectContaining({
+          action: 'role_template.update',
+          approvalMode: 'four_eyes',
+          entityType: 'role_template',
+          entityId: null,
+          reason: 'تحديث الصلاحيات',
+        }),
+      });
     });
   });
 });

@@ -1057,6 +1057,26 @@ export const rejectApprovalRequest = async (requestIdInput: unknown, actorUserId
   }
 };
 
+const PRE_M41_APPROVAL_REQUEST_SELECT = {
+  id: true,
+  action: true,
+  organization_id: true,
+  entity_type: true,
+  entity_id: true,
+  payload_hash: true,
+  payload_snapshot: true,
+  reason: true,
+  requested_by_user_id: true,
+  approved_by_user_id: true,
+  rejected_by_user_id: true,
+  status: true,
+  expires_at: true,
+  resolved_at: true,
+  executed_at: true,
+  created_at: true,
+  updated_at: true,
+} as const;
+
 export const cancelApprovalRequest = async (requestIdInput: unknown, actorUserId: number) => {
   const requestId = toPositiveInt(requestIdInput);
   const parsedActorId = toPositiveInt(actorUserId);
@@ -1068,7 +1088,10 @@ export const cancelApprovalRequest = async (requestIdInput: unknown, actorUserId
       await lockApprovalRowForUpdate(tx, requestId);
       await loadGovernanceActorInTx(tx, parsedActorId);
 
-      const existing = await tx.approval_requests.findUnique({ where: { id: requestId } });
+      const existing = await tx.approval_requests.findUnique({
+        where: { id: requestId },
+        select: PRE_M41_APPROVAL_REQUEST_SELECT,
+      });
       if (!existing) throw new ApiError(404, 'طلب الموافقة غير موجود');
       if (existing.requested_by_user_id !== parsedActorId) {
         throw new ApiError(403, 'يحق لمقدم الطلب فقط إلغاء طلبه');
@@ -1102,7 +1125,10 @@ export const cancelApprovalRequest = async (requestIdInput: unknown, actorUserId
 
       await resolvePendingApprovalNotificationsInTx(tx, existing.id);
 
-      return tx.approval_requests.findUnique({ where: { id: requestId } });
+      return tx.approval_requests.findUnique({
+        where: { id: requestId },
+        select: PRE_M41_APPROVAL_REQUEST_SELECT,
+      });
     });
   } catch (error) {
     if ((error as ApiError)?.details && ((error as ApiError).details as { code?: string }).code === 'FOUR_EYES_EXPIRED') {

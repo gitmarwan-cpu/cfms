@@ -55,6 +55,11 @@ ALTER TABLE "approval_requests"
   ADD COLUMN IF NOT EXISTS "mfa_verified_at" TIMESTAMPTZ(6),
   ADD COLUMN IF NOT EXISTS "dedupe_key" VARCHAR(200);
 
+-- Temporarily disable only `approval_requests_integrity_trg` inside Prisma's single migration
+-- transaction so historical active rows (`pending` / `approved`) can receive `dedupe_key`
+-- without failing M34 same-status checks (`pending -> pending` / `approved -> approved`).
+ALTER TABLE "approval_requests" DISABLE TRIGGER "approval_requests_integrity_trg";
+
 UPDATE "approval_requests"
 SET "dedupe_key" = CASE
   WHEN "action" = 'role_template.update' THEN
@@ -64,7 +69,10 @@ SET "dedupe_key" = CASE
   ELSE
     "action" || ':' || "entity_type" || ':' || COALESCE("entity_id"::text, COALESCE("organization_id"::text, "payload_hash"))
 END
-WHERE "dedupe_key" IS NULL;
+WHERE "dedupe_key" IS NULL
+  AND "status" IN ('pending', 'approved');
+
+ALTER TABLE "approval_requests" ENABLE TRIGGER "approval_requests_integrity_trg";
 
 CREATE INDEX IF NOT EXISTS "approval_requests_mode_status"
   ON "approval_requests" ("approval_mode", "status");

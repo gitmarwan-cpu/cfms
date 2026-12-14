@@ -1,5 +1,6 @@
 import ApiError from '../utils/ApiError';
-import { RECENT_MFA_WINDOW_MS } from './mfaService';
+
+export const RECENT_MFA_WINDOW_MS = 10 * 60 * 1000;
 
 export const GOVERNANCE_ACTIONS = [
   'tenant.archive',

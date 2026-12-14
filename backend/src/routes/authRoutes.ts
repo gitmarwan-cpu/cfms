@@ -6,6 +6,7 @@ import { resolveAuthenticatedTenant } from '../middlewares/tenant';
 import {
   forgotPasswordRateLimiter,
   loginRateLimiter,
+  mfaVerifyRateLimiter,
   passwordResetRateLimiter,
 } from '../middlewares/rateLimiter';
 import {
@@ -27,9 +28,9 @@ router.post('/register', authenticate, resolveAuthenticatedTenant, authorizeAnyP
 router.post('/change-password', authenticate, validate(changePasswordValidation), authController.changePassword);
 router.get('/me', authenticate, authController.me);
 router.get('/mfa/status', authenticate, authController.getMfaStatus);
-router.post('/mfa/enroll', authenticate, authController.beginMfaEnrollment);
-router.post('/mfa/confirm', authenticate, authController.confirmMfaEnrollment);
-router.post('/mfa/step-up', authenticate, authController.verifyMfaStepUp);
-router.post('/mfa/disable', authenticate, authController.disableMfa);
+router.post('/mfa/enroll', authenticate, mfaVerifyRateLimiter, authController.beginMfaEnrollment);
+router.post('/mfa/confirm', authenticate, mfaVerifyRateLimiter, authController.confirmMfaEnrollment);
+router.post('/mfa/step-up', authenticate, mfaVerifyRateLimiter, authController.verifyMfaStepUp);
+router.post('/mfa/disable', authenticate, mfaVerifyRateLimiter, authController.disableMfa);
 
 export default router;

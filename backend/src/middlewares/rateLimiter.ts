@@ -56,6 +56,14 @@ const encryptionKeyRateLimiter = rateLimit({
   message: { success: false, message: 'محاولات تهيئة مفتاح التشفير كثيرة جداً، الرجاء المحاولة لاحقاً بعد 15 دقيقة' },
 });
 
+const mfaVerifyRateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'محاولات التحقق من المصادقة متعددة العوامل كثيرة جداً، الرجاء المحاولة لاحقاً' },
+});
+
 export {
   loginRateLimiter,
   forgotPasswordRateLimiter,
@@ -64,4 +72,5 @@ export {
   submitComplaintRateLimiter,
   testEmailRateLimiter,
   encryptionKeyRateLimiter,
+  mfaVerifyRateLimiter,
 };

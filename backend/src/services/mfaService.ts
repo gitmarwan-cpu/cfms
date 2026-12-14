@@ -6,8 +6,11 @@ import ApiError from '../utils/ApiError';
 import { decryptSecret, encryptSecret } from '../utils/encryption';
 import { recordAuditEvent } from './auditService';
 import { consumeApprovedRequest, persistExpiredApprovalRequest } from './approvalService';
+import { RECENT_MFA_WINDOW_MS } from './governancePolicyRegistry';
 import { revokeAllSessionsForUser } from './sessionService';
 import { extractErrorCode, recordBlockedSuperAdminAuditEvent } from './superAdminInvariant';
+
+export { RECENT_MFA_WINDOW_MS };
 
 type DbClient = typeof prisma | Prisma.TransactionClient;
 
@@ -15,7 +18,6 @@ const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const TOTP_STEP_SECONDS = 30;
 const TOTP_DIGITS = 6;
 const DEFAULT_TOTP_WINDOW = 1;
-export const RECENT_MFA_WINDOW_MS = 10 * 60 * 1000;
 
 export const base32Encode = (buffer: Buffer): string => {
   let bits = 0;
@@ -441,7 +443,9 @@ export const disableTotp = async (
   candidateCode: unknown
 ): Promise<void> => {
   if (typeof currentPassword !== 'string' || !currentPassword) {
-    throw new ApiError(401, 'كلمة المرور الحالية غير صحيحة');
+    throw new ApiError(401, 'كلمة المرور الحالية غير صحيحة', {
+      code: 'INVALID_CURRENT_PASSWORD',
+    });
   }
 
   const user = await prisma.users.findUnique({
@@ -458,7 +462,9 @@ export const disableTotp = async (
 
   const passwordValid = await bcrypt.compare(currentPassword, user.password_hash);
   if (!passwordValid) {
-    throw new ApiError(401, 'كلمة المرور الحالية غير صحيحة');
+    throw new ApiError(401, 'كلمة المرور الحالية غير صحيحة', {
+      code: 'INVALID_CURRENT_PASSWORD',
+    });
   }
 
   await prisma.$transaction(async (tx) => {

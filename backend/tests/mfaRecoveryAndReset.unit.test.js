@@ -31,6 +31,7 @@ const mockTx = {
 const mockPrisma = {
   users: {
     findUnique: jest.fn(),
+    update: jest.fn(),
   },
   organizations: {
     findFirst: jest.fn(),
@@ -69,6 +70,7 @@ const encryption = require('../src/utils/encryption');
 const mfaService = require('../src/services/mfaService');
 const { computeApprovalPayloadHash } = require('../src/services/approvalService');
 const { listPlatformAuditLogs } = require('../src/services/auditService');
+const authRoutes = require('../src/routes/authRoutes').default;
 const platformDashboardRoutes = require('../src/routes/platformDashboardRoutes').default;
 const platformUserRoutes = require('../src/routes/platformUserRoutes').default;
 const userRoutes = require('../src/routes/userRoutes').default;
@@ -80,6 +82,7 @@ const hashRecovery = (code) =>
 const buildApp = () => {
   const app = express();
   app.use(express.json());
+  app.use('/api/auth', authRoutes);
   app.use('/api/platform', platformDashboardRoutes);
   app.use('/api/platform', platformUserRoutes);
   app.use('/api/users', userRoutes);
@@ -860,6 +863,148 @@ describe('MFA Recovery Fallback & Administrative MFA Reset Workflow', () => {
         wasMfaEnabled: true,
       });
       expect(auditFeed.data[0].metadata).not.toHaveProperty('mfaSecret');
+    });
+  });
+
+  describe('Self-service MFA enrollment, confirmation, step-up & disable routes', () => {
+    it('completes Super Admin TOTP enrollment, confirmation (marking current session verified), step-up, and rejects bad codes without breaking contract', async () => {
+      const app = buildApp();
+      let storedEncryptedSecret = null;
+      let storedMfaEnabled = false;
+      let storedMfaEnrolledAt = null;
+      let storedRecoveryHashes = [];
+      let sessionMfaVerifiedAt = null;
+
+      jest.spyOn(encryption, 'encryptSecret').mockImplementation((plain) => `enc:${plain}`);
+      jest.spyOn(encryption, 'decryptSecret').mockImplementation((cipher) => {
+        if (!String(cipher).startsWith('enc:')) throw new Error('Invalid cipher');
+        return String(cipher).slice(4);
+      });
+
+      mockAuthActor({ id: 1, isSuperAdmin: true, platformPerms: [] });
+
+      // Authenticate middleware calls prisma.users.findUnique & prisma.user_sessions.findFirst,
+      // and controller/mfaService also call prisma.users.findUnique / update.
+      mockPrisma.user_sessions.findFirst.mockImplementation(async () => ({
+        id: SESSION_ID,
+        mfa_verified_at: sessionMfaVerifiedAt,
+      }));
+      mockPrisma.users.findUnique.mockImplementation(async ({ select }) => {
+        const base = {
+          id: 1,
+          full_name: 'Super Admin',
+          email: 'sa@cfms.local',
+          password_hash: '$2a$10$hash',
+          is_active: true,
+          is_super_admin: true,
+          create_date: new Date(),
+          write_date: new Date(),
+          create_uid: null,
+          write_uid: null,
+          primary_organization_node_id: null,
+          default_organization_id: null,
+          mfa_enabled: storedMfaEnabled,
+          mfa_enrolled_at: storedMfaEnrolledAt,
+          mfa_secret_encrypted: storedEncryptedSecret,
+        };
+        if (!select) return base;
+        return base;
+      });
+      mockPrisma.users.update.mockImplementation(async ({ data }) => {
+        if (data.mfa_secret_encrypted !== undefined) {
+          storedEncryptedSecret = data.mfa_secret_encrypted;
+        }
+        return { id: 1 };
+      });
+      mockTx.users.findUnique.mockImplementation(async () => ({
+        id: 1,
+        is_active: true,
+        is_super_admin: true,
+        default_organization_id: null,
+        mfa_enabled: storedMfaEnabled,
+        mfa_secret_encrypted: storedEncryptedSecret,
+        mfa_recovery_hashes: storedRecoveryHashes,
+      }));
+      mockTx.users.update.mockImplementation(async ({ data }) => {
+        if (data.mfa_enabled !== undefined) storedMfaEnabled = data.mfa_enabled;
+        if (data.mfa_enrolled_at !== undefined) storedMfaEnrolledAt = data.mfa_enrolled_at;
+        if (data.mfa_recovery_hashes !== undefined) storedRecoveryHashes = data.mfa_recovery_hashes;
+        return { id: 1 };
+      });
+      mockTx.user_sessions.updateMany.mockImplementation(async ({ data }) => {
+        if (data.mfa_verified_at) sessionMfaVerifiedAt = data.mfa_verified_at;
+        return { count: 1 };
+      });
+
+      const token = signToken(1);
+
+      // 1. Initial status is disabled
+      const initialStatus = await request(app)
+        .get('/api/auth/mfa/status')
+        .set('Authorization', `Bearer ${token}`);
+      expect(initialStatus.status).toBe(200);
+      expect(initialStatus.body.data).toEqual({
+        mfaEnabled: false,
+        mfaEnrolledAt: null,
+        sessionMfaVerifiedAt: null,
+      });
+
+      // 2. Begin enrollment generates Base32 secret & otpauthUri
+      const enrollRes = await request(app)
+        .post('/api/auth/mfa/enroll')
+        .set('Authorization', `Bearer ${token}`);
+      expect(enrollRes.status).toBe(200);
+      expect(typeof enrollRes.body.data.secret).toBe('string');
+      expect(enrollRes.body.data.secret.length).toBeGreaterThanOrEqual(16);
+      expect(enrollRes.body.data.otpauthUri).toContain('otpauth://totp/CFMS');
+      expect(storedEncryptedSecret).toBe(`enc:${enrollRes.body.data.secret}`);
+
+      // 3. Invalid confirmation code returns 401 MFA_INVALID_CODE without activating MFA
+      const validCode = mfaService.generateTotpCode(enrollRes.body.data.secret);
+      const badCode = validCode === '000000' ? '000001' : '000000';
+      const badConfirm = await request(app)
+        .post('/api/auth/mfa/confirm')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ code: badCode });
+      expect(badConfirm.status).toBe(401);
+      expect(badConfirm.body.details?.code).toBe('MFA_INVALID_CODE');
+      expect(storedMfaEnabled).toBe(false);
+
+      // 4. Valid TOTP confirmation activates MFA, verifies current session, returns 8 recovery codes
+      const confirmRes = await request(app)
+        .post('/api/auth/mfa/confirm')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ code: validCode });
+      expect(confirmRes.status).toBe(200);
+      expect(confirmRes.body.data.mfaEnabled).toBe(true);
+      expect(confirmRes.body.data.recoveryCodes).toHaveLength(8);
+      expect(storedMfaEnabled).toBe(true);
+      expect(sessionMfaVerifiedAt).toBeInstanceOf(Date);
+
+      // 5. Status reflects enabled & verified session
+      const activeStatus = await request(app)
+        .get('/api/auth/mfa/status')
+        .set('Authorization', `Bearer ${token}`);
+      expect(activeStatus.status).toBe(200);
+      expect(activeStatus.body.data.mfaEnabled).toBe(true);
+      expect(activeStatus.body.data.sessionMfaVerifiedAt).toBeTruthy();
+
+      // 6. Step-up verification succeeds with valid TOTP
+      const stepUpRes = await request(app)
+        .post('/api/auth/mfa/step-up')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ code: mfaService.generateTotpCode(enrollRes.body.data.secret) });
+      expect(stepUpRes.status).toBe(200);
+      expect(stepUpRes.body.data.method).toBe('totp');
+
+      // 7. Disable rejects wrong password with INVALID_CURRENT_PASSWORD code
+      jest.spyOn(bcrypt, 'compare').mockResolvedValueOnce(false);
+      const badDisable = await request(app)
+        .post('/api/auth/mfa/disable')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ currentPassword: 'WrongPassword', code: validCode });
+      expect(badDisable.status).toBe(401);
+      expect(badDisable.body.details?.code).toBe('INVALID_CURRENT_PASSWORD');
     });
   });
 });

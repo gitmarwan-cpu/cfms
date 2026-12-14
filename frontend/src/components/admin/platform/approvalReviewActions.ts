@@ -29,6 +29,7 @@ export const resolveReviewActionState = ({
   currentUserId?: number | null;
   request: {
     action: string;
+    approvalMode?: 'four_eyes' | 'self_administrative';
     status: string;
     entityId: number | null;
     requestedByUserId: number;
@@ -36,6 +37,7 @@ export const resolveReviewActionState = ({
 }): ReviewActionVisibility => {
   const authorizedSuperAdmin = Boolean(isSuperAdmin && isActive);
   const isOwn = currentUserId !== undefined && currentUserId !== null && request.requestedByUserId === currentUserId;
+  const isSelfAdminMode = request.approvalMode === 'self_administrative';
   const isSelfMfaTarget =
     request.action === 'user.mfa_reset'
     && currentUserId !== undefined
@@ -47,7 +49,12 @@ export const resolveReviewActionState = ({
     || request.status === 'cancelled'
     || request.status === 'expired';
   const hasSeparateExecutor = EXECUTABLE_APPROVAL_ACTIONS.has(request.action);
-  const canApproveOrReject = authorizedSuperAdmin && request.status === 'pending' && !isOwn && !isSelfMfaTarget;
+  const canApprove =
+    authorizedSuperAdmin
+    && request.status === 'pending'
+    && !isSelfMfaTarget
+    && (isSelfAdminMode ? isOwn : !isOwn);
+  const canReject = authorizedSuperAdmin && request.status === 'pending' && !isOwn && !isSelfMfaTarget;
   const canCancel = authorizedSuperAdmin && isOwn && (request.status === 'pending' || request.status === 'approved');
   const canExecute = authorizedSuperAdmin && request.status === 'approved' && !isSelfMfaTarget && hasSeparateExecutor;
 
@@ -56,8 +63,8 @@ export const resolveReviewActionState = ({
     isSelfMfaTarget,
     isTerminal,
     hasSeparateExecutor,
-    canApprove: canApproveOrReject,
-    canReject: canApproveOrReject,
+    canApprove,
+    canReject,
     canCancel,
     canExecute,
   };

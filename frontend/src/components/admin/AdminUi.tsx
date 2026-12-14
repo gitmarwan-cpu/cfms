@@ -32,7 +32,12 @@ export function Dialog({ title, onClose, children, describedBy }: { title: strin
     const firstFocusable = dialog?.querySelector<HTMLElement>('input, select, textarea, button:not(.admin-icon-button), [tabindex]:not([tabindex="-1"])');
     firstFocusable?.focus();
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') closeRef.current();
+      if (event.key !== 'Escape') return;
+      const backdrops = document.querySelectorAll('.admin-dialog-backdrop');
+      const topBackdrop = backdrops[backdrops.length - 1];
+      if (!topBackdrop || topBackdrop.contains(dialog)) {
+        closeRef.current();
+      }
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
@@ -41,8 +46,8 @@ export function Dialog({ title, onClose, children, describedBy }: { title: strin
   return <div className="admin-dialog-backdrop" role="presentation" onMouseDown={onClose}><section ref={dialogRef} className="admin-dialog" role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={describedBy} onMouseDown={(event) => event.stopPropagation()}><header><h2 id={titleId}>{title}</h2><button className="admin-icon-button" onClick={onClose} aria-label="إغلاق" type="button">×</button></header>{children}</section></div>;
 }
 
-export function FormDialog({ title, onClose, onSubmit, saving, error, children, submitLabel = 'حفظ' }: { title: string; onClose: () => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void; saving: boolean; error: string; children: ReactNode; submitLabel?: string }) {
-  return <Dialog title={title} onClose={onClose} describedBy={error ? 'admin-dialog-error' : undefined}><form className="admin-dialog__form" onSubmit={onSubmit}>{error && <div id="admin-dialog-error" className="alert alert-danger" role="alert">{error}</div>}{children}<footer><button className="btn btn-outline" type="button" onClick={onClose}>إلغاء</button><button className="btn btn-primary" disabled={saving}>{saving ? 'جارٍ الحفظ…' : submitLabel}</button></footer></form></Dialog>;
+export function FormDialog({ title, onClose, onSubmit, saving, error, children, submitLabel = 'حفظ', submitDisabled = false }: { title: string; onClose: () => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void; saving: boolean; error: string; children: ReactNode; submitLabel?: string; submitDisabled?: boolean }) {
+  return <Dialog title={title} onClose={onClose} describedBy={error ? 'admin-dialog-error' : undefined}><form className="admin-dialog__form" onSubmit={onSubmit}>{error && <div id="admin-dialog-error" className="alert alert-danger" role="alert">{error}</div>}{children}<footer><button className="btn btn-outline" type="button" onClick={onClose}>إلغاء</button><button className="btn btn-primary" disabled={saving || submitDisabled}>{saving ? 'جارٍ الحفظ…' : submitLabel}</button></footer></form></Dialog>;
 }
 
 export function ConfirmDialog({ title, message, onClose, onConfirm, busy = false, danger = true, confirmLabel }: { title: string; message: string; onClose: () => void; onConfirm: () => void; busy?: boolean; danger?: boolean; confirmLabel?: string }) {

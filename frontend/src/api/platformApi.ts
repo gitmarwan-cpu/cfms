@@ -842,9 +842,13 @@ export interface ApprovalReviewSummary {
   permissionDiff: ReviewPermissionDiff | null;
 }
 
+export type GovernanceApprovalMode = 'four_eyes' | 'self_administrative';
+
 export interface PlatformApprovalRequest {
   id: number;
   action: string;
+  approvalMode?: GovernanceApprovalMode;
+  mfaVerifiedAt?: string | null;
   organizationId: number | null;
   entityType: string;
   entityId: number | null;
@@ -898,6 +902,7 @@ export interface CreatePlatformApprovalInput {
     | 'platform_role.update'
     | 'tenant.data_export'
     | 'role_template.update';
+  approvalMode?: GovernanceApprovalMode;
   organizationId?: number | null;
   entityType: string;
   entityId?: number | null;

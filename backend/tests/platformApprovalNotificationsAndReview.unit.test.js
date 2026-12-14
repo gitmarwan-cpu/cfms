@@ -1095,6 +1095,23 @@ describe('Platform Approval Notifications & Structured Four-Eyes Review', () => 
         canExecute: false,
       });
 
+      // 2b) Exceptional self_administrative request allows sole requester Super Admin to Approve + Cancel (not Reject)
+      expect(
+        resolveReviewActionState({
+          isSuperAdmin: true,
+          isActive: true,
+          currentUserId: 1,
+          request: { ...pendingTemplateReq, approvalMode: 'self_administrative' },
+        })
+      ).toMatchObject({
+        isOwn: true,
+        isTerminal: false,
+        canApprove: true,
+        canReject: false,
+        canCancel: true,
+        canExecute: false,
+      });
+
       // 3) Non-Super-Admin platform operator & inactive Super Admin see ZERO actions
       for (const actor of [
         { isSuperAdmin: false, isActive: true, currentUserId: 4 },

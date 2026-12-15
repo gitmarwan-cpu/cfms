@@ -602,9 +602,9 @@ export default function PlatformRoleTemplatesPanel() {
                 style={{
                   padding: '12px',
                   borderRadius: '8px',
-                  background: approvalMode === 'self_administrative' ? '#fffbeb' : '#eff6ff',
-                  border: approvalMode === 'self_administrative' ? '1px solid #fcd34d' : '1px solid #bfdbfe',
-                  color: approvalMode === 'self_administrative' ? '#78350f' : '#1e3a8a',
+                  background: approvalMode === 'self_administrative' ? 'var(--color-warning-bg)' : 'var(--color-info-bg)',
+                  border: approvalMode === 'self_administrative' ? '1px solid var(--color-warning-border)' : '1px solid var(--color-info-border)',
+                  color: approvalMode === 'self_administrative' ? 'var(--color-warning-text)' : 'var(--color-info-text)',
                   fontSize: '0.88rem',
                   display: 'flex',
                   flexDirection: 'column',
@@ -673,7 +673,7 @@ export default function PlatformRoleTemplatesPanel() {
                       style={{
                         padding: '10px',
                         borderRadius: '6px',
-                        background: '#ffffff',
+                        background: 'var(--color-surface)',
                         border: '1px solid var(--color-border)',
                         color: 'var(--color-text)',
                         display: 'flex',

@@ -269,12 +269,14 @@ function TrendChart({ data }: { data: Array<{ period: string; total: number }> }
 
 // ── SVG Donut Chart (by status) ───────────────────────────────────────
 
+// Donut slice colors resolve through design tokens so the chart stays legible
+// in both Light and Dark themes (raw hex fell below 3:1 on the dark surface).
 const STATUS_COLORS: Record<string, string> = {
-  new:       '#2c6e8f',
-  in_review: '#d97706',
-  resolved:  '#16a34a',
-  closed:    '#6b7280',
-  rejected:  '#dc2626',
+  new:       'var(--color-info, #2c6e8f)',
+  in_review: 'var(--color-warning, #d97706)',
+  resolved:  'var(--color-success, #16a34a)',
+  closed:    'var(--color-border-strong, #6b7280)',
+  rejected:  'var(--color-danger, #dc2626)',
 };
 
 function DonutChart({ data }: { data: Array<{ status: string; total: number }> }) {
@@ -292,7 +294,7 @@ function DonutChart({ data }: { data: Array<{ status: string; total: number }> }
     const pct = num(d.total) / total;
     const start = cumPct;
     cumPct += pct;
-    return { ...d, pct, start, color: STATUS_COLORS[d.status] ?? '#94a3b8' };
+    return { ...d, pct, start, color: STATUS_COLORS[d.status] ?? 'var(--color-text-muted, #94a3b8)' };
   });
 
   function describeArc(start: number, pct: number) {
@@ -323,10 +325,10 @@ function DonutChart({ data }: { data: Array<{ status: string; total: number }> }
             strokeLinecap="butt"
           />
         ))}
-        <text x={CX} y={CY - 6} textAnchor="middle" fontSize={20} fontWeight="700" fill="#1c2b2c">
+        <text x={CX} y={CY - 6} textAnchor="middle" fontSize={20} fontWeight="700" fill="var(--color-text-strong, #1c2b2c)">
           {total}
         </text>
-        <text x={CX} y={CY + 12} textAnchor="middle" fontSize={10} fill="#5b6b6c">
+        <text x={CX} y={CY + 12} textAnchor="middle" fontSize={10} fill="var(--color-text-muted, #5b6b6c)">
           إجمالي
         </text>
       </svg>

@@ -70,17 +70,13 @@ export default function UserMenu() {
               className="usermenu-item usermenu-item--neutral"
               onSelect={() => setMfaOpen(true)}
             >
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+              <span className="usermenu-mfa-label">
                 <ShieldCheck size={16} aria-hidden="true" />
                 المصادقة متعددة العوامل (MFA)
               </span>
               {mfaStatus && (
                 <span
-                  style={{
-                    fontSize: '11px',
-                    fontWeight: 600,
-                    color: mfaStatus.mfaEnabled ? 'var(--color-success, #15803d)' : 'var(--color-warning, #b45309)',
-                  }}
+                  className={`usermenu-mfa-status ${mfaStatus.mfaEnabled ? 'usermenu-mfa-status--enabled' : 'usermenu-mfa-status--disabled'}`}
                 >
                   {mfaStatus.mfaEnabled ? 'مفعّلة' : 'غير مفعّلة'}
                 </span>

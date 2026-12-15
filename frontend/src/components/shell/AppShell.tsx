@@ -52,8 +52,10 @@ export default function AppShell() {
   const isPlatformRoute = location.pathname === '/admin/platform' || location.pathname.startsWith('/admin/platform/');
   const tenantScopeKey = isPlatformRoute ? 'platform' : String(currentOrganizationId ?? 'none');
 
+  const dir = typeof document !== 'undefined' && document.documentElement.dir === 'ltr' ? 'ltr' : 'rtl';
+
   return (
-    <DirectionProvider dir="rtl">
+    <DirectionProvider dir={dir}>
       <a href="#main-content" className="skip-link">تخطَّ إلى المحتوى</a>
       <div className={cn('app-shell', collapsed && 'app-shell--collapsed')}>
         <Sidebar collapsed={collapsed} onToggleCollapse={toggleCollapse} />

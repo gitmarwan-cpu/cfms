@@ -13,42 +13,69 @@
  */
 
 :root {
+  color-scheme: light;
+
   /* ── Surfaces & lines (mirrored from index.css — do not drift) ─────── */
   --color-bg: #f2f5f4;
   --color-bg-subtle: #e9f0ef; /* referenced by admin-foundation.css but was never defined — real gap, fixed here */
   --color-surface: #ffffff;
+  --color-surface-muted: #eef3f2;
+  --color-surface-hover: #e2eceb;
+  --color-bg-card: var(--color-surface);
   --color-border: #d8e3e3;
-  --color-border-strong: #b9cbca;
+  --color-border-strong: #839998; /* >= 3:1 control border contrast on #ffffff */
 
   /* ── Brand (mirrored) ─────────────────────────────────────────────── */
   --color-primary: #0e5f66;
   --color-primary-dark: #0a464b;
+  --color-primary-strong: #0a464b;
+  --color-primary-text: #0a464b;
+  --color-on-primary: #ffffff;
   --color-primary-light: #e4f1f1;
+  --color-primary-bg: var(--color-primary-light);
+  --color-primary-soft: var(--color-primary-light);
   /* الماسي "الختم" النحاسي: للمعنى "موثَّق/مُعتمَد" فقط — ليس لون واجهة عام */
   --color-accent: #a9782e;
   --color-accent-soft: #f3ead9;
 
   /* ── Text (mirrored) ─────────────────────────────────────────────── */
   --color-ink: #16241f;
+  --color-text-strong: var(--color-ink);
   --color-text: #1c2b2c;
-  --color-text-muted: #5b6b6c;
-  --color-text-faint: #7d8c8d;
+  --color-text-secondary: #3d4e4f;
+  --color-text-muted: #526263;
+  --color-text-faint: #617273;
 
   /* ── Semantic states (bg/border/text triplets; contrast-checked) ──── */
-  --color-success: #1c7c4c;
+  --color-success: #157347;
+  --color-success-fill: #157347;
+  --color-success-strong: #115c39;
+  --color-on-success: #ffffff;
   --color-success-bg: #e7f5ee;
-  --color-success-border: #bfe3d0;
+  --color-success-border: #9fd1b7;
+  --color-success-text: #135e3a;
   --color-warning: #8a5a08;
   --color-warning-bg: #fdf3df;
-  --color-warning-border: #ecd9ae;
+  --color-warning-border: #e5c98c;
+  --color-warning-text: #734a05;
   --color-danger: #b3261e;
+  --color-danger-fill: #b3261e;
+  --color-danger-strong: #931f18;
+  --color-on-danger: #ffffff;
   --color-danger-bg: #fbeceb;
-  --color-danger-border: #f0c8c5;
+  --color-danger-border: #e6b3af;
+  --color-danger-text: #931f18;
   --color-info: #1d5a96;
   --color-info-bg: #e8f1fa;
-  --color-info-border: #c4d9ee;
+  --color-info-border: #b6d1ec;
+  --color-info-text: #184a7d;
   --color-neutral-bg: #eef2f1;
-  --color-neutral-border: #d8e3e3;
+  --color-neutral-border: #c9d6d5;
+  --color-muted-bg: #e9f0ef;
+  --color-muted-text: #3d4e4f;
+  --color-verified-bg: #f6efe0;
+  --color-verified-text: #755110;
+  --color-verified-border: #dfc99b;
 
   /* ── Typography ──────────────────────────────────────────────────── */
   --font-body: 'Tajawal', 'Segoe UI', sans-serif;
@@ -106,6 +133,7 @@
   --focus-outline-color: #0e5f66;
   --focus-outline: 2px solid var(--focus-outline-color);
   --focus-outline-offset: 2px;
+  --focus-ring-shadow: 0 0 0 3px color-mix(in srgb, var(--focus-outline-color) 20%, transparent);
 
   /* ── Layout / component metrics ──────────────────────────────────── */
   --control-h-sm: 32px;
@@ -141,37 +169,99 @@
 }
 
 :root.dark {
-  --color-bg: #121c19;
-  --color-bg-subtle: #192724;
-  --color-surface: #1a2925;
-  --color-border: #2a413d;
-  --color-border-strong: #3b5752;
+  color-scheme: dark;
 
-  --color-primary: #158b96;
-  --color-primary-dark: #0e5f66;
-  --color-primary-light: #0b3d42;
-  --color-accent: #c68e3c;
-  --color-accent-soft: #4a3415;
+  --color-bg: #0f1715;
+  --color-bg-subtle: #16221f;
+  --color-surface: #1a2824;
+  --color-surface-muted: #22332e;
+  --color-surface-hover: #293d37;
+  --color-bg-card: var(--color-surface);
+  --color-border: #2e453f;
+  --color-border-strong: #567a71; /* >= 3:1 control border contrast on #1a2824 */
 
-  --color-ink: #e8f5ef;
-  --color-text: #e0eceb;
-  --color-text-muted: #94a8a6;
-  --color-text-faint: #637775;
+  --color-primary: #127e88; /* >= 4.8:1 with #ffffff --color-on-primary */
+  --color-primary-dark: #0d5e66;
+  --color-primary-strong: #0d5e66;
+  --color-primary-text: #52d1dc; /* >= 8:1 on #1a2824 for text/links/headings */
+  --color-on-primary: #ffffff;
+  --color-primary-light: #12393d;
+  --color-primary-bg: var(--color-primary-light);
+  --color-primary-soft: color-mix(in srgb, #127e88 22%, transparent);
+  --color-accent: #dca44c;
+  --color-accent-soft: #3b2b12;
+
+  --color-ink: #eef7f4;
+  --color-text-strong: var(--color-ink);
+  --color-text: #e2eeeb;
+  --color-text-secondary: #c2d4d0;
+  --color-text-muted: #9cb3ae;
+  --color-text-faint: #879f9a;
 
   --color-success: #4ade80;
-  --color-success-bg: #143d26;
-  --color-success-border: #1a5c37;
-  --color-warning: #facc15;
-  --color-warning-bg: #4d3305;
-  --color-warning-border: #714d0a;
+  --color-success-fill: #166534;
+  --color-success-strong: #14532d;
+  --color-on-success: #ffffff;
+  --color-success-bg: #133622;
+  --color-success-border: #1f5c3a;
+  --color-success-text: #86efac;
+  --color-warning: #fbbf24;
+  --color-warning-bg: #3b2706;
+  --color-warning-border: #784f0a;
+  --color-warning-text: #fde68a;
   --color-danger: #f87171;
-  --color-danger-bg: #451515;
-  --color-danger-border: #7f1d1d;
+  --color-danger-fill: #b92b27;
+  --color-danger-strong: #99211d;
+  --color-on-danger: #ffffff;
+  --color-danger-bg: #3d1717;
+  --color-danger-border: #7f2929;
+  --color-danger-text: #fca5a5;
   --color-info: #60a5fa;
-  --color-info-bg: #1e3a5f;
-  --color-info-border: #1e40af;
-  --color-neutral-bg: #223632;
-  --color-neutral-border: #2a413d;
+  --color-info-bg: #162d4a;
+  --color-info-border: #254b7a;
+  --color-info-text: #bfdbfe;
+  --color-neutral-bg: #22332e;
+  --color-neutral-border: #375049;
+  --color-muted-bg: #22332e;
+  --color-muted-text: #c2d4d0;
+  --color-verified-bg: #3b2b12;
+  --color-verified-text: #f5d38e;
+  --color-verified-border: #785823;
 
-  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.4), 0 1px 2px rgba(0, 0, 0, 0.2);
+  --focus-outline-color: #38c2cf;
+  --focus-ring-shadow: 0 0 0 3px color-mix(in srgb, var(--focus-outline-color) 32%, transparent);
+
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.45), 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-dropdown: 0 12px 28px rgba(0, 0, 0, 0.55);
+  --shadow-overlay: 0 20px 48px rgba(0, 0, 0, 0.65);
+}
+
+/* ── Root-level theme inheritance ───────────────────────────
+   Root cause of the "text is unreadable while editing in Dark Mode"
+   reports: a handful of native controls (floating text selection,
+   checkbox/radio ticks, caret, browser-rendered dropdown popups,
+   scrollbars) do NOT inherit CSS custom properties — they follow the
+   element's `color-scheme` and `accent-color` instead, so they stayed
+   in the light palette even when :root.dark was active.
+   Declaring these once on the root fixes every editor/dialog/select at
+   once rather than adding per-component dark: overrides. */
+:root {
+  accent-color: var(--color-primary);
+  caret-color: var(--color-text);
+  scrollbar-color: var(--color-border-strong) transparent;
+}
+
+:root.dark {
+  accent-color: var(--color-primary-text);
+  caret-color: var(--color-text);
+}
+
+::selection {
+  background: color-mix(in srgb, var(--color-primary) 30%, transparent);
+  color: var(--color-text-strong);
+}
+
+:root.dark ::selection {
+  background: color-mix(in srgb, var(--color-primary-text) 34%, transparent);
+  color: var(--color-ink);
 }

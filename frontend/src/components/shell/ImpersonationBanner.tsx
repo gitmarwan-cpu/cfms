@@ -22,22 +22,8 @@ export default function ImpersonationBanner({ session }: ImpersonationBannerProp
   if (!session) return null;
 
   return (
-    <div
-      role="alert"
-      aria-live="assertive"
-      style={{
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        flexWrap: 'wrap',
-        gap: '10px',
-        padding: '10px 16px',
-        background: '#7c2d12',
-        color: '#fff7ed',
-        fontSize: '0.9rem',
-      }}
-    >
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+    <div role="alert" aria-live="assertive" className="impersonation-banner">
+      <div className="impersonation-banner__summary">
         <AlertTriangle size={18} aria-hidden="true" />
         <strong>وضع الدخول بالنيابة نشط</strong>
         <span>
@@ -45,7 +31,7 @@ export default function ImpersonationBanner({ session }: ImpersonationBannerProp
           <strong>{session.targetUserName}</strong>
         </span>
       </div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+      <div className="impersonation-banner__badges">
         <StatusBadge tone="warning">تذكرة: {session.ticketId}</StatusBadge>
         <StatusBadge tone="neutral">جلسة #{session.id}</StatusBadge>
       </div>

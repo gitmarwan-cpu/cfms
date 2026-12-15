@@ -12,8 +12,8 @@ export function LoadingSkeleton({ rows = 4 }: { rows?: number }) {
 
 export function DataState({ loading, error, empty, onRetry, children }: { loading: boolean; error: string; empty: boolean; onRetry: () => void; children: ReactNode }) {
   if (loading) return <LoadingSkeleton />;
-  if (error) return <div className="admin-state admin-state--error" role="alert"><p>{error}</p><button className="btn btn-outline" onClick={onRetry}>إعادة المحاولة</button></div>;
-  if (empty) return <div className="admin-state"><p>لا توجد بيانات لعرضها حالياً.</p><button className="btn btn-outline" onClick={onRetry}>تحديث</button></div>;
+  if (error) return <div className="admin-state admin-state--error" role="alert"><p>{error}</p><button type="button" className="btn btn-outline" onClick={onRetry}>إعادة المحاولة</button></div>;
+  if (empty) return <div className="admin-state"><p>لا توجد بيانات لعرضها حالياً.</p><button type="button" className="btn btn-outline" onClick={onRetry}>تحديث</button></div>;
   return <>{children}</>;
 }
 
@@ -47,9 +47,9 @@ export function Dialog({ title, onClose, children, describedBy }: { title: strin
 }
 
 export function FormDialog({ title, onClose, onSubmit, saving, error, children, submitLabel = 'حفظ', submitDisabled = false }: { title: string; onClose: () => void; onSubmit: (event: FormEvent<HTMLFormElement>) => void; saving: boolean; error: string; children: ReactNode; submitLabel?: string; submitDisabled?: boolean }) {
-  return <Dialog title={title} onClose={onClose} describedBy={error ? 'admin-dialog-error' : undefined}><form className="admin-dialog__form" onSubmit={onSubmit}>{error && <div id="admin-dialog-error" className="alert alert-danger" role="alert">{error}</div>}{children}<footer><button className="btn btn-outline" type="button" onClick={onClose}>إلغاء</button><button className="btn btn-primary" disabled={saving || submitDisabled}>{saving ? 'جارٍ الحفظ…' : submitLabel}</button></footer></form></Dialog>;
+  return <Dialog title={title} onClose={onClose} describedBy={error ? 'admin-dialog-error' : undefined}><form className="admin-dialog__form" onSubmit={onSubmit}>{error && <div id="admin-dialog-error" className="alert alert-danger" role="alert">{error}</div>}{children}<footer><button className="btn btn-outline" type="button" onClick={onClose}>إلغاء</button><button type="submit" className="btn btn-primary" disabled={saving || submitDisabled} aria-busy={saving || undefined}>{saving ? 'جارٍ الحفظ…' : submitLabel}</button></footer></form></Dialog>;
 }
 
 export function ConfirmDialog({ title, message, onClose, onConfirm, busy = false, danger = true, confirmLabel }: { title: string; message: string; onClose: () => void; onConfirm: () => void; busy?: boolean; danger?: boolean; confirmLabel?: string }) {
-  return <Dialog title={title} onClose={onClose}><div className="admin-confirm"><p>{message}</p><footer><button className="btn btn-outline" onClick={onClose}>إلغاء</button><button className={`btn ${danger ? 'admin-btn-danger' : 'btn-primary'}`} onClick={onConfirm} disabled={busy}>{busy ? 'جارٍ التنفيذ…' : (confirmLabel ?? 'تأكيد الحذف')}</button></footer></div></Dialog>;
+  return <Dialog title={title} onClose={onClose}><div className="admin-confirm"><p>{message}</p><footer><button type="button" className="btn btn-outline" onClick={onClose}>إلغاء</button><button type="button" className={`btn ${danger ? 'admin-btn-danger' : 'btn-primary'}`} onClick={onConfirm} disabled={busy} aria-busy={busy || undefined}>{busy ? 'جارٍ التنفيذ…' : (confirmLabel ?? 'تأكيد الحذف')}</button></footer></div></Dialog>;
 }

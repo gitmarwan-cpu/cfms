@@ -216,10 +216,10 @@ export default function UserCreateDialog({ roles, onClose, onCreated }: UserCrea
               style={{
                 maxHeight: '160px',
                 overflowY: 'auto',
-                border: '1px solid var(--color-border, #e0e0e0)',
+                border: '1px solid var(--color-border)',
                 borderRadius: '6px',
                 padding: '8px 12px',
-                background: 'var(--color-bg-surface, #fff)',
+                background: 'var(--color-surface)',
               }}
             >
               {authorizedNodes.map((node) => {

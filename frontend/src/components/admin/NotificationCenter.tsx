@@ -183,7 +183,11 @@ export default function NotificationCenter({ scope = 'tenant' }: NotificationCen
       </button>
 
       {isOpen && (
-        <div className="notification-dropdown">
+        <div
+          className="notification-dropdown"
+          role="dialog"
+          aria-label={isPlatform ? 'إشعارات الموافقات والاعتماد' : 'الإشعارات'}
+        >
           <div className="notification-dropdown__header">
             <h3>{isPlatform ? 'إشعارات الموافقات والاعتماد' : 'الإشعارات'}</h3>
           </div>
@@ -198,16 +202,7 @@ export default function NotificationCenter({ scope = 'tenant' }: NotificationCen
                 <>
                   {fourEyesNotices.length > 0 && (
                     <div>
-                      <div
-                        style={{
-                          padding: '6px 14px',
-                          fontSize: '0.78rem',
-                          fontWeight: 700,
-                          color: 'var(--color-text-muted)',
-                          background: 'var(--color-bg)',
-                          borderBottom: '1px solid var(--color-border)',
-                        }}
-                      >
+                      <div className="notification-dropdown__section-label">
                         موافقات مزدوجة (Four-Eyes)
                       </div>
                       {fourEyesNotices.map((n) => (
@@ -222,16 +217,7 @@ export default function NotificationCenter({ scope = 'tenant' }: NotificationCen
                   )}
                   {selfAdminNotices.length > 0 && (
                     <div>
-                      <div
-                        style={{
-                          padding: '6px 14px',
-                          fontSize: '0.78rem',
-                          fontWeight: 700,
-                          color: '#92400e',
-                          background: '#fffbeb',
-                          borderBottom: '1px solid var(--color-border)',
-                        }}
-                      >
+                      <div className="notification-dropdown__section-label notification-dropdown__section-label--warning">
                         اعتماد إداري ذاتي (self_administrative)
                       </div>
                       {selfAdminNotices.map((n) => (

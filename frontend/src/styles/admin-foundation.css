@@ -18,9 +18,10 @@
   inline-size: min(280px, 100%);
   max-inline-size: 100%;
   min-inline-size: 0;
-  padding: 7px 12px;
-  border: 1px solid var(--color-border, #d8e3e3);
-  border-radius: var(--radius-sm, 8px);
+  min-block-size: 36px;
+  padding: 6px 12px;
+  border: 1px solid var(--color-border-strong, var(--color-border, #d8e3e3));
+  border-radius: var(--radius-sm, 6px);
   background: var(--color-surface, #ffffff);
   color: var(--color-text, #1c2b2c);
   cursor: pointer;
@@ -32,14 +33,14 @@
 }
 
 .org-switcher__trigger:hover:not(:disabled) {
-  border-color: var(--color-primary, #0e5f66);
+  border-color: var(--color-primary-text, var(--color-primary, #0e5f66));
   background: var(--color-bg-subtle, #e9f0ef);
 }
 
 .org-switcher__trigger:focus-visible,
 .org-switcher__option:focus-visible,
 .org-switcher__search input:focus-visible {
-  outline: 2px solid var(--color-primary, #0e5f66);
+  outline: 2px solid var(--focus-outline-color, var(--color-primary, #0e5f66));
   outline-offset: 2px;
 }
 
@@ -298,7 +299,7 @@
 
 :root.dark .org-switcher__badge {
   background: var(--color-bg-subtle, #192724);
-  color: var(--color-primary, #158b96);
+  color: var(--color-primary-text, #52d1dc);
   border-color: var(--color-border, #2a413d);
 }
 
@@ -311,11 +312,11 @@
   block-size: 24px;
   flex-shrink: 0;
   margin-block-start: 1px;
-  color: var(--color-primary, #0e5f66);
+  color: var(--color-primary-text, var(--color-primary, #0e5f66));
 }
 
 :root.dark .org-switcher__check {
-  color: var(--color-primary, #158b96);
+  color: var(--color-primary-text, #52d1dc);
 }
 
 .org-switcher__empty {
@@ -365,50 +366,54 @@
   align-items: flex-start;
   gap: 10px;
   padding: 12px 14px;
-  border-radius: 8px;
+  border-radius: var(--radius-md, 10px);
   background: var(--color-surface, #fff);
   border: 1px solid var(--color-border, #d7dfe2);
   border-inline-start: 4px solid var(--color-primary, #0e5f66);
-  box-shadow: 0 10px 24px rgba(15, 40, 44, 0.16);
+  box-shadow: var(--shadow-dropdown, 0 10px 24px rgba(15, 40, 44, 0.16));
   pointer-events: auto;
 }
 
 .admin-toast--success {
-  border-inline-start-color: var(--color-success, #10b981);
+  border-inline-start-color: var(--color-success, #157347);
 }
 
 .admin-toast--error {
-  border-inline-start-color: var(--color-danger, #ef4444);
+  border-inline-start-color: var(--color-danger, #b3261e);
 }
 
 .admin-toast--warning {
-  border-inline-start-color: #f59e0b;
+  border-inline-start-color: var(--color-warning, #8a5a08);
 }
 
 .admin-toast--info {
-  border-inline-start-color: #3b82f6;
+  border-inline-start-color: var(--color-info, #1d5a96);
 }
 
 .admin-toast__icon {
   flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-block-start: 2px;
   font-weight: 700;
   color: var(--color-text-muted, #6b7280);
 }
 
 .admin-toast--success .admin-toast__icon {
-  color: var(--color-success, #10b981);
+  color: var(--color-success, #157347);
 }
 
 .admin-toast--error .admin-toast__icon {
-  color: var(--color-danger, #ef4444);
+  color: var(--color-danger, #b3261e);
 }
 
 .admin-toast--warning .admin-toast__icon {
-  color: #f59e0b;
+  color: var(--color-warning, #8a5a08);
 }
 
 .admin-toast--info .admin-toast__icon {
-  color: #3b82f6;
+  color: var(--color-info, #1d5a96);
 }
 
 .admin-toast__message {
@@ -422,13 +427,30 @@
 
 .admin-toast__close {
   flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 28px;
+  block-size: 28px;
   border: 0;
+  border-radius: var(--radius-sm, 6px);
   background: transparent;
   color: var(--color-text-muted, #6b7280);
   font-size: 16px;
   line-height: 1;
   cursor: pointer;
-  padding: 0 2px;
+  padding: 0;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.admin-toast__close:hover {
+  background: var(--color-surface-hover, #e2eceb);
+  color: var(--color-text, #1c2b2c);
+}
+
+.admin-toast__close:focus-visible {
+  outline: 2px solid var(--focus-outline-color, #0e5f66);
+  outline-offset: 2px;
 }
 
 /* ── DataTable sort headers ────────────────────────────────────────────── */

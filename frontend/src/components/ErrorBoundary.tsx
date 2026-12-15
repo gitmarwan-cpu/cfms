@@ -44,7 +44,8 @@ export default class ErrorBoundary extends Component<Props, State> {
             </p>
             {this.state.error && (
               <pre style={{ 
-                background: '#f1f5f9', 
+                background: 'var(--color-surface-muted)', 
+                border: '1px solid var(--color-border)',
                 padding: '12px', 
                 borderRadius: '6px', 
                 textAlign: 'left', 
@@ -52,7 +53,7 @@ export default class ErrorBoundary extends Component<Props, State> {
                 fontSize: '12px',
                 overflowX: 'auto',
                 marginBottom: '24px',
-                color: '#475569'
+                color: 'var(--color-text-secondary)'
               }}>
                 {this.state.error.message}
               </pre>

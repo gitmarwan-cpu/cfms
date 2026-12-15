@@ -293,10 +293,11 @@ export default function MfaSecurityDialog({ onClose, onStatusChange }: MfaSecuri
               style={{
                 padding: '12px',
                 borderRadius: '8px',
-                background: '#fffbeb',
-                border: '1px solid #fcd34d',
-                color: '#78350f',
+                background: 'var(--color-warning-bg)',
+                border: '1px solid var(--color-warning-border)',
+                color: 'var(--color-warning-text, var(--color-warning))',
                 fontSize: '0.9rem',
+                lineHeight: 1.6,
               }}
             >
               <ShieldAlert size={16} aria-hidden="true" style={{ verticalAlign: 'middle', marginInlineEnd: '6px' }} />

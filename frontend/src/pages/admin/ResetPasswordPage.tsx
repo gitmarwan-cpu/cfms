@@ -137,7 +137,7 @@ export default function ResetPasswordPage() {
                       <Link
                         to="/forgot-password"
                         style={{
-                          color: 'var(--color-primary, #2563eb)',
+                          color: 'var(--color-primary-text, var(--color-primary))',
                           fontSize: '0.88rem',
                           textDecoration: 'none',
                         }}

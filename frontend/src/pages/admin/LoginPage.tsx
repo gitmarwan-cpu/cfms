@@ -76,7 +76,7 @@ export default function LoginPage() {
               <Link
                 to="/forgot-password"
                 style={{
-                  color: 'var(--color-primary, #2563eb)',
+                  color: 'var(--color-primary-text, var(--color-primary))',
                   textDecoration: 'none',
                   fontSize: '0.9rem',
                 }}

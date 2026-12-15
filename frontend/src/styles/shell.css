@@ -24,12 +24,13 @@
   --sh-border: var(--color-border, #e2e8e8);
   --sh-primary: var(--color-primary, #0e5f66);
   --sh-primary-strong: var(--color-primary-dark, #0a464b);
+  --sh-primary-text: var(--color-primary-text, #0a464b);
   --sh-primary-soft: var(--color-primary-light, #e7f0f0);
   --sh-danger: var(--color-danger, #b3372e);
-  --sh-ring: color-mix(in srgb, var(--color-primary, #0e5f66) 35%, transparent);
+  --sh-ring: color-mix(in srgb, var(--focus-outline-color, var(--color-primary, #0e5f66)) 50%, transparent);
   --sh-e1: var(--shadow-card, 0 1px 2px rgba(16, 34, 36, 0.06));
   --sh-e2: var(--shadow-dropdown, 0 4px 16px rgba(16, 34, 36, 0.12));
-  --sh-on-primary: #ffffff;
+  --sh-on-primary: var(--color-on-primary, #ffffff);
   --sh-hover-bg: var(--color-primary-light, #e7f0f0);
   --sh-hover-fg: var(--color-primary-dark, #0a464b);
   --sh-selected-bg: var(--color-primary-light, #e4f1f1);
@@ -45,19 +46,19 @@
    that were previously only in :root.dark .app-shell, extended to :root.dark
    so portal elements also pick up the correct dark palette. */
 :root.dark {
-  --sh-on-primary: #021412;
-  --sh-hover-bg: var(--color-bg-subtle, #192724);
-  --sh-hover-fg: var(--color-ink, #e8f5ef);
+  --sh-on-primary: var(--color-on-primary, #ffffff);
+  --sh-hover-bg: var(--color-bg-subtle, #16221f);
+  --sh-hover-fg: var(--color-ink, #eef7f4);
   --sh-selected-bg: color-mix(
     in srgb,
-    var(--color-primary, #158b96) 26%,
-    var(--color-surface, #1a2925)
+    var(--color-primary, #127e88) 28%,
+    var(--color-surface, #1a2824)
   );
-  --sh-selected-fg: var(--color-ink, #e8f5ef);
-  --sh-ring: color-mix(in srgb, var(--color-primary, #158b96) 55%, transparent);
+  --sh-selected-fg: var(--color-ink, #eef7f4);
+  --sh-ring: color-mix(in srgb, var(--focus-outline-color, #38c2cf) 65%, transparent);
   --sh-scroll-thumb: color-mix(
     in srgb,
-    var(--color-primary, #158b96) 45%,
+    var(--color-primary-text, #52d1dc) 38%,
     transparent
   );
 }
@@ -81,7 +82,7 @@
   inset-inline-start: 8px;
   z-index: 100;
   padding: 10px 16px;
-  background: var(--sh-primary-strong);
+  background: var(--color-primary-strong, #0a464b);
   color: #fff;
   border-radius: 8px;
   font-weight: 600;
@@ -148,14 +149,18 @@
   font-family: 'JetBrains Mono', monospace;
   font-size: 15px;
 }
-.sidebar__brand-name { font-weight: 700; font-size: 15px; white-space: nowrap; }
+.sidebar__brand-name { font-weight: 700; font-size: 15px; white-space: nowrap; color: var(--color-ink, var(--sh-text)); }
 .sidebar--collapsed .sidebar__brand-name,
 .sidebar--collapsed .sidebar__group-label,
 .sidebar--collapsed .sidebar__link-text { display: none; }
 
 .sidebar__nav { flex: 1; padding: 10px 8px; display: flex; flex-direction: column; }
 .sidebar__group { display: flex; flex-direction: column; gap: 2px; }
-.sidebar__group + .sidebar__group { margin-block-start: 14px; }
+.sidebar__group + .sidebar__group {
+  margin-block-start: 12px;
+  padding-block-start: 12px;
+  border-block-start: 1px solid color-mix(in srgb, var(--sh-border) 60%, transparent);
+}
 .sidebar__group-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .sidebar__group-label {
   padding: 0 10px 6px;
@@ -180,7 +185,12 @@
 }
 .sidebar__link:hover { background: var(--sh-hover-bg); color: var(--sh-hover-fg); }
 .sidebar__link--active,
-.sidebar__link--active:hover { background: var(--sh-primary); color: var(--sh-on-primary); }
+.sidebar__link--active:hover {
+  background: var(--sh-primary);
+  color: var(--sh-on-primary);
+  font-weight: 600;
+  box-shadow: var(--sh-e1);
+}
 .sidebar__link-icon { flex-shrink: 0; display: inline-flex; }
 .sidebar--collapsed .sidebar__link { justify-content: center; padding-inline: 0; }
 .sidebar__collapse-btn {
@@ -188,14 +198,17 @@
   align-items: center;
   justify-content: center;
   margin: 8px;
+  min-block-size: 36px;
   padding: 8px;
   border: 1px solid var(--sh-border);
   border-radius: 8px;
   background: var(--sh-surface);
   color: var(--sh-muted);
   cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
 }
-.sidebar__collapse-btn:hover { color: var(--sh-hover-fg); background: var(--sh-hover-bg); }
+.sidebar__collapse-btn:hover { color: var(--sh-hover-fg); background: var(--sh-hover-bg); border-color: var(--color-border-strong, var(--sh-border)); }
+[dir='ltr'] .sidebar__collapse-btn svg { transform: scaleX(-1); }
 .sidebar--collapsed .sidebar__collapse-btn { align-self: center; }
 
 /* ---------------- Body / Header ---------------- */
@@ -237,7 +250,8 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 12px;
+  min-block-size: 36px;
+  padding: 6px 12px;
   border: 1px solid var(--sh-border);
   border-radius: 8px;
   background: var(--sh-bg);
@@ -245,8 +259,9 @@
   font-size: 12.5px;
   font-family: inherit;
   cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
-.header__command-btn:hover { color: var(--sh-primary-strong); border-color: var(--sh-primary); }
+.header__command-btn:hover { color: var(--sh-primary-text, var(--sh-hover-fg)); border-color: var(--sh-primary-text, var(--sh-primary)); background: var(--sh-surface); }
 .header__kbd {
   font-family: 'JetBrains Mono', monospace;
   font-size: 10.5px;
@@ -262,13 +277,15 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 5px 8px;
+  min-block-size: 36px;
+  padding: 4px 8px;
   border: 1px solid transparent;
   border-radius: 8px;
   background: transparent;
   cursor: pointer;
   font-family: inherit;
-  color: inherit;
+  color: var(--sh-text);
+  transition: background-color 120ms ease, border-color 120ms ease;
 }
 .usermenu-trigger:hover { border-color: var(--sh-border); background: var(--sh-bg); }
 .usermenu-avatar {
@@ -333,14 +350,52 @@
   outline: none;
 }
 .usermenu-item[data-highlighted] {
-  background: var(--color-danger-bg, #fbeeec);
+  background: var(--color-danger-bg, #fbeceb);
+  color: var(--color-danger-text, var(--sh-danger));
 }
 .usermenu-item--neutral {
   color: var(--sh-text);
   justify-content: space-between;
 }
 .usermenu-item--neutral[data-highlighted] {
-  background: var(--sh-bg);
+  background: var(--sh-hover-bg);
+  color: var(--sh-hover-fg);
+}
+.usermenu-mfa-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.usermenu-mfa-status {
+  font-size: 11px;
+  font-weight: 600;
+}
+.usermenu-mfa-status--enabled {
+  color: var(--color-success, #157347);
+}
+.usermenu-mfa-status--disabled {
+  color: var(--color-warning, #8a5a08);
+}
+
+/* ---------------- Impersonation banner ---------------- */
+.impersonation-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 16px;
+  background: var(--color-warning-bg, #fdf3df);
+  border-block-end: 2px solid var(--color-warning, #8a5a08);
+  color: var(--color-warning-text, #734a05);
+  font-size: 0.9rem;
+}
+.impersonation-banner__summary,
+.impersonation-banner__badges {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 /* ---------------- Mobile nav drawer ---------------- */
@@ -623,20 +678,21 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  inline-size: 32px;
-  block-size: 32px;
-  margin-inline: 8px;
+  inline-size: 36px;
+  block-size: 36px;
+  margin-inline: 2px;
   border: 1px solid var(--sh-border);
-  border-radius: 50%;
+  border-radius: 8px;
   background: transparent;
   color: var(--sh-text);
   cursor: pointer;
+  flex-shrink: 0;
   transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 .theme-toggle:hover {
   background: var(--sh-hover-bg);
   color: var(--sh-hover-fg);
-  border-color: var(--sh-primary);
+  border-color: var(--sh-primary-text, var(--sh-primary));
 }
 
 /* ---------------- Focus visibility ---------------- */

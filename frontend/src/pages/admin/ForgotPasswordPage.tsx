@@ -70,9 +70,9 @@ export default function ForgotPasswordPage() {
                 <div
                   className="alert alert-info"
                   style={{
-                    background: '#f0f9ff',
-                    border: '1px solid #bae6fd',
-                    color: '#0369a1',
+                    background: 'var(--color-info-bg)',
+                    border: '1px solid var(--color-info-border)',
+                    color: 'var(--color-info-text, var(--color-info))',
                     padding: '14px',
                     borderRadius: '6px',
                     marginBottom: '20px',
@@ -81,13 +81,13 @@ export default function ForgotPasswordPage() {
                     lineHeight: '1.5',
                   }}
                 >
-                  <p style={{ fontWeight: 600, margin: '0 0 6px 0', color: '#0369a1' }}>
+                  <p style={{ fontWeight: 600, margin: '0 0 6px 0', color: 'var(--color-info-text, var(--color-info))' }}>
                     [بيئة التطوير] تعذّر إرسال البريد الإلكتروني. يمكنك استخدام الرابط المباشر التالي:
                   </p>
                   <div style={{ wordBreak: 'break-all', marginBottom: '10px' }}>
                     <a
                       href={devResetUrl}
-                      style={{ color: '#0284c7', textDecoration: 'underline' }}
+                      style={{ color: 'var(--color-primary-text, var(--color-info))', textDecoration: 'underline' }}
                     >
                       {devResetUrl}
                     </a>
@@ -155,7 +155,7 @@ export default function ForgotPasswordPage() {
                 <Link
                   to="/admin/login"
                   style={{
-                    color: 'var(--color-primary, #2563eb)',
+                    color: 'var(--color-primary-text, var(--color-primary))',
                     textDecoration: 'none',
                     fontSize: '0.9rem',
                   }}

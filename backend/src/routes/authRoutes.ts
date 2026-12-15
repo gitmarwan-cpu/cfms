@@ -31,6 +31,7 @@ router.get('/mfa/status', authenticate, authController.getMfaStatus);
 router.post('/mfa/enroll', authenticate, mfaVerifyRateLimiter, authController.beginMfaEnrollment);
 router.post('/mfa/confirm', authenticate, mfaVerifyRateLimiter, authController.confirmMfaEnrollment);
 router.post('/mfa/step-up', authenticate, mfaVerifyRateLimiter, authController.verifyMfaStepUp);
+router.post('/mfa/recovery-codes/regenerate', authenticate, mfaVerifyRateLimiter, authController.regenerateMfaRecoveryCodes);
 router.post('/mfa/disable', authenticate, mfaVerifyRateLimiter, authController.disableMfa);
 
 export default router;

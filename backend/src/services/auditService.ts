@@ -247,6 +247,8 @@ const PLATFORM_AUDIT_METADATA_KEYS = new Set([
   'revokedSessionsCount',
   'wasMfaEnabled',
   'remainingRecoveryCodes',
+  'generatedCount',
+  'previousRemainingCount',
   'totpDecryptionUnavailable',
   'provider',
 ]);

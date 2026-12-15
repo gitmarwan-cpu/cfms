@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { CheckCircle2, Copy, Download, KeyRound, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, Copy, Download, KeyRound, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { ApiClientError } from '../../api/axiosClient';
 import {
   beginMfaEnrollment,
   confirmMfaEnrollment,
   disableMfa,
   fetchMfaStatus,
+  regenerateMfaRecoveryCodes,
   verifyMfaStepUp,
   type MfaStatus,
 } from '../../api/platformApi';
@@ -50,6 +51,10 @@ export default function MfaSecurityDialog({ onClose, onStatusChange }: MfaSecuri
 
   const [stepUpCode, setStepUpCode] = useState('');
   const [showRefreshStepUp, setShowRefreshStepUp] = useState(false);
+
+  const [showRegenerate, setShowRegenerate] = useState(false);
+  const [regeneratePassword, setRegeneratePassword] = useState('');
+  const [regenerateCode, setRegenerateCode] = useState('');
 
   const [showDisable, setShowDisable] = useState(false);
   const [disablePassword, setDisablePassword] = useState('');
@@ -146,6 +151,7 @@ export default function MfaSecurityDialog({ onClose, onStatusChange }: MfaSecuri
             mfaEnabled: true,
             mfaEnrolledAt: new Date().toISOString(),
             sessionMfaVerifiedAt: new Date().toISOString(),
+            remainingRecoveryCodes: result.recoveryCodes.length,
           }) satisfies MfaStatus
       );
       setStatus(refreshed);
@@ -188,6 +194,47 @@ export default function MfaSecurityDialog({ onClose, onStatusChange }: MfaSecuri
     }
   };
 
+  const handleRegenerateRecoveryCodes = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!regeneratePassword) {
+      setError('كلمة المرور الحالية مطلوبة لإعادة توليد رموز الاسترداد.');
+      return;
+    }
+    const trimmedCode = regenerateCode.trim();
+    if (!/^\d{6}$/.test(trimmedCode)) {
+      setError('يجب إدخال رمز تحقق مكوّن من 6 أرقام من تطبيق المصادقة؛ لا تُقبل رموز الاسترداد لهذا الإجراء.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const result = await regenerateMfaRecoveryCodes(regeneratePassword, trimmedCode);
+      setShowRegenerate(false);
+      setRegeneratePassword('');
+      setRegenerateCode('');
+      setRecoveryCodes(result.recoveryCodes);
+      setRecoveryAck(false);
+      setNotice('تم إعادة توليد 8 رموز استرداد جديدة بنجاح وإبطال جميع الرموز السابقة.');
+      const refreshed = await fetchMfaStatus().catch(
+        () =>
+          ({
+            mfaEnabled: true,
+            mfaEnrolledAt: status?.mfaEnrolledAt ?? null,
+            sessionMfaVerifiedAt: status?.sessionMfaVerifiedAt ?? null,
+            remainingRecoveryCodes: result.recoveryCodes.length,
+          }) satisfies MfaStatus
+      );
+      setStatus(refreshed);
+      onStatusChange?.(refreshed);
+      dispatchMfaStatusChanged(refreshed);
+    } catch (err) {
+      setError((err as ApiClientError).message || 'تعذر إعادة توليد رموز الاسترداد.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleDisable = async (event: FormEvent) => {
     event.preventDefault();
     if (!disablePassword || !disableCode.trim()) {
@@ -199,7 +246,7 @@ export default function MfaSecurityDialog({ onClose, onStatusChange }: MfaSecuri
     setNotice('');
     try {
       await disableMfa(disablePassword, disableCode.trim());
-      dispatchMfaStatusChanged({ mfaEnabled: false, mfaEnrolledAt: null, sessionMfaVerifiedAt: null });
+      dispatchMfaStatusChanged({ mfaEnabled: false, mfaEnrolledAt: null, sessionMfaVerifiedAt: null, remainingRecoveryCodes: 0 });
       await logout();
       onClose();
     } catch (err) {
@@ -214,6 +261,10 @@ export default function MfaSecurityDialog({ onClose, onStatusChange }: MfaSecuri
       setError('يرجى حفظ رموز الاسترداد وتحديد مربع الإقرار قبل إغلاق هذه النافذة.');
       return;
     }
+    setRegeneratePassword('');
+    setRegenerateCode('');
+    setDisablePassword('');
+    setDisableCode('');
     onClose();
   };
 
@@ -460,6 +511,12 @@ export default function MfaSecurityDialog({ onClose, onStatusChange }: MfaSecuri
               </div>
             )}
 
+            {typeof status.remainingRecoveryCodes === 'number' && (
+              <div className="admin-muted" style={{ fontSize: '0.86rem' }}>
+                رموز الاسترداد المتبقية: <strong>{status.remainingRecoveryCodes}</strong>
+              </div>
+            )}
+
             {hasRecentMfa ? (
               <div className="admin-success" role="status" style={{ margin: 0, display: 'flex', flexDirection: 'column', gap: '6px' }}>
                 <div>
@@ -522,19 +579,112 @@ export default function MfaSecurityDialog({ onClose, onStatusChange }: MfaSecuri
               </form>
             )}
 
-            <div style={{ borderTop: '1px solid var(--color-border)', paddingTop: '10px' }}>
-              {!showDisable ? (
-                <button
-                  type="button"
-                  className="admin-text-button danger"
-                  style={{ fontSize: '0.86rem' }}
-                  onClick={() => {
-                    setShowDisable(true);
-                    setError('');
+            <div style={{ borderTop: '1px solid var(--color-border)', paddingTop: '10px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              {!showRegenerate ? (
+                <div>
+                  <button
+                    type="button"
+                    className="btn btn-outline"
+                    style={{ fontSize: '0.86rem' }}
+                    disabled={busy}
+                    onClick={() => {
+                      setShowRegenerate(true);
+                      setShowDisable(false);
+                      setDisablePassword('');
+                      setDisableCode('');
+                      setError('');
+                      setNotice('');
+                    }}
+                  >
+                    <RefreshCw size={14} aria-hidden="true" /> إعادة توليد رموز الاسترداد…
+                  </button>
+                </div>
+              ) : (
+                <form
+                  onSubmit={handleRegenerateRecoveryCodes}
+                  style={{
+                    padding: '12px',
+                    borderRadius: '8px',
+                    border: '1px solid var(--color-border)',
+                    background: 'var(--color-bg, #f8fafc)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '10px',
                   }}
                 >
-                  تعطيل المصادقة متعددة العوامل…
-                </button>
+                  <strong style={{ fontSize: '0.9rem' }}>إعادة توليد رموز الاسترداد (8 رموز جديدة)</strong>
+                  <p className="admin-muted" style={{ margin: 0, fontSize: '0.84rem' }}>
+                    سيؤدي هذا الإجراء إلى إبطال جميع رموز الاسترداد السابقة فور نجاح العملية، ولن يتم إنهاء جلساتك النشطة.
+                  </p>
+                  <label className="field" style={{ margin: 0 }}>
+                    <span>كلمة المرور الحالية</span>
+                    <input
+                      type="password"
+                      value={regeneratePassword}
+                      onChange={(e) => setRegeneratePassword(e.target.value)}
+                      autoComplete="current-password"
+                      disabled={busy}
+                      required
+                    />
+                  </label>
+                  <label className="field" style={{ margin: 0 }}>
+                    <span>رمز تطبيق المصادقة (TOTP — 6 أرقام فقط، لا تُقبل رموز الاسترداد)</span>
+                    <input
+                      dir="ltr"
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={16}
+                      value={regenerateCode}
+                      onChange={(e) => setRegenerateCode(e.target.value)}
+                      placeholder="000000"
+                      disabled={busy}
+                      required
+                    />
+                  </label>
+                  <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="btn btn-outline"
+                      disabled={busy}
+                      onClick={() => {
+                        setShowRegenerate(false);
+                        setRegeneratePassword('');
+                        setRegenerateCode('');
+                        setError('');
+                      }}
+                    >
+                      إلغاء
+                    </button>
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={busy || !regeneratePassword || !regenerateCode.trim()}
+                    >
+                      {busy ? 'جارٍ التوليد…' : 'تأكيد وإعادة توليد الرموز'}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {!showDisable ? (
+                <div>
+                  <button
+                    type="button"
+                    className="admin-text-button danger"
+                    style={{ fontSize: '0.86rem' }}
+                    disabled={busy}
+                    onClick={() => {
+                      setShowDisable(true);
+                      setShowRegenerate(false);
+                      setRegeneratePassword('');
+                      setRegenerateCode('');
+                      setError('');
+                    }}
+                  >
+                    تعطيل المصادقة متعددة العوامل…
+                  </button>
+                </div>
               ) : (
                 <form
                   onSubmit={handleDisable}

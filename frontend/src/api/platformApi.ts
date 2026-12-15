@@ -1136,6 +1136,7 @@ export interface MfaStatus {
   mfaEnabled: boolean;
   mfaEnrolledAt: string | null;
   sessionMfaVerifiedAt: string | null;
+  remainingRecoveryCodes?: number;
 }
 
 export const fetchMfaStatus = (): Promise<MfaStatus> =>
@@ -1149,6 +1150,14 @@ export const confirmMfaEnrollment = (code: string): Promise<{ mfaEnabled: boolea
 
 export const verifyMfaStepUp = (code: string): Promise<{ mfaVerifiedAt: string; method: 'totp' | 'recovery' }> =>
   unwrap<{ mfaVerifiedAt: string; method: 'totp' | 'recovery' }>(axiosClient.post('/auth/mfa/step-up', { code }));
+
+export const regenerateMfaRecoveryCodes = (
+  currentPassword: string,
+  code: string
+): Promise<{ recoveryCodes: string[] }> =>
+  unwrap<{ recoveryCodes: string[] }>(
+    axiosClient.post('/auth/mfa/recovery-codes/regenerate', { currentPassword, code })
+  );
 
 export const disableMfa = (currentPassword: string, code: string): Promise<void> =>
   axiosClient.post('/auth/mfa/disable', { currentPassword, code }).then(() => undefined);

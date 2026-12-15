@@ -8,6 +8,7 @@ import * as emailService from '../services/emailService';
 import * as sessionService from '../services/sessionService';
 import * as mfaService from '../services/mfaService';
 import prisma from '../prisma/client';
+import ApiError from '../utils/ApiError';
 import { extractClientIp } from '../utils/requestIp';
 const login = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const { email, password } = req.body;
@@ -224,7 +225,7 @@ const resetPassword = catchAsync(async (req: AppRequest, res: AppResponse) => {
 const getMfaStatus = catchAsync(async (req: AppRequest, res: AppResponse) => {
   const user = await prisma.users.findUnique({
     where: { id: req.user!.id },
-    select: { mfa_enabled: true, mfa_enrolled_at: true },
+    select: { mfa_enabled: true, mfa_enrolled_at: true, mfa_recovery_hashes: true },
   });
   const session = req.sessionId
     ? await prisma.user_sessions.findFirst({
@@ -232,12 +233,17 @@ const getMfaStatus = catchAsync(async (req: AppRequest, res: AppResponse) => {
         select: { mfa_verified_at: true },
       })
     : null;
+  const remainingRecoveryCodes =
+    user?.mfa_enabled && Array.isArray(user.mfa_recovery_hashes)
+      ? user.mfa_recovery_hashes.filter((h): h is string => typeof h === 'string' && h.length > 0).length
+      : 0;
   res.status(200).json({
     success: true,
     data: {
       mfaEnabled: Boolean(user?.mfa_enabled),
       mfaEnrolledAt: user?.mfa_enrolled_at ?? null,
       sessionMfaVerifiedAt: session?.mfa_verified_at ?? null,
+      remainingRecoveryCodes,
     },
   });
 });
@@ -266,6 +272,35 @@ const disableMfa = catchAsync(async (req: AppRequest, res: AppResponse) => {
   res.status(200).json({ success: true, message: 'تم تعطيل المصادقة متعددة العوامل' });
 });
 
+const REGENERATE_RECOVERY_ALLOWED_FIELDS = new Set(['currentPassword', 'code']);
+
+const regenerateMfaRecoveryCodes = catchAsync(async (req: AppRequest, res: AppResponse) => {
+  if (!req.sessionId) {
+    res.status(401).json({ success: false, message: 'الجلسة غير صالحة' });
+    return;
+  }
+  const rawBody = req.body;
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    throw new ApiError(422, 'بيانات الطلب غير صالحة');
+  }
+  const unknownFields = Object.keys(rawBody).filter((key) => !REGENERATE_RECOVERY_ALLOWED_FIELDS.has(key));
+  if (unknownFields.length > 0) {
+    throw new ApiError(422, 'حقول غير مسموح بها في الطلب');
+  }
+
+  const data = await mfaService.regenerateRecoveryCodes(
+    req.user!.id,
+    req.sessionId,
+    (rawBody as Record<string, unknown>).currentPassword,
+    (rawBody as Record<string, unknown>).code
+  );
+  res.status(200).json({
+    success: true,
+    message: 'تم إعادة توليد رموز الاسترداد بنجاح',
+    data,
+  });
+});
+
 export {
   login,
   logout,
@@ -279,6 +314,7 @@ export {
   confirmMfaEnrollment,
   verifyMfaStepUp,
   disableMfa,
+  regenerateMfaRecoveryCodes,
   DEFAULT_FORGOT_PASSWORD_DELAY_MS,
   MAX_FORGOT_PASSWORD_DELAY_MS,
 };

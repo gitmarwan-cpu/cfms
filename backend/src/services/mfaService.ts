@@ -128,11 +128,18 @@ export const buildOtpAuthUri = ({
   return `otpauth://totp/${label}?${params.toString()}`;
 };
 
+const STRICT_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const hashRecoveryCode = (code: string): string =>
   crypto.createHash('sha256').update(code.trim().toUpperCase(), 'utf8').digest('hex');
 
-const generateRecoveryCodes = (count = 8): string[] =>
-  Array.from({ length: count }, () => crypto.randomBytes(5).toString('hex').toUpperCase());
+const generateRecoveryCodes = (count = 8): string[] => {
+  const codes = new Set<string>();
+  while (codes.size < count) {
+    codes.add(crypto.randomBytes(5).toString('hex').toUpperCase());
+  }
+  return [...codes];
+};
 
 export const beginTotpEnrollment = async (userId: number) => {
   const user = await prisma.users.findUnique({
@@ -720,3 +727,173 @@ export const assertRecentMfaVerification = async (
   userId: number,
   maxAgeMs: number = RECENT_MFA_WINDOW_MS
 ): Promise<Date> => assertRecentMfaVerificationInTx(prisma, sessionId, userId, maxAgeMs);
+
+/**
+ * Atomically replaces all MFA recovery codes for an enrolled user after verifying:
+ *   1. Current password (outside the lock to avoid holding row locks during bcrypt),
+ *   2. Active, non-revoked, non-expired current session (locked FOR UPDATE after user row lock),
+ *   3. Direct 6-digit TOTP code from the authenticator app (recovery codes are strictly rejected).
+ *
+ * Preserves the TOTP secret, MFA enrollment state, and all active sessions.
+ */
+export const regenerateRecoveryCodes = async (
+  userId: number,
+  sessionId: string | null | undefined,
+  currentPassword: unknown,
+  candidateCode: unknown
+): Promise<{ recoveryCodes: string[] }> => {
+  const parsedUserId = toPositiveInt(userId);
+  if (!parsedUserId) {
+    throw new ApiError(401, 'المستخدم غير موجود أو غير مفعّل');
+  }
+  if (typeof sessionId !== 'string' || !STRICT_UUID_PATTERN.test(sessionId.trim())) {
+    throw new ApiError(401, 'الجلسة غير صالحة أو منتهية');
+  }
+  const normalizedSessionId = sessionId.trim();
+
+  if (typeof currentPassword !== 'string' || !currentPassword || currentPassword.length > 1024) {
+    throw new ApiError(401, 'كلمة المرور الحالية غير صحيحة', {
+      code: 'INVALID_CURRENT_PASSWORD',
+    });
+  }
+  if (typeof candidateCode !== 'string' || !candidateCode.trim()) {
+    throw new ApiError(401, 'رمز التحقق من تطبيق المصادقة مطلوب', {
+      code: 'MFA_CODE_REQUIRED',
+    });
+  }
+  const normalizedCode = candidateCode.trim();
+
+  const initialUser = await prisma.users.findUnique({
+    where: { id: parsedUserId },
+    select: {
+      id: true,
+      password_hash: true,
+      is_active: true,
+      mfa_enabled: true,
+    },
+  });
+  if (!initialUser || initialUser.is_active === false) {
+    throw new ApiError(401, 'المستخدم غير موجود أو غير مفعّل');
+  }
+  if (!initialUser.mfa_enabled) {
+    throw new ApiError(403, 'المصادقة متعددة العوامل غير مفعّلة لهذا الحساب', {
+      code: 'MFA_ENROLLMENT_REQUIRED',
+    });
+  }
+
+  const passwordValid = await bcrypt.compare(currentPassword, initialUser.password_hash);
+  if (!passwordValid) {
+    throw new ApiError(401, 'كلمة المرور الحالية غير صحيحة', {
+      code: 'INVALID_CURRENT_PASSWORD',
+    });
+  }
+
+  if (!/^\d{6}$/.test(normalizedCode)) {
+    throw new ApiError(
+      401,
+      'يجب إدخال رمز تحقق مكوّن من 6 أرقام من تطبيق المصادقة؛ لا تُقبل رموز الاسترداد لهذا الإجراء',
+      { code: 'MFA_INVALID_CODE' }
+    );
+  }
+
+  const verifiedPasswordHash = initialUser.password_hash;
+
+  const recoveryCodes = await prisma.$transaction(async (tx) => {
+    await lockUserRowForUpdate(tx, parsedUserId);
+
+    const user = await tx.users.findUnique({
+      where: { id: parsedUserId },
+      select: {
+        id: true,
+        password_hash: true,
+        is_active: true,
+        is_super_admin: true,
+        default_organization_id: true,
+        mfa_enabled: true,
+        mfa_secret_encrypted: true,
+        mfa_recovery_hashes: true,
+      },
+    });
+    if (!user || user.is_active === false) {
+      throw new ApiError(401, 'المستخدم غير موجود أو غير مفعّل');
+    }
+    if (!user.mfa_enabled) {
+      throw new ApiError(403, 'المصادقة متعددة العوامل غير مفعّلة لهذا الحساب', {
+        code: 'MFA_ENROLLMENT_REQUIRED',
+      });
+    }
+    if (user.password_hash !== verifiedPasswordHash) {
+      throw new ApiError(401, 'كلمة المرور الحالية غير صحيحة', {
+        code: 'INVALID_CURRENT_PASSWORD',
+      });
+    }
+
+    // Lock the caller's session row after the user row lock (consistent lock order with disableTotp/reset).
+    if (typeof (tx as any).$queryRaw === 'function') {
+      await (tx as any).$queryRaw`
+        SELECT id FROM user_sessions
+        WHERE id = ${normalizedSessionId}::uuid AND user_id = ${parsedUserId}
+        FOR UPDATE
+      `;
+    }
+    const now = new Date();
+    const activeSession = await tx.user_sessions.findFirst({
+      where: {
+        id: normalizedSessionId,
+        user_id: parsedUserId,
+        revoked_at: null,
+        expires_at: { gt: now },
+      },
+      select: { id: true },
+    });
+    if (!activeSession) {
+      throw new ApiError(401, 'الجلسة غير صالحة أو منتهية');
+    }
+
+    if (typeof user.mfa_secret_encrypted !== 'string' || user.mfa_secret_encrypted.length === 0) {
+      throw new ApiError(503, 'تعذر التحقق من تطبيق المصادقة حالياً؛ يرجى التواصل مع مدير النظام لإعادة التعيين', {
+        code: 'MFA_VERIFICATION_UNAVAILABLE',
+      });
+    }
+    const secret = decryptSecret(user.mfa_secret_encrypted);
+    if (!verifyTotpCode(secret, normalizedCode)) {
+      throw new ApiError(401, 'رمز التحقق غير صحيح أو منتهي الصلاحية', {
+        code: 'MFA_INVALID_CODE',
+      });
+    }
+
+    const previousRemainingCount = Array.isArray(user.mfa_recovery_hashes)
+      ? user.mfa_recovery_hashes.filter((h): h is string => typeof h === 'string' && h.length > 0).length
+      : 0;
+
+    const nextCodes = generateRecoveryCodes(8);
+    const nextHashes = nextCodes.map(hashRecoveryCode);
+
+    await tx.users.update({
+      where: { id: user.id },
+      data: {
+        mfa_recovery_hashes: nextHashes,
+        write_date: now,
+      },
+      select: { id: true },
+    });
+
+    const isSuperAdmin = Boolean(user.is_super_admin);
+    await recordAuditEvent(tx, {
+      organizationId: isSuperAdmin ? null : (user.default_organization_id ?? null),
+      actorUserId: user.id,
+      action: 'auth.mfa.recovery_codes_regenerated',
+      entityType: 'user',
+      entityId: user.id,
+      metadata: {
+        generatedCount: nextCodes.length,
+        previousRemainingCount,
+        ...(isSuperAdmin ? { source: 'platform' } : {}),
+      },
+    });
+
+    return nextCodes;
+  });
+
+  return { recoveryCodes };
+};

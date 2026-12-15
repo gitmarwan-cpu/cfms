@@ -464,7 +464,7 @@ export default function PlatformRoleTemplatesPanel() {
         <div className="admin-success" role="status" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
           <span>{notice}</span>
           <Link to="/admin/platform#approvals" className="btn btn-outline">
-            مراجعة وتنفيذ طلبات الموافقة المزدوجة
+            مراجعة وتنفيذ طلبات الموافقة
           </Link>
         </div>
       )}

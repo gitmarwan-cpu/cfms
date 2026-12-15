@@ -934,8 +934,15 @@ export const fetchPlatformApprovals = (params: { status?: string; action?: strin
 export const fetchPlatformApproval = (id: number): Promise<PlatformApprovalRequest> =>
   unwrap<PlatformApprovalRequest>(axiosClient.get(`/platform/approvals/${id}`));
 
-export const createPlatformApproval = (input: CreatePlatformApprovalInput): Promise<PlatformApprovalRequest> =>
-  unwrap<PlatformApprovalRequest>(axiosClient.post('/platform/approvals', input));
+export const createPlatformApproval = async (
+  input: CreatePlatformApprovalInput
+): Promise<PlatformApprovalRequest> => {
+  const created = await unwrap<PlatformApprovalRequest>(axiosClient.post('/platform/approvals', input));
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('cfms_platform_notifications_refresh'));
+  }
+  return created;
+};
 
 export const approvePlatformApproval = (id: number): Promise<PlatformApprovalRequest> =>
   unwrap<PlatformApprovalRequest>(axiosClient.post(`/platform/approvals/${id}/approve`));

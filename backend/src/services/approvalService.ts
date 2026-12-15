@@ -445,6 +445,14 @@ const expireStaleApprovalsInClient = async (client: DbClient, now: Date = new Da
   });
 };
 
+const resolvePendingApprovalNotificationsSafely = async (requestId: number): Promise<void> => {
+  if (typeof (prisma as any).$transaction === 'function') {
+    await prisma.$transaction((tx) => resolvePendingApprovalNotificationsInTx(tx, requestId));
+    return;
+  }
+  await resolvePendingApprovalNotificationsInTx(prisma, requestId);
+};
+
 export const persistExpiredApprovalRequest = async (requestId: number): Promise<void> => {
   const approvalRepo = (prisma as any).approval_requests;
   if (typeof approvalRepo?.updateMany !== 'function') return;
@@ -457,7 +465,7 @@ export const persistExpiredApprovalRequest = async (requestId: number): Promise<
     where: { id: requestId, status: 'approved', expires_at: { lte: now } },
     data: { status: 'expired', updated_at: now },
   });
-  await resolvePendingApprovalNotificationsInTx(prisma, requestId);
+  await resolvePendingApprovalNotificationsSafely(requestId);
 };
 
 const lockApprovalRowForUpdate = async (tx: Prisma.TransactionClient, requestId: number): Promise<void> => {
@@ -712,9 +720,7 @@ export const createApprovalRequest = async (
         },
       });
 
-      if (approvalMode === 'four_eyes') {
-        await notifyPendingApprovalReviewersInTx(tx, created);
-      }
+      await notifyPendingApprovalReviewersInTx(tx, created);
 
       return created;
     });
@@ -823,7 +829,7 @@ export const getApprovalRequestById = async (
           data: { status: 'expired', updated_at: now },
         });
       }
-      await resolvePendingApprovalNotificationsInTx(prisma, requestId);
+      await resolvePendingApprovalNotificationsSafely(requestId);
     }
     return {
       ...existing,
@@ -848,8 +854,8 @@ export const approveApprovalRequest = async (
 
   try {
     return await prisma.$transaction(async (tx) => {
-      await lockApprovalRowForUpdate(tx, requestId);
       await lockSuperAdminInvariant(tx);
+      await lockApprovalRowForUpdate(tx, requestId);
       const actor = await loadGovernanceActorInTx(tx, parsedApproverId);
       assertActorCanApproveAnyGovernanceAction(actor);
 

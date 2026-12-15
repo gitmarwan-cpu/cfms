@@ -50,6 +50,7 @@ const mockTx = {
     delete: jest.fn(),
   },
   user_sessions: {
+    findFirst: jest.fn(),
     updateMany: jest.fn().mockResolvedValue({ count: 0 }),
   },
   approval_requests: {
@@ -288,7 +289,14 @@ describe('Platform Approval Notifications & Structured Four-Eyes Review', () => 
 
       mockTx.approval_requests.updateMany.mockImplementation(async ({ where, data }) => {
         const row = approvalsDb.get(where.id);
-        if (!row || (where.status && row.status !== where.status)) return { count: 0 };
+        const statusMatches = !where.status
+          ? true
+          : typeof where.status === 'string'
+            ? row?.status === where.status
+            : Array.isArray(where.status.in)
+              ? where.status.in.includes(row?.status)
+              : true;
+        if (!row || !statusMatches) return { count: 0 };
         Object.assign(row, data);
         return { count: 1 };
       });
@@ -1339,6 +1347,471 @@ describe('Platform Approval Notifications & Structured Four-Eyes Review', () => 
         .post('/api/platform/approvals/951/approve')
         .set('Authorization', `Bearer ${signToken(9)}`);
       expect(targetApproveRes.status).toBe(403);
+    });
+  });
+
+  describe('Role Template Update Notifications — Four-Eyes vs self_administrative', () => {
+    it('routes Four-Eyes role_template.update notices to independent reviewers, updates unread count, and excludes resolved requests', async () => {
+      const app = buildApp();
+      const approvalsDb = new Map();
+      let nextApprovalId = 980;
+
+      mockTx.users.count.mockResolvedValue(2);
+      mockTx.users.findMany.mockImplementation(async ({ where }) => {
+        const excluded = new Set(where?.id?.notIn || []);
+        return [
+          { id: 1, is_active: true, is_super_admin: true },
+          { id: 2, is_active: true, is_super_admin: true },
+        ].filter((u) => u.is_active && u.is_super_admin && !excluded.has(u.id));
+      });
+      mockTx.approval_requests.create.mockImplementation(async ({ data }) => {
+        const row = {
+          id: nextApprovalId++,
+          action: data.action,
+          approval_mode: data.approval_mode ?? 'four_eyes',
+          organization_id: data.organization_id ?? null,
+          entity_type: data.entity_type,
+          entity_id: data.entity_id ?? null,
+          payload_snapshot: data.payload_snapshot,
+          payload_hash: data.payload_hash,
+          reason: data.reason ?? null,
+          requested_by_user_id: data.requested_by_user_id,
+          approved_by_user_id: null,
+          rejected_by_user_id: null,
+          status: 'pending',
+          expires_at: data.expires_at,
+          created_at: new Date('2026-12-15T00:00:00.000Z'),
+          updated_at: new Date('2026-12-15T00:00:00.000Z'),
+        };
+        approvalsDb.set(row.id, row);
+        return row;
+      });
+      mockTx.approval_requests.findMany.mockImplementation(async () =>
+        Array.from(approvalsDb.values()).filter((r) => r.status === 'pending')
+      );
+      mockTx.approval_requests.findUnique.mockImplementation(async ({ where }) => approvalsDb.get(where.id) || null);
+      mockTx.approval_requests.updateMany.mockImplementation(async ({ where, data }) => {
+        const row = approvalsDb.get(where.id);
+        const statusMatches = !where.status
+          ? true
+          : typeof where.status === 'string'
+            ? row?.status === where.status
+            : Array.isArray(where.status.in)
+              ? where.status.in.includes(row?.status)
+              : true;
+        if (!row || !statusMatches) return { count: 0 };
+        Object.assign(row, data);
+        return { count: 1 };
+      });
+
+      const templatePayload = {
+        key: 'auditor',
+        nameAr: 'مدقق محدث',
+        permissionIds: [10, 11],
+      };
+
+      // Requester (Super Admin 1) submits Four-Eyes role_template.update
+      mockActor({ id: 1, isSuperAdmin: true });
+      const createRes = await request(app)
+        .post('/api/platform/approvals')
+        .set('Authorization', `Bearer ${signToken(1)}`)
+        .send({
+          action: 'role_template.update',
+          approvalMode: 'four_eyes',
+          entityType: 'role_template',
+          payload: templatePayload,
+          reason: 'تحديث صلاحيات المدقق عبر مراجع مستقل',
+        });
+      expect(createRes.status).toBe(201);
+      const approvalId = createRes.body.data.id;
+
+      // Requester does NOT see Four-Eyes notice for own request
+      const reqNotifs = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(1)}`);
+      expect(reqNotifs.status).toBe(200);
+      expect(reqNotifs.body.unreadCount).toBe(0);
+      expect(reqNotifs.body.data).toHaveLength(0);
+
+      // Independent reviewer (Super Admin 2) sees pending Four-Eyes notice & accurate unreadCount
+      mockActor({ id: 2, isSuperAdmin: true });
+      const revNotifs = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(revNotifs.status).toBe(200);
+      expect(revNotifs.body.unreadCount).toBe(1);
+      expect(revNotifs.body.data).toHaveLength(1);
+      expect(revNotifs.body.data[0]).toMatchObject({
+        type: 'approval_request.pending',
+        entityType: 'approval_request',
+        entityId: approvalId,
+        metadata: expect.objectContaining({
+          action: 'role_template.update',
+          approvalMode: 'four_eyes',
+          approvalStatus: 'pending',
+        }),
+      });
+
+      // Reviewer approves -> resolved request is no longer pending and unreadCount resets to 0
+      const approveRes = await request(app)
+        .post(`/api/platform/approvals/${approvalId}/approve`)
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(approveRes.status).toBe(200);
+
+      const afterApprove = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(afterApprove.status).toBe(200);
+      expect(afterApprove.body.unreadCount).toBe(0);
+      expect(afterApprove.body.data[0].metadata.approvalStatus).toBe('resolved');
+
+      const unreadOnlyAfterApprove = await request(app)
+        .get('/api/platform/notifications?unreadOnly=true')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(unreadOnlyAfterApprove.body.data).toHaveLength(0);
+    });
+
+    it('routes self_administrative role_template.update notices to sole Super Admin, blocks unauthorized users, and clears on cancel', async () => {
+      const app = buildApp();
+      const approvalsDb = new Map();
+      const recentMfa = new Date(Date.now() - 60_000);
+      let nextApprovalId = 990;
+
+      mockTx.users.count.mockResolvedValue(1);
+      mockTx.users.findMany.mockImplementation(async ({ where }) => {
+        if (where?.id && typeof where.id === 'number') {
+          return where.id === 1 ? [{ id: 1, is_active: true, is_super_admin: true }] : [];
+        }
+        return [];
+      });
+      mockTx.user_sessions.findFirst.mockResolvedValue({ id: SESSION_ID, mfa_verified_at: recentMfa });
+
+      mockTx.approval_requests.create.mockImplementation(async ({ data }) => {
+        const row = {
+          id: nextApprovalId++,
+          action: data.action,
+          approval_mode: data.approval_mode,
+          organization_id: data.organization_id ?? null,
+          entity_type: data.entity_type,
+          entity_id: data.entity_id ?? null,
+          payload_snapshot: data.payload_snapshot,
+          payload_hash: data.payload_hash,
+          reason: data.reason ?? null,
+          requested_by_user_id: data.requested_by_user_id,
+          approved_by_user_id: null,
+          rejected_by_user_id: null,
+          status: 'pending',
+          expires_at: data.expires_at,
+          created_at: new Date('2026-12-15T00:05:00.000Z'),
+          updated_at: new Date('2026-12-15T00:05:00.000Z'),
+        };
+        approvalsDb.set(row.id, row);
+        return row;
+      });
+      mockTx.approval_requests.findMany.mockImplementation(async () =>
+        Array.from(approvalsDb.values()).filter((r) => r.status === 'pending')
+      );
+      mockTx.approval_requests.findUnique.mockImplementation(async ({ where }) => approvalsDb.get(where.id) || null);
+      mockTx.approval_requests.updateMany.mockImplementation(async ({ where, data }) => {
+        const row = approvalsDb.get(where.id);
+        const statusMatches = !where.status
+          ? true
+          : typeof where.status === 'string'
+            ? row?.status === where.status
+            : Array.isArray(where.status.in)
+              ? where.status.in.includes(row?.status)
+              : true;
+        if (!row || !statusMatches) return { count: 0 };
+        Object.assign(row, data);
+        return { count: 1 };
+      });
+
+      mockActor({ id: 1, isSuperAdmin: true });
+      mockTx.users.findUnique.mockResolvedValue({
+        id: 1,
+        full_name: 'User 1',
+        email: 'user1@cfms.local',
+        is_active: true,
+        is_super_admin: true,
+        mfa_enabled: true,
+      });
+
+      const createRes = await request(app)
+        .post('/api/platform/approvals')
+        .set('Authorization', `Bearer ${signToken(1)}`)
+        .send({
+          action: 'role_template.update',
+          approvalMode: 'self_administrative',
+          entityType: 'role_template',
+          payload: { key: 'auditor', nameAr: 'مدقق معياري', permissionIds: [10] },
+          reason: 'تعديل قالب الدور كمدير أعلى وحيد نشط مع MFA حديث',
+        });
+      expect(createRes.status).toBe(201);
+      const approvalId = createRes.body.data.id;
+
+      // Sole Super Admin requester sees pending notice under self_administrative mode
+      const saNotifs = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(1)}`);
+      expect(saNotifs.status).toBe(200);
+      expect(saNotifs.body.unreadCount).toBe(1);
+      expect(saNotifs.body.data).toHaveLength(1);
+      expect(saNotifs.body.data[0]).toMatchObject({
+        type: 'approval_request.self_administrative_pending',
+        entityType: 'approval_request',
+        entityId: approvalId,
+        metadata: expect.objectContaining({
+          action: 'role_template.update',
+          approvalMode: 'self_administrative',
+          approvalStatus: 'pending',
+          actionUrl: `/admin/platform?approvalId=${approvalId}#approvals`,
+        }),
+      });
+
+      // Another Super Admin (not requester) does NOT receive self_administrative notice
+      mockActor({ id: 2, isSuperAdmin: true });
+      const otherSaNotifs = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(otherSaNotifs.status).toBe(200);
+      expect(otherSaNotifs.body.unreadCount).toBe(0);
+      expect(otherSaNotifs.body.data).toHaveLength(0);
+
+      // Non-Super-Admin platform operator is denied (403)
+      mockActor({ id: 4, isSuperAdmin: false, platformPerms: ['platform.roles.manage'] });
+      const operatorNotifs = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(4)}`);
+      expect(operatorNotifs.status).toBe(403);
+
+      // Cancelling the self_administrative request resolves its pending notification
+      mockActor({ id: 1, isSuperAdmin: true });
+      const cancelRes = await request(app)
+        .post(`/api/platform/approvals/${approvalId}/cancel`)
+        .set('Authorization', `Bearer ${signToken(1)}`);
+      expect(cancelRes.status).toBe(200);
+
+      const saAfterCancel = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(1)}`);
+      expect(saAfterCancel.status).toBe(200);
+      expect(saAfterCancel.body.unreadCount).toBe(0);
+      expect(saAfterCancel.body.data[0].metadata.approvalStatus).toBe('resolved');
+    });
+
+    it('hides self_administrative notice when sole-Super-Admin eligibility is lost, restores it without duplicates when restored, and deduplicates repeated reconciliations', async () => {
+      const app = buildApp();
+      let activeSuperAdminCount = 1;
+      const pendingSelfRow = {
+        id: 995,
+        action: 'role_template.update',
+        approval_mode: 'self_administrative',
+        organization_id: null,
+        entity_type: 'role_template',
+        entity_id: null,
+        payload_snapshot: { key: 'auditor', nameAr: 'مدقق', permissionIds: [10] },
+        reason: 'مبرر إداري ذاتي واضح يتجاوز عشرة أحرف',
+        requested_by_user_id: 1,
+        approved_by_user_id: null,
+        rejected_by_user_id: null,
+        status: 'pending',
+        expires_at: new Date(Date.now() + 3600_000),
+        created_at: new Date('2026-12-15T00:10:00.000Z'),
+        updated_at: new Date('2026-12-15T00:10:00.000Z'),
+      };
+
+      mockActor({ id: 1, isSuperAdmin: true });
+      mockTx.users.count.mockImplementation(async () => activeSuperAdminCount);
+      mockTx.approval_requests.findMany.mockImplementation(async ({ where }) => {
+        if (where?.id?.gt !== undefined && pendingSelfRow.id <= where.id.gt) return [];
+        return [pendingSelfRow];
+      });
+
+      // 1) Eligible (sole active Super Admin = 1) -> notice created & visible
+      const first = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(1)}`);
+      expect(first.status).toBe(200);
+      expect(first.body.unreadCount).toBe(1);
+      expect(first.body.data).toHaveLength(1);
+      expect(first.body.data[0].metadata.approvalStatus).toBe('pending');
+      const originalNotifId = first.body.data[0].id;
+
+      // 2) Eligibility lost (second Super Admin activated -> count = 2) -> hidden / marked resolved
+      activeSuperAdminCount = 2;
+      const whileIneligible = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(1)}`);
+      expect(whileIneligible.status).toBe(200);
+      expect(whileIneligible.body.unreadCount).toBe(0);
+      expect(whileIneligible.body.data).toHaveLength(1);
+      expect(whileIneligible.body.data[0].metadata.approvalStatus).toBe('resolved');
+
+      // 3) Eligibility restored (second Super Admin deactivated -> count = 1) -> restored with same ID, no duplicate
+      activeSuperAdminCount = 1;
+      const restored = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(1)}`);
+      expect(restored.status).toBe(200);
+      expect(restored.body.unreadCount).toBe(1);
+      expect(restored.body.data).toHaveLength(1);
+      expect(restored.body.data[0].id).toBe(originalNotifId);
+      expect(restored.body.data[0].readAt).toBeNull();
+      expect(restored.body.data[0].metadata.approvalStatus).toBe('pending');
+
+      // 4) Repeated reconciliations never duplicate
+      const repeat1 = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(1)}`);
+      const repeat2 = await request(app)
+        .get('/api/platform/notifications')
+        .set('Authorization', `Bearer ${signToken(1)}`);
+      expect(repeat1.body.data).toHaveLength(1);
+      expect(repeat2.body.data).toHaveLength(1);
+      expect(repeat2.body.unreadCount).toBe(1);
+    });
+
+    it('serializes concurrent cold-start initialization without losing notifications when platform_notifications row is absent', async () => {
+      const { notifyPendingApprovalReviewersInTx } = require('../src/services/platformNotificationService');
+
+      // Empty cold-start store + PostgreSQL advisory-lock + ON CONFLICT DO NOTHING simulation
+      let locked = false;
+      const waiters = [];
+      const acquireLock = () =>
+        new Promise((resolve) => {
+          if (!locked) {
+            locked = true;
+            resolve();
+          } else {
+            waiters.push(resolve);
+          }
+        });
+      const releaseLock = () => {
+        const next = waiters.shift();
+        if (next) next();
+        else locked = false;
+      };
+
+      const coldStore = new Map();
+      const sqlLog = [];
+      const makeTx = () => ({
+        $queryRaw: jest.fn(async (strings) => {
+          const sql = strings.join('?');
+          sqlLog.push(sql);
+          if (sql.includes('pg_advisory_xact_lock')) {
+            await acquireLock();
+          }
+          return [{ id: 1 }];
+        }),
+        $executeRaw: jest.fn(async (strings, category, initialJson) => {
+          const sql = strings.join('?');
+          sqlLog.push(sql);
+          if (sql.includes('ON CONFLICT') && !coldStore.has(category)) {
+            coldStore.set(category, JSON.parse(initialJson));
+          }
+          return 1;
+        }),
+        users: {
+          findMany: jest.fn(async () => [{ id: 2, is_active: true, is_super_admin: true }]),
+        },
+        platform_settings: {
+          findUnique: jest.fn(async ({ where }) => {
+            await new Promise((r) => setTimeout(r, 10));
+            return coldStore.has(where.category)
+              ? { settings: JSON.parse(JSON.stringify(coldStore.get(where.category))) }
+              : null;
+          }),
+          upsert: jest.fn(async ({ where, create, update }) => {
+            const payload = coldStore.has(where.category) ? update.settings : create.settings;
+            coldStore.set(where.category, JSON.parse(JSON.stringify(payload)));
+            return { settings: payload };
+          }),
+        },
+      });
+
+      const runConcurrent = async (approvalId) => {
+        const tx = makeTx();
+        try {
+          await notifyPendingApprovalReviewersInTx(tx, {
+            id: approvalId,
+            action: 'role_template.update',
+            approval_mode: 'four_eyes',
+            entity_type: 'role_template',
+            entity_id: null,
+            requested_by_user_id: 1,
+            expires_at: new Date(Date.now() + 3600_000),
+            created_at: new Date(),
+          });
+        } finally {
+          releaseLock();
+        }
+      };
+
+      await Promise.all([runConcurrent(1201), runConcurrent(1202)]);
+
+      expect(sqlLog.some((s) => s.includes('pg_advisory_xact_lock'))).toBe(true);
+      expect(sqlLog.some((s) => s.includes('ON CONFLICT ("category") DO NOTHING'))).toBe(true);
+      const finalState = coldStore.get('platform_notifications');
+      expect(finalState).toBeDefined();
+      expect(finalState.items).toHaveLength(2);
+      expect(finalState.items.map((i) => i.entityId).sort((a, b) => a - b)).toEqual([1201, 1202]);
+    });
+
+    it('reconciles more than 100 pending approvals without falsely resolving items #101+ or creating duplicates', async () => {
+      const app = buildApp();
+      const manyPending = Array.from({ length: 105 }, (_, index) => ({
+        id: 1001 + index,
+        action: 'role_template.update',
+        approval_mode: 'four_eyes',
+        organization_id: null,
+        entity_type: 'role_template',
+        entity_id: null,
+        payload_snapshot: { key: `tpl_${index}`, nameAr: `قالب ${index}`, permissionIds: [10] },
+        reason: 'تحديث قالب دوري',
+        requested_by_user_id: 1,
+        expires_at: new Date(Date.now() + 3600_000),
+        created_at: new Date(Date.UTC(2026, 11, 15, 0, 0, index)),
+      }));
+
+      mockActor({ id: 2, isSuperAdmin: true });
+      mockTx.approval_requests.findMany.mockImplementation(async ({ where, take }) => {
+        let rows = [...manyPending];
+        if (where?.id?.gt !== undefined) {
+          rows = rows.filter((r) => r.id > where.id.gt);
+        }
+        if (Array.isArray(where?.id?.in)) {
+          const allowed = new Set(where.id.in);
+          rows = rows.filter((r) => allowed.has(r.id));
+        }
+        rows.sort((a, b) => a.id - b.id);
+        return typeof take === 'number' ? rows.slice(0, take) : rows;
+      });
+
+      const page1 = await request(app)
+        .get('/api/platform/notifications?page=1&limit=100')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(page1.status).toBe(200);
+      expect(page1.body.unreadCount).toBe(105);
+      expect(page1.body.pagination.total).toBe(105);
+      expect(page1.body.data).toHaveLength(100);
+
+      // Reconcile again & fetch page 2 (items #101..#105 in chronological order): still pending, not resolved, no duplicates
+      const page2 = await request(app)
+        .get('/api/platform/notifications?page=2&limit=100')
+        .set('Authorization', `Bearer ${signToken(2)}`);
+      expect(page2.status).toBe(200);
+      expect(page2.body.unreadCount).toBe(105);
+      expect(page2.body.pagination.total).toBe(105);
+      expect(page2.body.data).toHaveLength(5);
+      for (const item of page2.body.data) {
+        expect(item.readAt).toBeNull();
+        expect(item.metadata.approvalStatus).toBe('pending');
+      }
+      // Verify #1105 (105th item) is present across the combined pages and remains pending
+      const allIds = new Set([...page1.body.data, ...page2.body.data].map((n) => n.entityId));
+      expect(allIds.size).toBe(105);
+      expect(allIds.has(1105)).toBe(true);
+      expect(allIds.has(1101)).toBe(true);
     });
   });
 });

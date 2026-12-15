@@ -1,9 +1,13 @@
 import { Prisma } from '@prisma/client';
 import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
+import { getGovernancePolicy, isSelfAdministrativeAllowed } from './governancePolicyRegistry';
 
 const PLATFORM_NOTIFICATIONS_CATEGORY = 'platform_notifications';
+const PLATFORM_NOTIFICATIONS_LOCK_KEY = 2026121501;
 const MAX_STORED_NOTIFICATIONS = 200;
+const PENDING_DISCOVERY_BATCH_SIZE = 100;
+const MAX_PENDING_DISCOVERY_BATCHES = 10;
 
 const ACTION_LABELS: Record<string, string> = {
   'tenant.archive': 'أرشفة مؤسسة',
@@ -46,12 +50,18 @@ export interface PlatformNotificationFilters {
 export interface PendingApprovalNotificationTarget {
   id: number;
   action: string;
+  approval_mode?: string | null;
   entity_type: string;
   entity_id: number | null;
   requested_by_user_id: number;
+  payload_snapshot?: unknown;
+  reason?: string | null;
   expires_at: Date;
   created_at: Date;
 }
+
+const resolveApprovalMode = (mode: unknown): 'four_eyes' | 'self_administrative' =>
+  mode === 'self_administrative' ? 'self_administrative' : 'four_eyes';
 
 const toPositiveInt = (value: unknown): number | null => {
   if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : null;
@@ -60,8 +70,11 @@ const toPositiveInt = (value: unknown): number | null => {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 };
 
-const buildPendingKey = (approvalRequestId: number, reviewerUserId: number): string =>
-  `four_eyes:pending:${approvalRequestId}:user:${reviewerUserId}`;
+const buildPendingKey = (
+  approvalRequestId: number,
+  reviewerUserId: number,
+  approvalMode: 'four_eyes' | 'self_administrative' = 'four_eyes'
+): string => `${approvalMode}:pending:${approvalRequestId}:user:${reviewerUserId}`;
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -114,7 +127,24 @@ const trimStateItems = (items: StoredPlatformNotification[]): StoredPlatformNoti
   return [...unread, ...read.slice(0, remainingSlots)];
 };
 
+/**
+ * Atomically initializes (on cold start) and locks the `platform_notifications`
+ * row inside the caller's transaction so concurrent requests never race on a
+ * missing row or lose updates. Lock order: always acquired after governance
+ * approval/invariant locks, never before `approval_requests` row locks.
+ */
 const lockSettingsRow = async (tx: DbClient): Promise<void> => {
+  if (typeof (tx as any).$queryRaw === 'function') {
+    await (tx as any).$queryRaw`SELECT pg_advisory_xact_lock(${PLATFORM_NOTIFICATIONS_LOCK_KEY})::text`;
+  }
+  if (typeof (tx as any).$executeRaw === 'function') {
+    const initialSettings = JSON.stringify({ nextId: 1, items: [] });
+    await (tx as any).$executeRaw`
+      INSERT INTO "platform_settings" ("category", "settings", "created_at", "updated_at")
+      VALUES (${PLATFORM_NOTIFICATIONS_CATEGORY}, ${initialSettings}::jsonb, NOW(), NOW())
+      ON CONFLICT ("category") DO NOTHING
+    `;
+  }
   if (typeof (tx as any).$queryRaw === 'function') {
     await (tx as any).$queryRaw`SELECT id FROM platform_settings WHERE category = ${PLATFORM_NOTIFICATIONS_CATEGORY} FOR UPDATE`;
   }
@@ -145,13 +175,41 @@ const saveStateWithClient = async (client: DbClient, state: StoredPlatformNotifi
   });
 };
 
+const countActiveSuperAdminsIfAvailable = async (tx: DbClient): Promise<number | null> => {
+  if (typeof (tx as any).users?.count !== 'function') return null;
+  const count = await (tx as any).users.count({
+    where: { is_active: true, is_super_admin: true },
+  });
+  return typeof count === 'number' ? count : null;
+};
+
 const isReviewerEligibleForApproval = (
   reviewerUserId: number,
-  approval: Pick<PendingApprovalNotificationTarget, 'action' | 'entity_id' | 'requested_by_user_id'>
+  approval: Pick<
+    PendingApprovalNotificationTarget,
+    'action' | 'approval_mode' | 'entity_id' | 'requested_by_user_id' | 'payload_snapshot' | 'reason'
+  >,
+  activeSuperAdminCount: number | null = null
 ): boolean => {
-  if (approval.requested_by_user_id === reviewerUserId) return false;
   if (approval.action === 'user.mfa_reset' && approval.entity_id === reviewerUserId) return false;
-  return true;
+  const mode = resolveApprovalMode(approval.approval_mode);
+  if (mode === 'self_administrative') {
+    if (approval.requested_by_user_id !== reviewerUserId) return false;
+    if (activeSuperAdminCount !== 1) return false;
+    try {
+      const policy = getGovernancePolicy(approval.action);
+      const snapshotPayload = isPlainObject(approval.payload_snapshot) ? approval.payload_snapshot : null;
+      if (!isSelfAdministrativeAllowed(policy, { payload: snapshotPayload })) return false;
+      if (approval.reason !== undefined) {
+        const trimmedReason = typeof approval.reason === 'string' ? approval.reason.trim() : '';
+        if (trimmedReason.length < policy.minSelfAdministrativeReasonLength) return false;
+      }
+    } catch {
+      return false;
+    }
+    return true;
+  }
+  return approval.requested_by_user_id !== reviewerUserId;
 };
 
 const buildApprovalNotificationRecord = (
@@ -160,20 +218,26 @@ const buildApprovalNotificationRecord = (
   approval: PendingApprovalNotificationTarget,
   now: Date
 ): StoredPlatformNotification => {
+  const mode = resolveApprovalMode(approval.approval_mode);
   const actionLabel = ACTION_LABELS[approval.action] ?? approval.action;
   const actionUrl = `/admin/platform?approvalId=${approval.id}#approvals`;
+  const isSelfAdmin = mode === 'self_administrative';
   return {
     id,
     userId: reviewerUserId,
-    type: 'approval_request.pending',
-    idempotencyKey: buildPendingKey(approval.id, reviewerUserId),
-    title: 'طلب موافقة مزدوجة معلق للمراجعة',
-    message: `الطلب #${approval.id} (${actionLabel}) بانتظار المراجعة والاعتماد.`,
+    type: isSelfAdmin ? 'approval_request.self_administrative_pending' : 'approval_request.pending',
+    idempotencyKey: buildPendingKey(approval.id, reviewerUserId, mode),
+    title: isSelfAdmin ? 'طلب اعتماد إداري ذاتي معلق للمراجعة' : 'طلب موافقة مزدوجة معلق للمراجعة',
+    message: isSelfAdmin
+      ? `الطلب #${approval.id} (${actionLabel}) بانتظار الاعتماد والتنفيذ الإداري الذاتي.`
+      : `الطلب #${approval.id} (${actionLabel}) بانتظار المراجعة والاعتماد.`,
     entityType: 'approval_request',
     entityId: approval.id,
     metadata: {
       approvalRequestId: approval.id,
       action: approval.action,
+      approvalMode: mode,
+      approvalStatus: 'pending',
       targetEntityType: approval.entity_type,
       targetEntityId: approval.entity_id,
       requestedByUserId: approval.requested_by_user_id,
@@ -224,8 +288,16 @@ export const notifyPendingApprovalReviewersInTx = async (
     return;
   }
 
+  const mode = resolveApprovalMode(approval.approval_mode);
+  const activeSuperAdminCount = mode === 'self_administrative'
+    ? await countActiveSuperAdminsIfAvailable(tx)
+    : null;
+  if (mode === 'self_administrative' && activeSuperAdminCount !== 1) {
+    return;
+  }
+
   const excludedUserIds = [
-    approval.requested_by_user_id,
+    ...(mode === 'four_eyes' ? [approval.requested_by_user_id] : []),
     ...(approval.action === 'user.mfa_reset' && approval.entity_id ? [approval.entity_id] : []),
   ];
 
@@ -233,7 +305,9 @@ export const notifyPendingApprovalReviewersInTx = async (
     where: {
       is_active: true,
       is_super_admin: true,
-      id: { notIn: excludedUserIds },
+      ...(mode === 'self_administrative'
+        ? { id: approval.requested_by_user_id }
+        : { id: { notIn: excludedUserIds } }),
     },
     select: { id: true },
   });
@@ -247,8 +321,8 @@ export const notifyPendingApprovalReviewersInTx = async (
 
   for (const reviewer of reviewers) {
     const reviewerId = toPositiveInt(reviewer?.id);
-    if (!reviewerId || !isReviewerEligibleForApproval(reviewerId, approval)) continue;
-    const key = buildPendingKey(approval.id, reviewerId);
+    if (!reviewerId || !isReviewerEligibleForApproval(reviewerId, approval, activeSuperAdminCount)) continue;
+    const key = buildPendingKey(approval.id, reviewerId, mode);
     if (existingKeys.has(key)) continue;
     existingKeys.add(key);
     state.items.push(buildApprovalNotificationRecord(state.nextId++, reviewerId, approval, now));
@@ -258,6 +332,16 @@ export const notifyPendingApprovalReviewersInTx = async (
   if (changed) {
     await saveStateWithClient(tx, state);
   }
+};
+
+const buildCleanMetadata = (
+  metadata: Record<string, unknown>,
+  updates: Record<string, unknown>
+): Record<string, unknown> => {
+  const next: Record<string, unknown> = { ...metadata, ...updates };
+  delete next.suspendedByIneligibility;
+  delete next.priorReadAt;
+  return next;
 };
 
 export const resolvePendingApprovalNotificationsInTx = async (
@@ -277,15 +361,95 @@ export const resolvePendingApprovalNotificationsInTx = async (
   let changed = false;
 
   for (const item of state.items) {
-    if (item.entityType === 'approval_request' && item.entityId === approvalRequestId && item.readAt === null) {
-      item.readAt = nowIso;
-      changed = true;
+    if (item.entityType === 'approval_request' && item.entityId === approvalRequestId) {
+      if (item.readAt === null) {
+        item.readAt = nowIso;
+        changed = true;
+      }
+      if (
+        item.metadata.approvalStatus !== 'resolved'
+        || item.metadata.suspendedByIneligibility !== undefined
+        || item.metadata.priorReadAt !== undefined
+      ) {
+        item.metadata = buildCleanMetadata(item.metadata, { approvalStatus: 'resolved' });
+        changed = true;
+      }
     }
   }
 
   if (changed) {
     await saveStateWithClient(tx, state);
   }
+};
+
+const APPROVAL_NOTIFICATION_SELECT = {
+  id: true,
+  action: true,
+  approval_mode: true,
+  entity_type: true,
+  entity_id: true,
+  requested_by_user_id: true,
+  payload_snapshot: true,
+  reason: true,
+  expires_at: true,
+  created_at: true,
+} as const;
+
+const fetchLivePendingApprovalsForReconciliation = async (
+  tx: DbClient,
+  now: Date,
+  trackedApprovalIds: number[]
+): Promise<{ rows: PendingApprovalNotificationTarget[]; completeScan: boolean }> => {
+  const byId = new Map<number, PendingApprovalNotificationTarget>();
+  let lastId: number | undefined;
+  let completeScan = false;
+
+  for (let batchIdx = 0; batchIdx < MAX_PENDING_DISCOVERY_BATCHES; batchIdx += 1) {
+    const batch = await (tx as any).approval_requests.findMany({
+      where: {
+        status: 'pending',
+        expires_at: { gt: now },
+        ...(lastId !== undefined ? { id: { gt: lastId } } : {}),
+      },
+      orderBy: { id: 'asc' },
+      take: PENDING_DISCOVERY_BATCH_SIZE,
+      select: APPROVAL_NOTIFICATION_SELECT,
+    });
+    const rows = (Array.isArray(batch) ? batch : []) as PendingApprovalNotificationTarget[];
+    let newInBatch = 0;
+    for (const row of rows) {
+      if (!byId.has(row.id)) {
+        byId.set(row.id, row);
+        newInBatch += 1;
+      }
+      lastId = lastId === undefined ? row.id : Math.max(lastId, row.id);
+    }
+    if (rows.length < PENDING_DISCOVERY_BATCH_SIZE || newInBatch === 0) {
+      completeScan = true;
+      break;
+    }
+  }
+
+  // If discovery reached the batch safety cap, explicitly check any still-unseen tracked IDs
+  // so pending notifications beyond the cap are never falsely marked resolved.
+  if (!completeScan) {
+    const missingTrackedIds = trackedApprovalIds.filter((id) => !byId.has(id));
+    if (missingTrackedIds.length > 0) {
+      const trackedRows = await (tx as any).approval_requests.findMany({
+        where: {
+          id: { in: missingTrackedIds },
+          status: 'pending',
+          expires_at: { gt: now },
+        },
+        select: APPROVAL_NOTIFICATION_SELECT,
+      });
+      for (const row of (Array.isArray(trackedRows) ? trackedRows : []) as PendingApprovalNotificationTarget[]) {
+        byId.set(row.id, row);
+      }
+    }
+  }
+
+  return { rows: Array.from(byId.values()), completeScan };
 };
 
 export const listPlatformNotifications = async (
@@ -319,44 +483,87 @@ export const listPlatformNotifications = async (
     let changed = false;
 
     if (typeof (tx as any).approval_requests?.findMany === 'function') {
-      const livePending = await (tx as any).approval_requests.findMany({
-        where: { status: 'pending', expires_at: { gt: now } },
-        orderBy: { created_at: 'desc' },
-        take: 100,
-        select: {
-          id: true,
-          action: true,
-          entity_type: true,
-          entity_id: true,
-          requested_by_user_id: true,
-          expires_at: true,
-          created_at: true,
-        },
-      });
-
-      const livePendingIds = new Set<number>(
-        (Array.isArray(livePending) ? livePending : []).map((row: PendingApprovalNotificationTarget) => row.id)
+      const trackedApprovalIds = Array.from(
+        new Set(
+          state.items
+            .filter((item) => item.userId === actorUserId && item.entityType === 'approval_request')
+            .map((item) => item.entityId)
+        )
       );
-      const existingKeys = new Set(state.items.map((item) => item.idempotencyKey));
+      const [{ rows: livePendingRows }, activeSuperAdminCount] = await Promise.all([
+        fetchLivePendingApprovalsForReconciliation(tx, now, trackedApprovalIds),
+        countActiveSuperAdminsIfAvailable(tx),
+      ]);
 
-      for (const approval of (Array.isArray(livePending) ? livePending : []) as PendingApprovalNotificationTarget[]) {
-        if (!isReviewerEligibleForApproval(actorUserId, approval)) continue;
-        const key = buildPendingKey(approval.id, actorUserId);
-        if (existingKeys.has(key)) continue;
-        existingKeys.add(key);
-        state.items.push(buildApprovalNotificationRecord(state.nextId++, actorUserId, approval, now));
-        changed = true;
+      const livePendingById = new Map<number, PendingApprovalNotificationTarget>(
+        livePendingRows.map((row) => [row.id, row])
+      );
+      const existingByKey = new Map<string, StoredPlatformNotification>(
+        state.items.map((item) => [item.idempotencyKey, item])
+      );
+
+      for (const approval of livePendingRows) {
+        if (!isReviewerEligibleForApproval(actorUserId, approval, activeSuperAdminCount)) continue;
+        const mode = resolveApprovalMode(approval.approval_mode);
+        const key = buildPendingKey(approval.id, actorUserId, mode);
+        const existing = existingByKey.get(key);
+        if (!existing) {
+          const createdItem = buildApprovalNotificationRecord(state.nextId++, actorUserId, approval, now);
+          existingByKey.set(key, createdItem);
+          state.items.push(createdItem);
+          changed = true;
+          continue;
+        }
+        if (existing.metadata.suspendedByIneligibility === true) {
+          const restoredReadAt =
+            typeof existing.metadata.priorReadAt === 'string' ? existing.metadata.priorReadAt : null;
+          existing.readAt = restoredReadAt;
+          existing.metadata = buildCleanMetadata(existing.metadata, {
+            approvalStatus: 'pending',
+            approvalMode: mode,
+          });
+          changed = true;
+        }
       }
 
       for (const item of state.items) {
-        if (
-          item.userId === actorUserId
-          && item.entityType === 'approval_request'
-          && item.readAt === null
-          && !livePendingIds.has(item.entityId)
-        ) {
-          item.readAt = nowIso;
-          changed = true;
+        if (item.userId === actorUserId && item.entityType === 'approval_request') {
+          const liveRow = livePendingById.get(item.entityId);
+          if (!liveRow) {
+            if (item.readAt === null) {
+              item.readAt = nowIso;
+              changed = true;
+            }
+            if (
+              item.metadata.approvalStatus !== 'resolved'
+              || item.metadata.suspendedByIneligibility !== undefined
+              || item.metadata.priorReadAt !== undefined
+            ) {
+              item.metadata = buildCleanMetadata(item.metadata, { approvalStatus: 'resolved' });
+              changed = true;
+            }
+          } else if (!isReviewerEligibleForApproval(actorUserId, liveRow, activeSuperAdminCount)) {
+            if (item.metadata.suspendedByIneligibility !== true || item.metadata.approvalStatus !== 'resolved') {
+              const priorReadAt =
+                item.metadata.suspendedByIneligibility === true
+                  ? (item.metadata.priorReadAt ?? null)
+                  : item.readAt;
+              item.readAt = item.readAt ?? nowIso;
+              item.metadata = {
+                ...item.metadata,
+                approvalStatus: 'resolved',
+                suspendedByIneligibility: true,
+                priorReadAt,
+              };
+              changed = true;
+            }
+          } else {
+            const liveMode = resolveApprovalMode(liveRow.approval_mode);
+            if (item.metadata.approvalStatus !== 'pending' || item.metadata.approvalMode !== liveMode) {
+              item.metadata = { ...item.metadata, approvalStatus: 'pending', approvalMode: liveMode };
+              changed = true;
+            }
+          }
         }
       }
     }

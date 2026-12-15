@@ -135,11 +135,38 @@ export default function NotificationCenter({ scope = 'tenant' }: NotificationCen
     }
   };
 
+  const pendingPlatformNotices = isPlatform
+    ? notifications.filter((n) => {
+        const meta = n.metadata && typeof n.metadata === 'object' ? (n.metadata as Record<string, unknown>) : null;
+        if (meta?.approvalStatus === 'resolved') return false;
+        if (meta?.approvalStatus === 'pending') return true;
+        return !n.readAt;
+      })
+    : notifications;
+
+  const fourEyesNotices = isPlatform
+    ? pendingPlatformNotices.filter((n) => {
+        const meta = n.metadata && typeof n.metadata === 'object' ? (n.metadata as Record<string, unknown>) : null;
+        return meta?.approvalMode !== 'self_administrative';
+      })
+    : [];
+
+  const selfAdminNotices = isPlatform
+    ? pendingPlatformNotices.filter((n) => {
+        const meta = n.metadata && typeof n.metadata === 'object' ? (n.metadata as Record<string, unknown>) : null;
+        return meta?.approvalMode === 'self_administrative';
+      })
+    : [];
+
   return (
     <div className="notification-center" ref={dropdownRef}>
       <button
         className="notification-trigger"
-        onClick={() => setIsOpen(!isOpen)}
+        onClick={() => {
+          const next = !isOpen;
+          setIsOpen(next);
+          if (next) loadNotifications();
+        }}
         type="button"
         aria-haspopup="dialog"
         aria-expanded={isOpen}
@@ -158,13 +185,70 @@ export default function NotificationCenter({ scope = 'tenant' }: NotificationCen
       {isOpen && (
         <div className="notification-dropdown">
           <div className="notification-dropdown__header">
-            <h3>{isPlatform ? 'إشعارات الموافقات (Four-Eyes)' : 'الإشعارات'}</h3>
+            <h3>{isPlatform ? 'إشعارات الموافقات والاعتماد' : 'الإشعارات'}</h3>
           </div>
 
           <div className="notification-dropdown__list">
-            {notifications.length === 0 ? (
+            {isPlatform ? (
+              pendingPlatformNotices.length === 0 ? (
+                <div className="notification-dropdown__empty">
+                  لا توجد إشعارات موافقات معلقة
+                </div>
+              ) : (
+                <>
+                  {fourEyesNotices.length > 0 && (
+                    <div>
+                      <div
+                        style={{
+                          padding: '6px 14px',
+                          fontSize: '0.78rem',
+                          fontWeight: 700,
+                          color: 'var(--color-text-muted)',
+                          background: 'var(--color-bg)',
+                          borderBottom: '1px solid var(--color-border)',
+                        }}
+                      >
+                        موافقات مزدوجة (Four-Eyes)
+                      </div>
+                      {fourEyesNotices.map((n) => (
+                        <NotificationItem
+                          key={n.id}
+                          notification={n}
+                          compact
+                          onOpen={handleNotificationClick}
+                        />
+                      ))}
+                    </div>
+                  )}
+                  {selfAdminNotices.length > 0 && (
+                    <div>
+                      <div
+                        style={{
+                          padding: '6px 14px',
+                          fontSize: '0.78rem',
+                          fontWeight: 700,
+                          color: '#92400e',
+                          background: '#fffbeb',
+                          borderBottom: '1px solid var(--color-border)',
+                        }}
+                      >
+                        اعتماد إداري ذاتي (self_administrative)
+                      </div>
+                      {selfAdminNotices.map((n) => (
+                        <NotificationItem
+                          key={n.id}
+                          notification={n}
+                          compact
+                          onOpen={handleNotificationClick}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </>
+              )
+            ) : notifications.length === 0 ? (
               <div className="notification-dropdown__empty">
-                {isPlatform ? 'لا توجد إشعارات موافقات معلقة' : 'لا توجد إشعارات'}
+                لا توجد إشعارات
               </div>
             ) : (
               notifications.map((n) => (

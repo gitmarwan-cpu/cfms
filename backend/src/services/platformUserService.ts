@@ -542,6 +542,7 @@ export const assignPlatformRole = async (
   try {
     const assignment = await prisma.$transaction(async (tx) => {
       if (approvalOptions?.requireApproval) {
+        await lockSuperAdminInvariant(tx);
         await consumeApprovedRequest(tx, {
           approvalRequestId: approvalOptions.approvalRequestId,
           expectedAction: 'platform_user.role_change',
@@ -686,6 +687,7 @@ export const revokePlatformRole = async (
   try {
     await prisma.$transaction(async (tx) => {
       if (approvalOptions?.requireApproval) {
+        await lockSuperAdminInvariant(tx);
         await consumeApprovedRequest(tx, {
           approvalRequestId: approvalOptions.approvalRequestId,
           expectedAction: 'platform_user.role_change',
@@ -1056,6 +1058,7 @@ export const updateSuperAdminStatus = async (
   try {
     return await prisma.$transaction(async (tx) => {
       if (approvalOptions?.requireApproval) {
+        await lockSuperAdminInvariant(tx);
         await consumeApprovedRequest(tx, {
           approvalRequestId: approvalOptions.approvalRequestId,
           expectedAction: 'super_admin.status_change',

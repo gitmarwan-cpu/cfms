@@ -90,7 +90,11 @@ const REGISTRY: Record<GovernanceAction, GovernanceActionPolicy> = {
     requireSuperAdminToRequest: false,
     requireSuperAdminToApprove: true,
     requireSuperAdminToExecute: true,
-    allowSelfAdministrative: true,
+    // Platform role grants always accept self_administrative for the sole active Super Admin.
+    // Revocations accept it too, because a sole Super Admin has no independent reviewer; the
+    // authoritative last-administrator and Super Admin protections stay enforced in the
+    // service layer (never a governance bypass).
+    allowSelfAdministrative: () => true,
     requireRecentMfa: true,
     recentMfaWindowMs: RECENT_MFA_WINDOW_MS,
     requireIndependentReviewer: true,
@@ -311,6 +315,53 @@ export const assertActorCanExecutePolicy = (
     });
   }
   return policy;
+};
+
+/**
+ * Shared self-administrative guard used by every governed action that exposes the
+ * exceptional sole-Super-Admin path. Kept in one place so `role_template.update`,
+ * `platform_role.update`, `platform_user.role_change` and `super_admin.status_change`
+ * can never drift apart on reason length, reviewer-existence or MFA requirements.
+ *
+ * `activeSuperAdminCount` must be the live count of active Super Admins inside the
+ * caller's transaction.
+ */
+export const assertSelfAdministrativePreconditions = (
+  policy: Readonly<GovernanceActionPolicy>,
+  context: {
+    activeSuperAdminCount: number;
+    reason: string | null | undefined;
+    payload?: Record<string, unknown> | null;
+  }
+): string => {
+  if (!isSelfAdministrativeAllowed(policy, { payload: context.payload ?? null })) {
+    throw new ApiError(403, 'هذه العملية شديدة الحساسية ولا تقبل الاعتماد الإداري الذاتي', {
+      code: 'GOVERNANCE_SELF_ADMIN_FORBIDDEN',
+    });
+  }
+  if (context.activeSuperAdminCount !== 1) {
+    const isMultiple = context.activeSuperAdminCount > 1;
+    throw new ApiError(
+      409,
+      isMultiple
+        ? 'لا يمكن استخدام الاعتماد الإداري الذاتي عند وجود أكثر من مدير أعلى نشط؛ يجب استخدام مسار Four-Eyes'
+        : 'يتطلب الاعتماد الإداري الذاتي وجود مدير أعلى نشط وحيد فقط',
+      {
+        code: isMultiple
+          ? 'SELF_ADMIN_APPROVAL_BLOCKED_MULTIPLE_SUPER_ADMINS'
+          : 'SELF_ADMIN_APPROVAL_REQUIRES_SOLE_SUPER_ADMIN',
+      }
+    );
+  }
+  const trimmedReason = typeof context.reason === 'string' ? context.reason.trim() : '';
+  if (trimmedReason.length < policy.minSelfAdministrativeReasonLength) {
+    throw new ApiError(
+      422,
+      `يتطلب الاعتماد الإداري الذاتي سبباً إلزامياً لا يقل عن ${policy.minSelfAdministrativeReasonLength} أحرف`,
+      { code: 'GOVERNANCE_SELF_ADMIN_REASON_REQUIRED' }
+    );
+  }
+  return trimmedReason;
 };
 
 export const getPublicGovernancePolicySummary = (action: GovernanceAction) => {

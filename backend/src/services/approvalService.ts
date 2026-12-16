@@ -8,6 +8,7 @@ import {
   GOVERNANCE_ACTIONS,
   assertActorCanApprovePolicy,
   assertActorCanRequestPolicy,
+  assertSelfAdministrativePreconditions,
   canActorApproveAction,
   canActorViewApprovalRequest,
   getGovernancePolicy,
@@ -529,12 +530,13 @@ export const createApprovalRequest = async (
   if (!FOUR_EYES_ACTIONS.includes(input.action)) {
     throw new ApiError(422, 'نوع العملية غير مدعوم في سير عمل الموافقة المزدوجة');
   }
-  const approvalMode: ApprovalMode = input.approvalMode === undefined ? 'four_eyes' : input.approvalMode;
-  if (!APPROVAL_MODES.includes(approvalMode)) {
+  const resolvedApprovalMode: ApprovalMode = input.approvalMode === undefined ? 'four_eyes' : input.approvalMode;
+  if (!APPROVAL_MODES.includes(resolvedApprovalMode)) {
     throw new ApiError(422, 'نمط الموافقة غير صالح؛ يجب أن يكون four_eyes أو self_administrative', {
       code: 'GOVERNANCE_INVALID_APPROVAL_MODE',
     });
   }
+  let approvalMode: ApprovalMode = resolvedApprovalMode;
   if (typeof input.entityType !== 'string' || !input.entityType.trim()) {
     throw new ApiError(422, 'نوع الكيان المستهدف مطلوب');
   }
@@ -614,18 +616,11 @@ export const createApprovalRequest = async (
             }
           );
         }
-        if (!isSelfAdministrativeAllowed(policy, { payload: validated.payload })) {
-          throw new ApiError(403, 'هذه العملية شديدة الحساسية ولا تقبل الاعتماد الإداري الذاتي', {
-            code: 'GOVERNANCE_SELF_ADMIN_FORBIDDEN',
-          });
-        }
-        if (!reason || reason.length < policy.minSelfAdministrativeReasonLength) {
-          throw new ApiError(
-            422,
-            `يتطلب الاعتماد الإداري الذاتي سبباً إلزامياً لا يقل عن ${policy.minSelfAdministrativeReasonLength} أحرف`,
-            { code: 'GOVERNANCE_SELF_ADMIN_REASON_REQUIRED' }
-          );
-        }
+        assertSelfAdministrativePreconditions(policy, {
+          activeSuperAdminCount: activeSaCount,
+          reason,
+          payload: validated.payload,
+        });
         if (policy.requireRecentMfa) {
           mfaVerifiedAt = await assertRecentMfaVerificationInTx(
             tx,
@@ -642,13 +637,31 @@ export const createApprovalRequest = async (
         }
         if (activeSaCount === 1 && actor?.isSuperAdmin) {
           const selfAllowed = isSelfAdministrativeAllowed(policy, { payload: validated.payload });
-          throw new ApiError(
-            409,
-            selfAllowed
-              ? 'لا يوجد مراجع مستقل ثانٍ لاعتماد الطلب بنمط Four-Eyes؛ استخدم نمط self_administrative مع سبب إلزامي وMFA حديث أو أنشئ مدير أعلى ثانياً'
-              : 'لا يوجد مراجع مستقل ثانٍ لاعتماد هذه العملية الحساسة؛ أنشئ حساب مدير أعلى ثانياً أولاً',
-            { code: 'GOVERNANCE_NO_INDEPENDENT_REVIEWER' }
-          );
+          if (!selfAllowed) {
+            throw new ApiError(
+              409,
+              'لا يوجد مراجع مستقل ثانٍ لاعتماد هذه العملية الحساسة؛ أنشئ حساب مدير أعلى ثانياً أولاً',
+              { code: 'GOVERNANCE_NO_INDEPENDENT_REVIEWER' }
+            );
+          }
+          // The sole active Super Admin has no independent reviewer for Four-Eyes, but this
+          // action exposes a governed self_administrative path (mandatory reason + recent MFA).
+          // Do not deadlock the request: it is created in self_administrative mode so the
+          // requester must still approve it explicitly under the self-administrative controls.
+          approvalMode = 'self_administrative';
+          assertSelfAdministrativePreconditions(policy, {
+            activeSuperAdminCount: activeSaCount,
+            reason,
+            payload: validated.payload,
+          });
+          if (policy.requireRecentMfa) {
+            mfaVerifiedAt = await assertRecentMfaVerificationInTx(
+              tx,
+              options.sessionId,
+              parsedRequesterId,
+              policy.recentMfaWindowMs
+            );
+          }
         }
       }
 

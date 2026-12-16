@@ -83,6 +83,7 @@ export interface ApprovalRowForReview {
   entity_id: number | null;
   payload_snapshot: unknown;
   reason: string | null;
+  approval_mode?: string | null;
   status: string;
 }
 
@@ -671,6 +672,13 @@ const buildPlatformUserRoleChangeSummary = async (
   const prevStateEn = existingAssignment ? 'Assigned' : 'Not assigned';
   const nextStateAr = operation === 'assign' ? 'مسند للمستخدم' : 'مسحوب من المستخدم';
   const nextStateEn = operation === 'assign' ? 'Assigned' : 'Revoked';
+  const isSelfAdministrative = row.approval_mode === 'self_administrative';
+  const governanceModeAr = isSelfAdministrative
+    ? 'اعتماد إداري ذاتي استثنائي (self_administrative) لعدم توفر مراجع مستقل'
+    : 'موافقة مزدوجة (four_eyes) عبر مراجع مستقل';
+  const governanceModeEn = isSelfAdministrative
+    ? 'Exceptional self-administrative approval (no independent reviewer available)'
+    : 'Four-Eyes approval by an independent reviewer';
 
   return {
     action: row.action,
@@ -726,6 +734,18 @@ const buildPlatformUserRoleChangeSummary = async (
         previousValueEn: roleLabelEn,
         newValueAr: roleLabelAr,
         newValueEn: roleLabelEn,
+        status: 'info',
+      },
+      {
+        key: 'approvalMode',
+        labelAr: 'نمط الحوكمة المطبق',
+        labelEn: 'Governance Mode',
+        previousValue: governanceModeAr,
+        newValue: governanceModeAr,
+        previousValueAr: governanceModeAr,
+        previousValueEn: governanceModeEn,
+        newValueAr: governanceModeAr,
+        newValueEn: governanceModeEn,
         status: 'info',
       },
     ],

@@ -6,10 +6,24 @@ import {
   createPlatformApproval,
   deactivatePlatformUser,
   fetchAssignablePlatformRoles,
+  fetchMfaStatus,
+  fetchPlatformDashboard,
   fetchPlatformUser,
+  verifyMfaStepUp,
   type AssignablePlatformRole,
+  type GovernanceApprovalMode,
+  type MfaStatus,
   type PlatformUserDetails,
 } from '../../api/platformApi';
+import MfaSecurityDialog, { MFA_STATUS_CHANGED_EVENT } from '../../components/admin/MfaSecurityDialog';
+import {
+  MIN_SELF_ADMIN_REASON_LENGTH,
+  describeRoleChangeGovernanceBlocker,
+  isSessionMfaRecent,
+  resolveDefaultRoleChangeApprovalMode,
+  validateAndBuildRoleChangeApprovalInput,
+  type PlatformRoleOperation,
+} from '../../components/admin/platform/platformRoleApprovalHelpers';
 import { ConfirmDialog, DataState, FormDialog } from '../../components/admin/AdminUi';
 import { PageHeader } from '../../components/patterns/PageHeader';
 import { Select } from '../../components/ui/FormField';
@@ -61,6 +75,50 @@ export default function PlatformUserDetailPage() {
   const [superAdminAction, setSuperAdminAction] = useState<'grant' | 'revoke' | null>(null);
   const [superAdminBusy, setSuperAdminBusy] = useState(false);
   const [pendingApprovalId, setPendingApprovalId] = useState<number | null>(null);
+
+  // Platform role governance state (mirrors role_template.update parity)
+  const [activeSuperAdmins, setActiveSuperAdmins] = useState<number | null>(null);
+  const [mfaStatus, setMfaStatus] = useState<MfaStatus | null>(null);
+  const [governanceLoading, setGovernanceLoading] = useState(false);
+  const [approvalMode, setApprovalMode] = useState<GovernanceApprovalMode>('four_eyes');
+  const [selfAdminReason, setSelfAdminReason] = useState('');
+  const [governanceNote, setGovernanceNote] = useState('');
+  const [mfaCode, setMfaCode] = useState('');
+  const [mfaBusy, setMfaBusy] = useState(false);
+  const [mfaError, setMfaError] = useState('');
+  const [mfaNotice, setMfaNotice] = useState('');
+  const [mfaSetupOpen, setMfaSetupOpen] = useState(false);
+
+  const loadGovernanceContext = useCallback(() => {
+    setGovernanceLoading(true);
+    Promise.all([
+      fetchPlatformDashboard().catch(() => null),
+      fetchMfaStatus().catch(() => null),
+    ])
+      .then(([dashboard, mfa]) => {
+        if (dashboard?.administrators) {
+          const saCount = dashboard.administrators.activeSuperAdmins;
+          setActiveSuperAdmins(saCount);
+          setApprovalMode(resolveDefaultRoleChangeApprovalMode(saCount));
+        }
+        if (mfa) setMfaStatus(mfa);
+      })
+      .finally(() => setGovernanceLoading(false));
+  }, []);
+
+  useEffect(() => {
+    const handleMfaChanged = (event: Event) => {
+      const detail = (event as CustomEvent<MfaStatus | undefined>).detail;
+      if (detail) {
+        setMfaStatus(detail);
+        setMfaError('');
+      } else {
+        fetchMfaStatus().then(setMfaStatus).catch(() => {});
+      }
+    };
+    window.addEventListener(MFA_STATUS_CHANGED_EVENT, handleMfaChanged);
+    return () => window.removeEventListener(MFA_STATUS_CHANGED_EVENT, handleMfaChanged);
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -123,6 +181,13 @@ export default function PlatformUserDetailPage() {
     setAssignError('');
     setRolesLoading(true);
     setRolesError('');
+    setSelfAdminReason('');
+    setGovernanceNote('');
+    setMfaCode('');
+    setMfaError('');
+    setMfaNotice('');
+    setApprovalMode(resolveDefaultRoleChangeApprovalMode(activeSuperAdmins));
+    loadGovernanceContext();
     fetchAssignablePlatformRoles()
       .then((data) => {
         if (mountedRef.current) setAssignableRoles(data);
@@ -135,6 +200,69 @@ export default function PlatformUserDetailPage() {
       });
   };
 
+  const handleVerifyMfaStepUp = async () => {
+    const trimmed = mfaCode.trim();
+    setMfaError('');
+    setMfaNotice('');
+    if (!trimmed) {
+      setMfaError('أدخل رمز التحقق من تطبيق المصادقة (أو رمز الاسترداد) أولاً.');
+      return;
+    }
+    setMfaBusy(true);
+    try {
+      const res = await verifyMfaStepUp(trimmed);
+      setMfaStatus((prev) => ({
+        mfaEnabled: true,
+        mfaEnrolledAt: prev?.mfaEnrolledAt ?? null,
+        sessionMfaVerifiedAt: res.mfaVerifiedAt,
+      }));
+      setMfaCode('');
+      setMfaNotice('تم التحقق الحديث من MFA بنجاح (صالح لمدة 10 دقائق).');
+    } catch (err) {
+      setMfaError((err as ApiClientError).message || 'تعذر التحقق من رمز MFA.');
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const submitRoleChangeApproval = async (
+    operation: PlatformRoleOperation,
+    roleId: number,
+    roleName: string,
+    setError: (message: string) => void
+  ): Promise<boolean> => {
+    if (!user) return false;
+    const validation = validateAndBuildRoleChangeApprovalInput({
+      operation,
+      targetUserId: user.id,
+      targetUserName: user.fullName,
+      roleId,
+      roleName,
+      approvalMode,
+      activeSuperAdmins,
+      mfaStatus,
+      selfAdminReason,
+      note: governanceNote,
+    });
+    if (!validation.ok) {
+      setError(validation.error);
+      return false;
+    }
+    const approval = await createPlatformApproval({
+      ...validation.input,
+      action: 'platform_user.role_change',
+    });
+    setPendingApprovalId(approval.id);
+    const isSelfAdministrative = validation.input.approvalMode === 'self_administrative';
+    const actionLabel = operation === 'assign' ? 'إسناد' : 'إلغاء';
+    setNotice(
+      isSelfAdministrative
+        ? `تم إنشاء طلب اعتماد إداري ذاتي (#${approval.id}) لـ${actionLabel} دور «${roleName}». يمكنك الآن اعتماده وتنفيذه من لوحة المنصة مع التحقق من MFA.`
+        : `تم إنشاء طلب موافقة مزدوجة (#${approval.id}) لـ${actionLabel} دور «${roleName}»، وهو بانتظار اعتماد وتنفيذ مدير أعلى مستقل.`
+    );
+    return true;
+  };
+
   const handleAssignRole = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!user) return;
@@ -143,7 +271,7 @@ export default function PlatformUserDetailPage() {
       return;
     }
     if (!actorIsSuperAdmin) {
-      setAssignError('يتطلب إسناد دور منصة إنشاء طلب موافقة مزدوجة (Four-Eyes) من مدير أعلى للمنصة.');
+      setAssignError('يتطلب إسناد دور منصة صلاحية مدير أعلى نشط للمنصة لإنشاء طلب الموافقة المحوكمة.');
       return;
     }
     setAssignSaving(true);
@@ -151,18 +279,12 @@ export default function PlatformUserDetailPage() {
     setPendingApprovalId(null);
     try {
       const parsedRoleId = Number(selectedRoleId);
-      const approval = await createPlatformApproval({
-        action: 'platform_user.role_change',
-        entityType: 'user',
-        entityId: user.id,
-        payload: { operation: 'assign', roleId: parsedRoleId },
-        reason: `إسناد دور منصة #${parsedRoleId} للمستخدم ${user.fullName}`,
-      });
-      if (mountedRef.current) {
+      const chosenRole = assignableRoles.find((role) => role.id === parsedRoleId);
+      const roleName = chosenRole?.nameAr || chosenRole?.nameEn || `دور #${parsedRoleId}`;
+      const created = await submitRoleChangeApproval('assign', parsedRoleId, roleName, setAssignError);
+      if (created && mountedRef.current) {
         setAssignOpen(false);
         setSelectedRoleId('');
-        setPendingApprovalId(approval.id);
-        setNotice(`تم إنشاء طلب الموافقة المزدوجة رقم #${approval.id} لإسناد دور المنصة، وهو بانتظار اعتماد وتنفيذ مدير أعلى آخر.`);
       }
     } catch (err) {
       if (mountedRef.current) {
@@ -178,7 +300,7 @@ export default function PlatformUserDetailPage() {
   const confirmRevokeRole = async () => {
     if (!user || !pendingRevoke) return;
     if (!actorIsSuperAdmin) {
-      setActionError('يتطلب إلغاء دور منصة إنشاء طلب موافقة مزدوجة (Four-Eyes) من مدير أعلى للمنصة.');
+      setActionError('يتطلب إلغاء دور منصة صلاحية مدير أعلى نشط للمنصة لإنشاء طلب الموافقة المحوكمة.');
       setPendingRevoke(null);
       return;
     }
@@ -186,16 +308,13 @@ export default function PlatformUserDetailPage() {
     setActionError('');
     setPendingApprovalId(null);
     try {
-      const approval = await createPlatformApproval({
-        action: 'platform_user.role_change',
-        entityType: 'user',
-        entityId: user.id,
-        payload: { operation: 'revoke', roleId: pendingRevoke.roleId },
-        reason: `إلغاء دور «${pendingRevoke.roleName}» من المستخدم ${user.fullName}`,
-      });
-      if (mountedRef.current) {
-        setPendingApprovalId(approval.id);
-        setNotice(`تم إنشاء طلب الموافقة المزدوجة رقم #${approval.id} لإلغاء دور «${pendingRevoke.roleName}»، وهو بانتظار اعتماد وتنفيذ مدير أعلى آخر.`);
+      const created = await submitRoleChangeApproval(
+        'revoke',
+        pendingRevoke.roleId,
+        pendingRevoke.roleName,
+        setActionError
+      );
+      if (created && mountedRef.current) {
         setPendingRevoke(null);
       }
     } catch (err) {
@@ -246,6 +365,176 @@ export default function PlatformUserDetailPage() {
   };
 
   const backAction = <Link className="btn btn-outline" to="/admin/platform/users">العودة إلى المستخدمين</Link>;
+
+  const isSoleSuperAdmin = activeSuperAdmins === 1;
+  const isMultipleSuperAdmins = typeof activeSuperAdmins === 'number' && activeSuperAdmins > 1;
+  const hasRecentMfa = isSessionMfaRecent(mfaStatus?.sessionMfaVerifiedAt);
+  const governanceBlocker = describeRoleChangeGovernanceBlocker({
+    approvalMode,
+    activeSuperAdmins,
+    mfaStatus,
+    selfAdminReason,
+  });
+
+  const governancePanel = (
+    <div
+      className="admin-field--full"
+      style={{
+        padding: '12px',
+        borderRadius: '8px',
+        background: approvalMode === 'self_administrative' ? 'var(--color-warning-bg)' : 'var(--color-info-bg)',
+        border: approvalMode === 'self_administrative' ? '1px solid var(--color-warning-border)' : '1px solid var(--color-info-border)',
+        color: approvalMode === 'self_administrative' ? 'var(--color-warning-text)' : 'var(--color-info-text)',
+        fontSize: '0.88rem',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '10px',
+      }}
+    >
+      <div>
+        {governanceLoading
+          ? 'جارٍ التحقق من أهلية المراجعين وحالة MFA…'
+          : isSoleSuperAdmin
+            ? 'أنت المدير الأعلى النشط الوحيد حالياً؛ لا يتوفر مراجع مستقل لنمط Four-Eyes، ويمكنك استخدام مسار الاعتماد الإداري الذاتي الاستثنائي (self_administrative) بشروط الحوكمة.'
+            : isMultipleSuperAdmins
+              ? 'يتوفر مدير أعلى مستقل؛ تُنفَّذ العملية عبر الموافقة المزدوجة (four_eyes) باعتماد وتنفيذ مدير أعلى آخر.'
+              : 'تعديل أدوار المنصة يخضع لسياسة الحوكمة (platform_user.role_change) ولا يُطبَّق قبل الاعتماد والتنفيذ.'}
+      </div>
+
+      <fieldset style={{ border: 'none', padding: 0, margin: 0, display: 'flex', flexDirection: 'column', gap: '6px' }}>
+        <legend style={{ fontWeight: 600, marginBottom: '4px' }}>نمط الموافقة</legend>
+        <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: isSoleSuperAdmin ? 'not-allowed' : 'pointer', opacity: isSoleSuperAdmin ? 0.7 : 1 }}>
+          <input
+            type="radio"
+            name="platform-role-approval-mode"
+            value="four_eyes"
+            checked={approvalMode === 'four_eyes'}
+            disabled={isSoleSuperAdmin}
+            onChange={() => setApprovalMode('four_eyes')}
+          />
+          <span>
+            <strong>موافقة مزدوجة (<span dir="ltr">four_eyes</span>)</strong>
+            {isSoleSuperAdmin ? ' — غير متاح لعدم وجود مدير أعلى ثانٍ نشط' : ' — اعتماد وتنفيذ عبر مدير أعلى مستقل ثانٍ'}
+          </span>
+        </label>
+        <label style={{ display: 'flex', alignItems: 'center', gap: '8px', cursor: isMultipleSuperAdmins ? 'not-allowed' : 'pointer', opacity: isMultipleSuperAdmins ? 0.7 : 1 }}>
+          <input
+            type="radio"
+            name="platform-role-approval-mode"
+            value="self_administrative"
+            checked={approvalMode === 'self_administrative'}
+            disabled={isMultipleSuperAdmins}
+            onChange={() => setApprovalMode('self_administrative')}
+          />
+          <span>
+            <strong>اعتماد إداري ذاتي استثنائي (<span dir="ltr">self_administrative</span>)</strong>
+            {isMultipleSuperAdmins
+              ? ' — محظور عند وجود أكثر من مدير أعلى نشط'
+              : ' — للمدير الأعلى الوحيد مع سبب إلزامي والتحقق الحديث من MFA'}
+          </span>
+        </label>
+      </fieldset>
+
+      {approvalMode === 'self_administrative' ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', paddingTop: '6px', borderTop: '1px solid rgba(180, 83, 9, 0.25)' }}>
+          <label className="field" style={{ margin: 0 }}>
+            <span>
+              السبب الإداري الإلزامي ({selfAdminReason.trim().length}/{MIN_SELF_ADMIN_REASON_LENGTH}+ أحرف)
+            </span>
+            <textarea
+              rows={2}
+              value={selfAdminReason}
+              onChange={(e) => setSelfAdminReason(e.target.value)}
+              required
+              minLength={MIN_SELF_ADMIN_REASON_LENGTH}
+              maxLength={500}
+              placeholder="اشرح مبرر الإجراء الإداري الذاتي وعدم توفر مراجع مستقل (10 أحرف على الأقل)..."
+            />
+          </label>
+
+          <div
+            style={{
+              padding: '10px',
+              borderRadius: '6px',
+              background: 'var(--color-surface)',
+              border: '1px solid var(--color-border)',
+              color: 'var(--color-text)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '8px',
+            }}
+          >
+            {governanceLoading && !mfaStatus ? (
+              <span className="admin-muted">جارٍ التحقق من حالة المصادقة متعددة العوامل (MFA)…</span>
+            ) : !mfaStatus?.mfaEnabled ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div className="alert alert-danger" role="alert" style={{ margin: 0 }}>
+                  المصادقة متعددة العوامل (MFA) غير مفعّلة على حسابك؛ فعّل MFA أولاً لاستخدام نمط <span dir="ltr">self_administrative</span>.
+                </div>
+                <div>
+                  <button type="button" className="btn btn-primary" onClick={() => setMfaSetupOpen(true)}>
+                    تفعيل MFA الآن
+                  </button>
+                </div>
+              </div>
+            ) : hasRecentMfa ? (
+              <div className="admin-success" role="status" style={{ margin: 0 }}>
+                تم التحقق الحديث من MFA (صالح لمدة 10 دقائق).
+              </div>
+            ) : (
+              <>
+                <div style={{ fontWeight: 600 }}>التحقق الحديث من MFA مطلوب قبل الإرسال (نافذة 10 دقائق):</div>
+                {mfaError && (
+                  <div className="alert alert-danger" role="alert" style={{ margin: 0 }}>
+                    {mfaError}
+                  </div>
+                )}
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <input
+                    dir="ltr"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    value={mfaCode}
+                    onChange={(e) => setMfaCode(e.target.value)}
+                    placeholder="رمز MFA (6 أرقام أو رمز استرداد)"
+                    style={{ flex: '1 1 200px' }}
+                  />
+                  <button type="button" className="btn btn-outline" disabled={mfaBusy} onClick={() => void handleVerifyMfaStepUp()}>
+                    {mfaBusy ? 'جارٍ التحقق…' : 'تحقق من MFA الآن'}
+                  </button>
+                </div>
+              </>
+            )}
+            {mfaNotice && (
+              <div className="admin-success" role="status" style={{ margin: 0 }}>
+                {mfaNotice}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <label className="field" style={{ margin: 0 }}>
+          <span>ملاحظة / مبرر الطلب (تُسجَّل في سجل التدقيق)</span>
+          <textarea
+            rows={2}
+            value={governanceNote}
+            onChange={(e) => setGovernanceNote(e.target.value)}
+            maxLength={500}
+            placeholder="اشرح مبرر تعديل دور المنصة..."
+          />
+        </label>
+      )}
+
+      {governanceBlocker && (
+        <div className="alert alert-danger" role="alert" style={{ margin: 0 }}>
+          {governanceBlocker}
+        </div>
+      )}
+    </div>
+  );
+
+  const governanceReady = !governanceBlocker && !governanceLoading;
 
   if (loading) {
     return <><PageHeader title="تفاصيل مستخدم المنصة" actions={backAction} /><DataState loading error="" empty={false} onRetry={loadUser}>{null}</DataState></>;
@@ -420,7 +709,17 @@ export default function PlatformUserDetailPage() {
                               className="btn admin-btn-danger"
                               type="button"
                               style={{ fontSize: '0.85rem', padding: '4px 10px' }}
-                              onClick={() => setPendingRevoke({ roleId, roleName: displayName })}
+                              onClick={() => {
+                                setPendingRevoke({ roleId, roleName: displayName });
+                                setActionError('');
+                                setSelfAdminReason('');
+                                setGovernanceNote('');
+                                setMfaCode('');
+                                setMfaError('');
+                                setMfaNotice('');
+                                setApprovalMode(resolveDefaultRoleChangeApprovalMode(activeSuperAdmins));
+                                loadGovernanceContext();
+                              }}
                               disabled={revokeBusy || !canMutateProtectedTarget}
                               title={!canMutateProtectedTarget ? 'فقط المدير الأعلى للمنصة يملك صلاحية تعديل أدوار حساب محمي' : undefined}
                             >
@@ -515,7 +814,8 @@ export default function PlatformUserDetailPage() {
           onSubmit={handleAssignRole}
           saving={assignSaving}
           error={assignError}
-          submitLabel="إسناد الدور"
+          submitLabel="إرسال طلب الحوكمة"
+          submitDisabled={!governanceReady || !selectedRoleId}
         >
           {rolesLoading ? (
             <p className="admin-page-description">جارٍ تحميل أدوار المنصة المتاحة…</p>
@@ -553,19 +853,30 @@ export default function PlatformUserDetailPage() {
               </Select>
             </div>
           )}
+          {!rolesLoading && !rolesError && availableRoles.length > 0 && governancePanel}
         </FormDialog>
       )}
 
       {pendingRevoke && (
-        <ConfirmDialog
+        <FormDialog
           title="إلغاء دور المنصة"
-          message={`هل أنت متأكد من إلغاء دور «${pendingRevoke.roleName}» من المستخدم «${user.fullName}»؟ لن يتمكن المستخدم من استخدام الصلاحيات المرتبطة بهذا الدور.`}
           onClose={() => {
             if (!revokeBusy) setPendingRevoke(null);
           }}
-          onConfirm={confirmRevokeRole}
-          busy={revokeBusy}
-        />
+          onSubmit={(event) => {
+            event.preventDefault();
+            void confirmRevokeRole();
+          }}
+          saving={revokeBusy}
+          error={actionError}
+          submitLabel="إرسال طلب الحوكمة"
+          submitDisabled={!governanceReady}
+        >
+          <p className="admin-page-description" style={{ marginBottom: '12px' }}>
+            سيُسحب دور «{pendingRevoke.roleName}» من المستخدم «{user.fullName}»، ولن يتمكن من استخدام الصلاحيات المرتبطة بهذا الدور.
+          </p>
+          {governancePanel}
+        </FormDialog>
       )}
 
       {superAdminAction && (
@@ -581,6 +892,19 @@ export default function PlatformUserDetailPage() {
           }}
           onConfirm={confirmSuperAdminChange}
           busy={superAdminBusy}
+        />
+      )}
+
+      {mfaSetupOpen && (
+        <MfaSecurityDialog
+          onClose={() => setMfaSetupOpen(false)}
+          onStatusChange={(next) => {
+            setMfaStatus(next);
+            setMfaError('');
+            if (next.mfaEnabled && isSessionMfaRecent(next.sessionMfaVerifiedAt)) {
+              setMfaNotice('تم تفعيل MFA وتوثيق جلستك بنجاح (صالح لمدة 10 دقائق).');
+            }
+          }}
         />
       )}
     </div>

@@ -429,10 +429,14 @@ export const updateOrganization = async (
   }
 
   if (idFields.some((field) => Object.prototype.hasOwnProperty.call(data, field))) {
-    const nextCountryId = data.country_id === undefined ? organization.country_id : data.country_id as number | null;
-    const nextGovernorateId = data.governorate_id === undefined ? organization.governorate_id : data.governorate_id as number | null;
-    const nextDistrictId = data.district_id === undefined ? organization.district_id : data.district_id as number | null;
-    await validateLocationCombination(nextCountryId, nextGovernorateId, nextDistrictId);
+    const next = resolveLocationUpdate(
+      { countryId: organization.country_id, governorateId: organization.governorate_id, districtId: organization.district_id },
+      payload
+    );
+    await validateLocationCombination(next.countryId, next.governorateId, next.districtId);
+    data.country_id = next.countryId;
+    data.governorate_id = next.governorateId;
+    data.district_id = next.districtId;
   }
 
   const updated = await prisma.organizations.update({
@@ -658,6 +662,24 @@ export const parseNullableLocationId = (value: number | string | null | undefine
   const parsed = Number(value);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) throw new ApiError(422, `${label} المحددة غير صالحة`);
   return parsed;
+};
+
+type LocationTriple = { countryId: number | null; governorateId: number | null; districtId: number | null };
+
+/**
+ * Computes the next Country → Province → District triple. A child that was not
+ * sent is invalidated when its parent changed, so stale values never survive.
+ */
+export const resolveLocationUpdate = (
+  current: LocationTriple,
+  incoming: { countryId?: number | string | null; governorateId?: number | string | null; districtId?: number | string | null }
+): LocationTriple => {
+  const countryId = incoming.countryId !== undefined ? parseNullableLocationId(incoming.countryId, 'الدولة') : current.countryId;
+  let governorateId = incoming.governorateId !== undefined ? parseNullableLocationId(incoming.governorateId, 'المحافظة') : current.governorateId;
+  let districtId = incoming.districtId !== undefined ? parseNullableLocationId(incoming.districtId, 'المديرية') : current.districtId;
+  if (incoming.governorateId === undefined && countryId !== current.countryId) governorateId = null;
+  if (incoming.districtId === undefined && governorateId !== current.governorateId) districtId = null;
+  return { countryId, governorateId, districtId };
 };
 
 export const validateLocationCombination = async (

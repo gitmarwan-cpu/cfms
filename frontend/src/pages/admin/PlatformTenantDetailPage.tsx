@@ -674,14 +674,16 @@ export default function PlatformTenantDetailPage() {
                 countryId={editDraft.countryId}
                 governorateId={editDraft.governorateId}
                 districtId={editDraft.districtId}
+                // Functional updates: LocationSelect fires several callbacks in one event, so
+                // spreading the stale `editDraft` would let the last call overwrite the others.
                 onCountryChange={(value) =>
-                  setEditDraft({ ...editDraft, countryId: value, governorateId: '', districtId: '' })
+                  setEditDraft((draft) => ({ ...draft, countryId: value, governorateId: '', districtId: '' }))
                 }
                 onGovernorateChange={(value) =>
-                  setEditDraft({ ...editDraft, governorateId: value, districtId: '' })
+                  setEditDraft((draft) => ({ ...draft, governorateId: value, districtId: '' }))
                 }
                 onDistrictChange={(value) =>
-                  setEditDraft({ ...editDraft, districtId: value })
+                  setEditDraft((draft) => ({ ...draft, districtId: value }))
                 }
               />
             </div>

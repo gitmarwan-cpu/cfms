@@ -3,7 +3,7 @@ import { Prisma, enum_organizations_anonymous_complaints_policy, enum_organizati
 import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
 import { recordAuditEvent } from './auditService';
-import { parseNullableLocationId, validateLocationCombination } from './organizationService';
+import { resolveLocationUpdate, validateLocationCombination } from './organizationService';
 import { validatePasswordPolicy } from '../validations/passwordPolicy';
 import { assertNotSuperAdminForTenantOperation, extractErrorCode, lockSuperAdminInvariant } from './superAdminInvariant';
 
@@ -344,19 +344,14 @@ export const updateTenant = async (
     || payload.governorateId !== undefined
     || payload.districtId !== undefined
   ) {
-    const nextCountryId = payload.countryId !== undefined
-      ? parseNullableLocationId(payload.countryId, 'الدولة')
-      : existing.country_id;
-    const nextGovernorateId = payload.governorateId !== undefined
-      ? parseNullableLocationId(payload.governorateId, 'المحافظة')
-      : existing.governorate_id;
-    const nextDistrictId = payload.districtId !== undefined
-      ? parseNullableLocationId(payload.districtId, 'المديرية')
-      : existing.district_id;
-    await validateLocationCombination(nextCountryId, nextGovernorateId, nextDistrictId);
-    data.country_id = nextCountryId;
-    data.governorate_id = nextGovernorateId;
-    data.district_id = nextDistrictId;
+    const next = resolveLocationUpdate(
+      { countryId: existing.country_id, governorateId: existing.governorate_id, districtId: existing.district_id },
+      payload
+    );
+    await validateLocationCombination(next.countryId, next.governorateId, next.districtId);
+    data.country_id = next.countryId;
+    data.governorate_id = next.governorateId;
+    data.district_id = next.districtId;
     updatedFields.push('location');
   }
 

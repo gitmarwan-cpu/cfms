@@ -1,0 +1,1225 @@
+import path from 'node:path';
+import type { Prisma } from '@prisma/client';
+import prisma from '../prisma/client';
+import ApiError from '../utils/ApiError';
+import { getRlsContext } from '../utils/rlsContext';
+import {
+  ALLOWED_ATTACHMENT_MIME_TYPES,
+  ALLOWED_IMAGE_MIME_TYPES,
+  DEFAULT_MAX_ATTACHMENT_SIZE_BYTES,
+  DEFAULT_MAX_EVIDENCE_SIZE_BYTES,
+  DEFAULT_MAX_LOGO_SIZE_BYTES,
+  DEFAULT_MAX_REPORT_SIZE_BYTES,
+  FILE_ENTITY_PRESETS,
+  LOCAL_STORAGE_BACKEND,
+  MIME_TO_EXTENSION,
+  PLATFORM_FILE_ENTITY_TYPES,
+  assertRegularFileWithinRoot,
+  computeSha256,
+  detectMimeTypeFromBuffer,
+  ensureStorageDirectories,
+  ensureStorageDirectoriesSync,
+  generateStorageKey,
+  getStorageDriver,
+  hasValidFileSignature,
+  isPathInsideDirectory,
+  isPlatformEntityType,
+  isSafeStorageKey,
+  isSvgContent,
+  readBinaryFromStorage,
+  registerStorageDriver,
+  resolveActiveStorageBackendName,
+  resolveReadableAttachmentPath,
+  resolveStoragePath,
+  resolveStorageRoot,
+  sanitizeOriginalFilename,
+  unlinkPhysicalFile,
+  validateFileInput,
+  validateStorageConfiguration,
+  writeBinaryToStorage,
+  type FileCardinality,
+  type FileEntityPreset,
+  type FileUploadInput,
+  type FileValidationPolicy,
+  type FileVariantKind,
+  type StorageDriver,
+  type StorageDriverWriteResult,
+  type StorageOptions,
+} from '../utils/fileStorageCore';
+
+export {
+  ALLOWED_ATTACHMENT_MIME_TYPES,
+  ALLOWED_IMAGE_MIME_TYPES,
+  DEFAULT_MAX_ATTACHMENT_SIZE_BYTES,
+  DEFAULT_MAX_EVIDENCE_SIZE_BYTES,
+  DEFAULT_MAX_LOGO_SIZE_BYTES,
+  DEFAULT_MAX_REPORT_SIZE_BYTES,
+  FILE_ENTITY_PRESETS,
+  LOCAL_STORAGE_BACKEND,
+  MIME_TO_EXTENSION,
+  PLATFORM_FILE_ENTITY_TYPES,
+  assertRegularFileWithinRoot,
+  computeSha256,
+  detectMimeTypeFromBuffer,
+  ensureStorageDirectories,
+  ensureStorageDirectoriesSync,
+  generateStorageKey,
+  getStorageDriver,
+  hasValidFileSignature,
+  isPathInsideDirectory,
+  isPlatformEntityType,
+  isSafeStorageKey,
+  isSvgContent,
+  readBinaryFromStorage,
+  registerStorageDriver,
+  resolveActiveStorageBackendName,
+  resolveReadableAttachmentPath,
+  resolveStoragePath,
+  resolveStorageRoot,
+  sanitizeOriginalFilename,
+  unlinkPhysicalFile,
+  validateFileInput,
+  validateStorageConfiguration,
+  writeBinaryToStorage,
+  type FileCardinality,
+  type FileEntityPreset,
+  type FileUploadInput,
+  type FileValidationPolicy,
+  type FileVariantKind,
+  type StorageDriver,
+  type StorageDriverWriteResult,
+  type StorageOptions,
+};
+
+const SAFE_ENTITY_TOKEN_PATTERN = /^[a-z][a-z0-9_.-]{0,99}$/;
+const VALID_VARIANT_KINDS = new Set<FileVariantKind>(['original', 'thumbnail', 'preview']);
+const NOT_FOUND_MESSAGE = 'الملف غير موجود';
+const FORBIDDEN_MESSAGE = 'لا تملك صلاحية الوصول إلى هذا الملف';
+
+type DbClient = typeof prisma | Prisma.TransactionClient;
+
+export type FileActorContext =
+  | {
+      scope: 'tenant';
+      organizationId: number;
+      userId: number | null;
+      isSystem?: boolean;
+    }
+  | {
+      scope: 'platform';
+      userId: number | null;
+      isSystem?: boolean;
+      hasPlatformPermission: boolean;
+    };
+
+export interface FileEntityRef {
+  entityType: string;
+  entityId: number | null;
+  fieldName: string;
+}
+
+export type FileEntityAuthorizationAction =
+  | 'create'
+  | 'replace'
+  | 'list'
+  | 'read'
+  | 'update'
+  | 'soft_delete'
+  | 'restore'
+  | 'delete'
+  | 'purge'
+  | 'create_variant'
+  | 'list_variants';
+
+export interface FileEntityAuthorizationContext {
+  organizationId: number | null;
+  entityType: string;
+  entityId: number | null;
+  fieldName: string;
+  isPublic: boolean;
+  action: FileEntityAuthorizationAction;
+}
+
+export type FileEntityAuthorizer = (
+  entity: FileEntityAuthorizationContext,
+  actor: FileActorContext
+) => boolean | Promise<boolean>;
+
+export type FileResourceAuthorizer = (
+  metadata: StoredFileMetadata,
+  actor: FileActorContext
+) => boolean | Promise<boolean>;
+
+export interface StoredFileMetadata {
+  id: number;
+  organizationId: number | null;
+  entityType: string;
+  entityId: number | null;
+  fieldName: string;
+  cardinality: FileCardinality;
+  storageBackend: string;
+  storageKey: string;
+  checksum: string;
+  mimeType: string;
+  fileSize: number;
+  originalFilename: string;
+  isPublic: boolean;
+  parentFileId: number | null;
+  variantKind: FileVariantKind | null;
+  deletedAt: Date | null;
+  deletedUid: number | null;
+  createDate: Date;
+  writeDate: Date;
+  createUid: number | null;
+  writeUid: number | null;
+}
+
+export interface FileReferenceCount {
+  storedFilesCount: number;
+  activeStoredFilesCount: number;
+  legacyAttachmentsCount: number;
+  totalCount: number;
+}
+
+const STORED_FILE_SELECT = {
+  id: true,
+  organization_id: true,
+  entity_type: true,
+  entity_id: true,
+  field_name: true,
+  cardinality: true,
+  storage_backend: true,
+  storage_key: true,
+  checksum: true,
+  mime_type: true,
+  file_size: true,
+  original_filename: true,
+  is_public: true,
+  parent_file_id: true,
+  variant_kind: true,
+  deleted_at: true,
+  deleted_uid: true,
+  create_date: true,
+  write_date: true,
+  create_uid: true,
+  write_uid: true,
+} as const;
+
+type StoredFileRow = Prisma.stored_filesGetPayload<{ select: typeof STORED_FILE_SELECT }>;
+
+const mapStoredFile = (row: StoredFileRow): StoredFileMetadata => ({
+  id: row.id,
+  organizationId: row.organization_id,
+  entityType: row.entity_type,
+  entityId: row.entity_id,
+  fieldName: row.field_name,
+  cardinality: (row.cardinality === 'single' ? 'single' : 'multiple'),
+  storageBackend: row.storage_backend,
+  storageKey: row.storage_key,
+  checksum: row.checksum,
+  mimeType: row.mime_type,
+  fileSize: row.file_size,
+  originalFilename: row.original_filename,
+  isPublic: Boolean(row.is_public),
+  parentFileId: row.parent_file_id ?? null,
+  variantKind: (row.variant_kind as FileVariantKind | null) ?? null,
+  deletedAt: row.deleted_at ?? null,
+  deletedUid: row.deleted_uid ?? null,
+  createDate: row.create_date,
+  writeDate: row.write_date,
+  createUid: row.create_uid,
+  writeUid: row.write_uid,
+});
+
+const toPositiveInteger = (value: unknown): number | null => {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : null;
+  if (typeof value === 'string' && /^[1-9]\d*$/.test(value)) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  }
+  return null;
+};
+
+const assertMatchingRlsContext = (
+  actor: FileActorContext,
+  organizationId: number | null
+): void => {
+  const activeContext = getRlsContext();
+  if (!activeContext) return;
+  if (actor.scope === 'tenant') {
+    if (activeContext.mode !== 'tenant' || activeContext.organizationId !== organizationId) {
+      throw new ApiError(403, FORBIDDEN_MESSAGE);
+    }
+    return;
+  }
+  if (actor.scope === 'platform' && activeContext.mode !== 'platform_admin') {
+    throw new ApiError(403, FORBIDDEN_MESSAGE);
+  }
+};
+
+const validateActorAndResolveScope = (
+  actor: FileActorContext,
+  entity: FileEntityRef,
+  requestedOrganizationId?: number | null
+): { organizationId: number | null; actorUserId: number | null } => {
+  if (!SAFE_ENTITY_TOKEN_PATTERN.test(entity.entityType)) {
+    throw new ApiError(422, 'نوع الكيان المرتبط بالملف غير صالح');
+  }
+  if (!SAFE_ENTITY_TOKEN_PATTERN.test(entity.fieldName)) {
+    throw new ApiError(422, 'اسم الحقل المرتبط بالملف غير صالح');
+  }
+  if (entity.entityId !== null && toPositiveInteger(entity.entityId) === null) {
+    throw new ApiError(422, 'معرّف الكيان المرتبط بالملف غير صالح');
+  }
+
+  let actorUserId: number | null = null;
+  if (actor.userId !== null && actor.userId !== undefined) {
+    const parsedUserId = toPositiveInteger(actor.userId);
+    if (!parsedUserId) {
+      throw new ApiError(401, 'معرّف المستخدم المنفّذ غير صالح');
+    }
+    actorUserId = parsedUserId;
+  }
+
+  if (actor.scope === 'tenant') {
+    const tenantOrgId = toPositiveInteger(actor.organizationId);
+    if (!tenantOrgId) {
+      throw new ApiError(403, 'سياق المؤسسة الفعالة غير صالح');
+    }
+    if (isPlatformEntityType(entity.entityType)) {
+      throw new ApiError(403, FORBIDDEN_MESSAGE);
+    }
+    if (requestedOrganizationId !== undefined && requestedOrganizationId !== tenantOrgId) {
+      throw new ApiError(403, FORBIDDEN_MESSAGE);
+    }
+    assertMatchingRlsContext(actor, tenantOrgId);
+    return { organizationId: tenantOrgId, actorUserId };
+  }
+
+  if (actor.scope === 'platform') {
+    if (!actor.hasPlatformPermission) {
+      throw new ApiError(403, FORBIDDEN_MESSAGE);
+    }
+    if (requestedOrganizationId !== undefined && requestedOrganizationId !== null) {
+      throw new ApiError(403, 'ملفات المنصة لا تقبل ربطها بمؤسسة دون سياق المؤسسة');
+    }
+    if (!isPlatformEntityType(entity.entityType)) {
+      throw new ApiError(422, 'هذا النوع من الكيانات لا يدعم الملفات على مستوى المنصة');
+    }
+    assertMatchingRlsContext(actor, null);
+    return { organizationId: null, actorUserId };
+  }
+
+  throw new ApiError(403, FORBIDDEN_MESSAGE);
+};
+
+const buildTenantOrPlatformWhere = (
+  fileId: number,
+  actor: FileActorContext,
+  expectedEntity?: Partial<FileEntityRef>,
+  options: { includeDeleted?: boolean } = {}
+): Prisma.stored_filesWhereInput => {
+  const parsedFileId = toPositiveInteger(fileId);
+  if (!parsedFileId) throw new ApiError(404, NOT_FOUND_MESSAGE);
+
+  const where: Prisma.stored_filesWhereInput = { id: parsedFileId };
+  if (!options.includeDeleted) {
+    where.deleted_at = null;
+  }
+
+  if (actor.scope === 'tenant') {
+    const tenantOrgId = toPositiveInteger(actor.organizationId);
+    if (!tenantOrgId) throw new ApiError(403, FORBIDDEN_MESSAGE);
+    assertMatchingRlsContext(actor, tenantOrgId);
+    where.organization_id = tenantOrgId;
+  } else if (actor.scope === 'platform') {
+    if (!actor.hasPlatformPermission) throw new ApiError(403, FORBIDDEN_MESSAGE);
+    assertMatchingRlsContext(actor, null);
+    where.organization_id = null;
+  } else {
+    throw new ApiError(403, FORBIDDEN_MESSAGE);
+  }
+
+  if (expectedEntity?.entityType !== undefined) {
+    where.entity_type = expectedEntity.entityType;
+  }
+  if (expectedEntity?.entityId !== undefined) {
+    where.entity_id = expectedEntity.entityId;
+  }
+  if (expectedEntity?.fieldName !== undefined) {
+    where.field_name = expectedEntity.fieldName;
+  }
+
+  return where;
+};
+
+const isOrganizationLogoEntity = (entity: Pick<FileEntityRef, 'entityType' | 'fieldName'>): boolean =>
+  entity.entityType === FILE_ENTITY_PRESETS.organization_logo.entityType
+  && entity.fieldName === FILE_ENTITY_PRESETS.organization_logo.fieldName;
+
+const isPublicOrganizationLogoMetadata = (
+  metadata: StoredFileMetadata,
+  expectedOrganizationId?: number
+): boolean =>
+  isOrganizationLogoEntity(metadata)
+  && metadata.isPublic === true
+  && metadata.organizationId !== null
+  && metadata.entityId === metadata.organizationId
+  && metadata.parentFileId === null
+  && metadata.deletedAt === null
+  && (expectedOrganizationId === undefined || metadata.organizationId === expectedOrganizationId);
+
+const resolveEffectiveCardinality = (
+  entity: Pick<FileEntityRef, 'entityType' | 'fieldName'>,
+  requested?: FileCardinality
+): FileCardinality => {
+  if (isOrganizationLogoEntity(entity)) {
+    if (requested === 'multiple') {
+      throw new ApiError(422, 'شعار المؤسسة يدعم ملفاً نشطاً واحداً فقط');
+    }
+    return 'single';
+  }
+  return requested ?? 'multiple';
+};
+
+const isUniqueConstraintError = (err: unknown): boolean => {
+  if (!err || typeof err !== 'object') return false;
+  const candidate = err as { code?: unknown; meta?: { code?: unknown }; cause?: { code?: unknown } };
+  return candidate.code === 'P2002'
+    || candidate.code === '23505'
+    || candidate.meta?.code === '23505'
+    || candidate.cause?.code === '23505';
+};
+
+const isForeignKeyConstraintError = (err: unknown): boolean => {
+  if (!err || typeof err !== 'object') return false;
+  const candidate = err as { code?: unknown; meta?: { code?: unknown }; cause?: { code?: unknown } };
+  return candidate.code === 'P2003'
+    || candidate.code === '23503'
+    || candidate.meta?.code === '23503'
+    || candidate.cause?.code === '23503';
+};
+
+const SINGLE_CARDINALITY_CONFLICT_MESSAGE = 'يوجد ملف نشط بالفعل لهذا الحقل ولا يمكن إنشاء ملف مكرر';
+const RESTORE_CONFLICT_MESSAGE = 'لا يمكن استعادة الملف لوجود ملف نشط آخر مرتبط بنفس الحقل';
+const PARENT_HAS_VARIANTS_MESSAGE = 'لا يمكن الحذف النهائي للملف قبل حذف جميع النسخ المشتقة المرتبطة به';
+
+const enforceEntityAuthorizer = async (
+  context: FileEntityAuthorizationContext,
+  actor: FileActorContext,
+  authorizeEntity?: FileEntityAuthorizer
+): Promise<void> => {
+  if (typeof authorizeEntity !== 'function') {
+    throw new ApiError(403, FORBIDDEN_MESSAGE);
+  }
+  const allowed = await authorizeEntity(context, actor);
+  if (!allowed) {
+    throw new ApiError(403, FORBIDDEN_MESSAGE);
+  }
+};
+
+const enforceResourceAuthorizer = async (
+  metadata: StoredFileMetadata,
+  actor: FileActorContext,
+  authorize?: FileResourceAuthorizer
+): Promise<void> => {
+  if (typeof authorize !== 'function') {
+    throw new ApiError(403, FORBIDDEN_MESSAGE);
+  }
+  const allowed = await authorize(metadata, actor);
+  if (!allowed) {
+    throw new ApiError(404, NOT_FOUND_MESSAGE);
+  }
+};
+
+export const getFileReferenceCount = async (
+  storageKey: string,
+  client: DbClient = prisma
+): Promise<FileReferenceCount> => {
+  const storedFilesCount = await client.stored_files.count({
+    where: { storage_key: storageKey },
+  });
+  const activeStoredFilesCount = await client.stored_files.count({
+    where: { storage_key: storageKey, deleted_at: null },
+  });
+
+  let legacyAttachmentsCount = 0;
+  const attachmentClient = (client as any).complaint_attachments;
+  if (attachmentClient && typeof attachmentClient.count === 'function') {
+    const bareName = path.basename(storageKey);
+    const candidates = bareName !== storageKey ? [storageKey, bareName] : [storageKey];
+    legacyAttachmentsCount = await attachmentClient.count({
+      where: { stored_file_name: { in: candidates } },
+    });
+  }
+
+  return {
+    storedFilesCount,
+    activeStoredFilesCount,
+    legacyAttachmentsCount,
+    totalCount: storedFilesCount + legacyAttachmentsCount,
+  };
+};
+
+export const isStorageKeyReferenced = async (
+  storageKey: string,
+  client: DbClient = prisma
+): Promise<boolean> => {
+  const counts = await getFileReferenceCount(storageKey, client);
+  return counts.totalCount > 0;
+};
+
+export const deletePhysicalFileIfUnreferenced = async (
+  storageKey: string,
+  client: DbClient = prisma,
+  options: StorageOptions = {},
+  backendName?: string
+): Promise<boolean> => {
+  const stillReferenced = await isStorageKeyReferenced(storageKey, client);
+  if (stillReferenced) return false;
+  const driver = getStorageDriver(backendName, options);
+  return driver.remove(storageKey);
+};
+
+const storeFileInternal = async (params: {
+  actor: FileActorContext;
+  entity: FileEntityRef;
+  file: FileUploadInput;
+  cardinality: FileCardinality;
+  organizationId: number | null;
+  actorUserId: number | null;
+  policy?: FileValidationPolicy;
+  isPublic?: boolean;
+  parentFileId?: number | null;
+  variantKind?: FileVariantKind | null;
+  backendName?: string;
+  storageOptions?: StorageOptions;
+  onBeforeCommit?: (tx: Prisma.TransactionClient, created: StoredFileMetadata) => Promise<void>;
+}): Promise<StoredFileMetadata> => {
+  const validated = validateFileInput(params.file, params.policy);
+  const driver = getStorageDriver(params.backendName, params.storageOptions);
+  const written = await driver.write(validated.buffer, validated.mimeType);
+
+  try {
+    const created = await prisma.$transaction(async (tx) => {
+      const now = new Date();
+      const row = await tx.stored_files.create({
+        data: {
+          organization_id: params.organizationId,
+          entity_type: params.entity.entityType,
+          entity_id: params.entity.entityId,
+          field_name: params.entity.fieldName,
+          cardinality: params.cardinality,
+          storage_backend: written.backendName,
+          storage_key: written.storageKey,
+          checksum: written.checksum,
+          mime_type: validated.mimeType,
+          file_size: written.fileSize,
+          original_filename: validated.originalFilename,
+          is_public: Boolean(params.isPublic),
+          parent_file_id: params.parentFileId ?? null,
+          variant_kind: params.variantKind ?? null,
+          create_date: now,
+          write_date: now,
+          create_uid: params.actorUserId,
+          write_uid: params.actorUserId,
+        },
+        select: STORED_FILE_SELECT,
+      });
+      const mapped = mapStoredFile(row);
+      if (params.onBeforeCommit) {
+        await params.onBeforeCommit(tx, mapped);
+      }
+      return mapped;
+    });
+    return created;
+  } catch (err) {
+    await driver.remove(written.storageKey).catch(() => undefined);
+    if (isUniqueConstraintError(err) && params.cardinality === 'single') {
+      throw new ApiError(409, SINGLE_CARDINALITY_CONFLICT_MESSAGE);
+    }
+    throw err;
+  }
+};
+
+export const storeFile = async (params: {
+  actor: FileActorContext;
+  entity: FileEntityRef;
+  file: FileUploadInput;
+  cardinality?: FileCardinality;
+  organizationId?: number | null;
+  policy?: FileValidationPolicy;
+  isPublic?: boolean;
+  parentFileId?: number | null;
+  variantKind?: FileVariantKind | null;
+  backendName?: string;
+  storageOptions?: StorageOptions;
+  authorizeEntity?: FileEntityAuthorizer;
+  onBeforeCommit?: (tx: Prisma.TransactionClient, created: StoredFileMetadata) => Promise<void>;
+}): Promise<StoredFileMetadata> => {
+  const { organizationId, actorUserId } = validateActorAndResolveScope(
+    params.actor,
+    params.entity,
+    params.organizationId
+  );
+
+  if (params.variantKind !== undefined && params.variantKind !== null && !VALID_VARIANT_KINDS.has(params.variantKind)) {
+    throw new ApiError(422, 'نوع النسخة المشتقة للملف غير صالح');
+  }
+
+  const cardinality = params.parentFileId
+    ? 'multiple'
+    : resolveEffectiveCardinality(params.entity, params.cardinality);
+
+  await enforceEntityAuthorizer(
+    {
+      organizationId,
+      entityType: params.entity.entityType,
+      entityId: params.entity.entityId,
+      fieldName: params.entity.fieldName,
+      isPublic: Boolean(params.isPublic),
+      action: params.parentFileId ? 'create_variant' : 'create',
+    },
+    params.actor,
+    params.authorizeEntity
+  );
+
+  return storeFileInternal({
+    actor: params.actor,
+    entity: params.entity,
+    file: params.file,
+    cardinality,
+    organizationId,
+    actorUserId,
+    policy: params.policy,
+    isPublic: params.isPublic,
+    parentFileId: params.parentFileId,
+    variantKind: params.variantKind,
+    backendName: params.backendName,
+    storageOptions: params.storageOptions,
+    onBeforeCommit: params.onBeforeCommit,
+  });
+};
+
+/**
+ * High-level reusable entry point supporting both single-file fields (e.g.
+ * organization logo, user avatar) and multi-attachment fields (e.g. complaint
+ * attachments, evidence documents, generated reports).
+ */
+export const storeEntityFile = async (params: {
+  actor: FileActorContext;
+  entity: FileEntityRef;
+  file: FileUploadInput;
+  cardinality?: FileCardinality;
+  organizationId?: number | null;
+  policy?: FileValidationPolicy;
+  isPublic?: boolean;
+  backendName?: string;
+  storageOptions?: StorageOptions;
+  authorizeEntity?: FileEntityAuthorizer;
+  authorize?: FileResourceAuthorizer;
+  onBeforeCommit?: (tx: Prisma.TransactionClient, saved: StoredFileMetadata, previous: StoredFileMetadata | null) => Promise<void>;
+}): Promise<StoredFileMetadata> => {
+  const { organizationId, actorUserId } = validateActorAndResolveScope(
+    params.actor,
+    params.entity,
+    params.organizationId
+  );
+  const cardinality = resolveEffectiveCardinality(params.entity, params.cardinality);
+
+  await enforceEntityAuthorizer(
+    {
+      organizationId,
+      entityType: params.entity.entityType,
+      entityId: params.entity.entityId,
+      fieldName: params.entity.fieldName,
+      isPublic: Boolean(params.isPublic),
+      action: 'create',
+    },
+    params.actor,
+    params.authorizeEntity
+  );
+
+  if (cardinality === 'single') {
+    const existing = await prisma.stored_files.findFirst({
+      where: {
+        organization_id: organizationId,
+        entity_type: params.entity.entityType,
+        entity_id: params.entity.entityId,
+        field_name: params.entity.fieldName,
+        deleted_at: null,
+        parent_file_id: null,
+      },
+      orderBy: [{ write_date: 'desc' }, { id: 'desc' }],
+      select: STORED_FILE_SELECT,
+    });
+    if (existing) {
+      const replaceAuthorizer: FileResourceAuthorizer = params.authorize
+        ? params.authorize
+        : (metadata, actor) =>
+            params.authorizeEntity!(
+              {
+                organizationId: metadata.organizationId,
+                entityType: metadata.entityType,
+                entityId: metadata.entityId,
+                fieldName: metadata.fieldName,
+                isPublic: metadata.isPublic,
+                action: 'replace',
+              },
+              actor
+            );
+
+      return replaceFile({
+        existingFileId: existing.id,
+        actor: params.actor,
+        file: params.file,
+        expectedEntity: params.entity,
+        policy: params.policy,
+        isPublic: params.isPublic,
+        backendName: params.backendName,
+        storageOptions: params.storageOptions,
+        authorize: replaceAuthorizer,
+        onBeforeCommit: params.onBeforeCommit,
+      });
+    }
+  }
+
+  return storeFileInternal({
+    actor: params.actor,
+    entity: params.entity,
+    file: params.file,
+    cardinality,
+    organizationId,
+    actorUserId,
+    policy: params.policy,
+    isPublic: params.isPublic,
+    backendName: params.backendName,
+    storageOptions: params.storageOptions,
+    onBeforeCommit: params.onBeforeCommit
+      ? async (tx, created) => params.onBeforeCommit!(tx, created, null)
+      : undefined,
+  });
+};
+
+export const getFileMetadata = async (
+  fileId: number,
+  actor: FileActorContext,
+  expectedEntity?: Partial<FileEntityRef>,
+  options: { includeDeleted?: boolean; authorize?: FileResourceAuthorizer } = {}
+): Promise<StoredFileMetadata> => {
+  const where = buildTenantOrPlatformWhere(fileId, actor, expectedEntity, options);
+  if (typeof options.authorize !== 'function') {
+    throw new ApiError(403, FORBIDDEN_MESSAGE);
+  }
+  const row = await prisma.stored_files.findFirst({ where, select: STORED_FILE_SELECT });
+  if (!row) throw new ApiError(404, NOT_FOUND_MESSAGE);
+  const metadata = mapStoredFile(row);
+  await enforceResourceAuthorizer(metadata, actor, options.authorize);
+  return metadata;
+};
+
+export const retrieveFile = async (
+  fileId: number,
+  actor: FileActorContext,
+  expectedEntity?: Partial<FileEntityRef>,
+  storageOptions: StorageOptions = {},
+  options: { includeDeleted?: boolean; authorize?: FileResourceAuthorizer } = {}
+): Promise<{ metadata: StoredFileMetadata; filePath: string; size: number }> => {
+  const metadata = await getFileMetadata(fileId, actor, expectedEntity, options);
+  const driver = getStorageDriver(metadata.storageBackend, storageOptions);
+  const local = await driver.resolveLocalPath(metadata.storageKey);
+  if (!local) throw new ApiError(404, NOT_FOUND_MESSAGE);
+
+  return { metadata, filePath: local.filePath, size: local.size };
+};
+
+export const listEntityFiles = async (
+  entity: FileEntityRef,
+  actor: FileActorContext,
+  options: {
+    includeDeleted?: boolean;
+    includeVariants?: boolean;
+    authorizeEntity?: FileEntityAuthorizer;
+    authorize?: FileResourceAuthorizer;
+  } = {}
+): Promise<StoredFileMetadata[]> => {
+  const { organizationId } = validateActorAndResolveScope(actor, entity);
+  await enforceEntityAuthorizer(
+    {
+      organizationId,
+      entityType: entity.entityType,
+      entityId: entity.entityId,
+      fieldName: entity.fieldName,
+      isPublic: false,
+      action: 'list',
+    },
+    actor,
+    options.authorizeEntity
+  );
+
+  const where: Prisma.stored_filesWhereInput = {
+    organization_id: organizationId,
+    entity_type: entity.entityType,
+    entity_id: entity.entityId,
+    field_name: entity.fieldName,
+  };
+  if (!options.includeDeleted) {
+    where.deleted_at = null;
+  }
+  if (!options.includeVariants) {
+    where.parent_file_id = null;
+  }
+
+  const rows = await prisma.stored_files.findMany({
+    where,
+    orderBy: [{ create_date: 'desc' }, { id: 'desc' }],
+    select: STORED_FILE_SELECT,
+  });
+  const mapped = rows.map(mapStoredFile);
+  if (!options.authorize) return mapped;
+
+  const authorized: StoredFileMetadata[] = [];
+  for (const item of mapped) {
+    if (await options.authorize(item, actor)) {
+      authorized.push(item);
+    }
+  }
+  return authorized;
+};
+
+export const retrieveEntityFile = async (
+  entity: FileEntityRef,
+  actor: FileActorContext,
+  storageOptions: StorageOptions = {},
+  options: { authorize?: FileResourceAuthorizer; requirePublic?: boolean } = {}
+): Promise<{ metadata: StoredFileMetadata; filePath: string; size: number } | null> => {
+  const { organizationId } = validateActorAndResolveScope(actor, entity);
+  if (typeof options.authorize !== 'function') {
+    throw new ApiError(403, FORBIDDEN_MESSAGE);
+  }
+  const where: Prisma.stored_filesWhereInput = {
+    organization_id: organizationId,
+    entity_type: entity.entityType,
+    entity_id: entity.entityId,
+    field_name: entity.fieldName,
+    deleted_at: null,
+    parent_file_id: null,
+    ...(options.requirePublic ? { is_public: true } : {}),
+  };
+  const row = await prisma.stored_files.findFirst({
+    where,
+    orderBy: [{ write_date: 'desc' }, { id: 'desc' }],
+    select: STORED_FILE_SELECT,
+  });
+  if (!row) return null;
+
+  const metadata = mapStoredFile(row);
+  if (!(await options.authorize(metadata, actor))) {
+    return null;
+  }
+
+  const driver = getStorageDriver(metadata.storageBackend, storageOptions);
+  const local = await driver.resolveLocalPath(metadata.storageKey);
+  if (!local) return null;
+
+  return { metadata, filePath: local.filePath, size: local.size };
+};
+
+/**
+ * Narrow public helper strictly limited to fetching an organization's branding logo.
+ * Never exposes private attachments or other entity types.
+ */
+export const getPublicOrganizationLogoFile = async (
+  organizationId: number,
+  storageOptions: StorageOptions = {}
+): Promise<{ metadata: StoredFileMetadata; filePath: string; size: number } | null> => {
+  const parsedOrgId = toPositiveInteger(organizationId);
+  if (!parsedOrgId) return null;
+
+  return retrieveEntityFile(
+    { entityType: 'organization', entityId: parsedOrgId, fieldName: 'logo' },
+    { scope: 'tenant', organizationId: parsedOrgId, userId: null, isSystem: true },
+    storageOptions,
+    {
+      requirePublic: true,
+      authorize: (metadata) => isPublicOrganizationLogoMetadata(metadata, parsedOrgId),
+    }
+  );
+};
+
+/**
+ * Stores a derived variant (e.g. `thumbnail` or `preview`) linked to an existing
+ * parent attachment inside the exact same organization and entity scope.
+ */
+export const storeFileVariant = async (params: {
+  parentFileId: number;
+  variantKind: Exclude<FileVariantKind, 'original'>;
+  actor: FileActorContext;
+  file: FileUploadInput;
+  policy?: FileValidationPolicy;
+  backendName?: string;
+  storageOptions?: StorageOptions;
+  authorize?: FileResourceAuthorizer;
+  authorizeEntity?: FileEntityAuthorizer;
+}): Promise<StoredFileMetadata> => {
+  if (params.variantKind !== 'thumbnail' && params.variantKind !== 'preview') {
+    throw new ApiError(422, 'نوع النسخة المشتقة يجب أن يكون thumbnail أو preview');
+  }
+  const parent = await getFileMetadata(params.parentFileId, params.actor, undefined, {
+    authorize: params.authorize,
+  });
+  if (params.authorizeEntity) {
+    await enforceEntityAuthorizer(
+      {
+        organizationId: parent.organizationId,
+        entityType: parent.entityType,
+        entityId: parent.entityId,
+        fieldName: parent.fieldName,
+        isPublic: parent.isPublic,
+        action: 'create_variant',
+      },
+      params.actor,
+      params.authorizeEntity
+    );
+  }
+
+  const actorUserId = params.actor.userId === null || params.actor.userId === undefined
+    ? null
+    : toPositiveInteger(params.actor.userId);
+  if (params.actor.userId !== null && params.actor.userId !== undefined && !actorUserId) {
+    throw new ApiError(401, 'معرّف المستخدم المنفّذ غير صالح');
+  }
+
+  return storeFileInternal({
+    actor: params.actor,
+    entity: {
+      entityType: parent.entityType,
+      entityId: parent.entityId,
+      fieldName: parent.fieldName,
+    },
+    file: params.file,
+    cardinality: 'multiple',
+    organizationId: parent.organizationId,
+    actorUserId,
+    policy: params.policy,
+    isPublic: parent.isPublic,
+    parentFileId: parent.id,
+    variantKind: params.variantKind,
+    backendName: params.backendName ?? parent.storageBackend,
+    storageOptions: params.storageOptions,
+  });
+};
+
+export const listFileVariants = async (
+  parentFileId: number,
+  actor: FileActorContext,
+  options: { includeDeleted?: boolean; authorize?: FileResourceAuthorizer } = {}
+): Promise<StoredFileMetadata[]> => {
+  const parent = await getFileMetadata(parentFileId, actor, undefined, options);
+  const where: Prisma.stored_filesWhereInput = {
+    organization_id: parent.organizationId,
+    parent_file_id: parent.id,
+  };
+  if (!options.includeDeleted) {
+    where.deleted_at = null;
+  }
+  const rows = await prisma.stored_files.findMany({
+    where,
+    orderBy: [{ create_date: 'asc' }, { id: 'asc' }],
+    select: STORED_FILE_SELECT,
+  });
+  const mapped = rows.map(mapStoredFile);
+  const authorized: StoredFileMetadata[] = [];
+  for (const item of mapped) {
+    if (await options.authorize!(item, actor)) {
+      authorized.push(item);
+    }
+  }
+  return authorized;
+};
+
+/**
+ * Safely updates mutable non-audit metadata fields (`originalFilename`) while
+ * strictly preserving `create_uid` and `create_date`.
+ */
+export const updateFileMetadata = async (
+  fileId: number,
+  updates: { originalFilename?: string; isPublic?: boolean },
+  actor: FileActorContext,
+  expectedEntity?: Partial<FileEntityRef>,
+  options: { authorize?: FileResourceAuthorizer } = {}
+): Promise<StoredFileMetadata> => {
+  const existing = await getFileMetadata(fileId, actor, expectedEntity, options);
+  const actorUserId = actor.userId === null || actor.userId === undefined
+    ? null
+    : toPositiveInteger(actor.userId);
+  if (actor.userId !== null && actor.userId !== undefined && !actorUserId) {
+    throw new ApiError(401, 'معرّف المستخدم المنفّذ غير صالح');
+  }
+
+  const data: Prisma.stored_filesUpdateInput = {
+    write_date: new Date(),
+    write_user: actorUserId ? { connect: { id: actorUserId } } : { disconnect: true },
+  };
+  if (updates.originalFilename !== undefined) {
+    data.original_filename = sanitizeOriginalFilename(updates.originalFilename);
+  }
+  if (updates.isPublic !== undefined) {
+    data.is_public = Boolean(updates.isPublic);
+  }
+
+  const updated = await prisma.stored_files.update({
+    where: { id: existing.id },
+    data,
+    select: STORED_FILE_SELECT,
+  });
+  return mapStoredFile(updated);
+};
+
+/**
+ * Replaces an existing file safely:
+ * 1. Verifies ownership & tenant scope (and optional resource authorizer).
+ * 2. Validates the new file and writes it to storage FIRST.
+ * 3. Updates DB metadata (preserving `create_uid` / `create_date`) and runs `onBeforeCommit`.
+ * 4. On DB failure, removes ONLY the new file; the old file stays intact.
+ * 5. After commit, deletes the old physical file ONLY if no other record references it.
+ */
+export const replaceFile = async (params: {
+  existingFileId: number;
+  actor: FileActorContext;
+  file: FileUploadInput;
+  expectedEntity?: Partial<FileEntityRef>;
+  policy?: FileValidationPolicy;
+  isPublic?: boolean;
+  backendName?: string;
+  storageOptions?: StorageOptions;
+  authorize?: FileResourceAuthorizer;
+  onBeforeCommit?: (tx: Prisma.TransactionClient, updated: StoredFileMetadata, previous: StoredFileMetadata) => Promise<void>;
+}): Promise<StoredFileMetadata> => {
+  const previous = await getFileMetadata(params.existingFileId, params.actor, params.expectedEntity, {
+    authorize: params.authorize,
+  });
+  const actorUserId = params.actor.userId === null || params.actor.userId === undefined
+    ? null
+    : toPositiveInteger(params.actor.userId);
+  if (params.actor.userId !== null && params.actor.userId !== undefined && !actorUserId) {
+    throw new ApiError(401, 'معرّف المستخدم المنفّذ غير صالح');
+  }
+
+  const validated = validateFileInput(params.file, params.policy);
+  const newDriver = getStorageDriver(params.backendName ?? previous.storageBackend, params.storageOptions);
+  const written = await newDriver.write(validated.buffer, validated.mimeType);
+
+  let updated: StoredFileMetadata;
+  try {
+    updated = await prisma.$transaction(async (tx) => {
+      const row = await tx.stored_files.update({
+        where: { id: previous.id },
+        data: {
+          storage_backend: written.backendName,
+          storage_key: written.storageKey,
+          checksum: written.checksum,
+          mime_type: validated.mimeType,
+          file_size: written.fileSize,
+          original_filename: validated.originalFilename,
+          ...(params.isPublic !== undefined ? { is_public: Boolean(params.isPublic) } : {}),
+          write_date: new Date(),
+          write_uid: actorUserId,
+        },
+        select: STORED_FILE_SELECT,
+      });
+      const mapped = mapStoredFile(row);
+      if (params.onBeforeCommit) {
+        await params.onBeforeCommit(tx, mapped, previous);
+      }
+      return mapped;
+    });
+  } catch (err) {
+    await newDriver.remove(written.storageKey).catch(() => undefined);
+    throw err;
+  }
+
+  if (previous.storageKey !== updated.storageKey || previous.storageBackend !== updated.storageBackend) {
+    await deletePhysicalFileIfUnreferenced(
+      previous.storageKey,
+      prisma,
+      params.storageOptions,
+      previous.storageBackend
+    );
+  }
+
+  return updated;
+};
+
+/**
+ * Logically deletes a file (`deleted_at`, `deleted_uid`) while preserving the
+ * metadata record and physical payload for auditability and safe recovery.
+ */
+export const softDeleteFile = async (params: {
+  fileId: number;
+  actor: FileActorContext;
+  expectedEntity?: Partial<FileEntityRef>;
+  authorize?: FileResourceAuthorizer;
+  onBeforeCommit?: (tx: Prisma.TransactionClient, deleted: StoredFileMetadata) => Promise<void>;
+}): Promise<StoredFileMetadata> => {
+  const existing = await getFileMetadata(params.fileId, params.actor, params.expectedEntity, {
+    authorize: params.authorize,
+  });
+  const actorUserId = params.actor.userId === null || params.actor.userId === undefined
+    ? null
+    : toPositiveInteger(params.actor.userId);
+  if (params.actor.userId !== null && params.actor.userId !== undefined && !actorUserId) {
+    throw new ApiError(401, 'معرّف المستخدم المنفّذ غير صالح');
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const now = new Date();
+    const row = await tx.stored_files.update({
+      where: { id: existing.id },
+      data: {
+        deleted_at: now,
+        deleted_uid: actorUserId,
+        write_date: now,
+        write_uid: actorUserId,
+      },
+      select: STORED_FILE_SELECT,
+    });
+    const mapped = mapStoredFile(row);
+    if (params.onBeforeCommit) {
+      await params.onBeforeCommit(tx, mapped);
+    }
+    return mapped;
+  });
+};
+
+export const restoreFile = async (params: {
+  fileId: number;
+  actor: FileActorContext;
+  expectedEntity?: Partial<FileEntityRef>;
+  authorize?: FileResourceAuthorizer;
+}): Promise<StoredFileMetadata> => {
+  const existing = await getFileMetadata(params.fileId, params.actor, params.expectedEntity, {
+    includeDeleted: true,
+    authorize: params.authorize,
+  });
+  if (!existing.deletedAt) return existing;
+
+  const actorUserId = params.actor.userId === null || params.actor.userId === undefined
+    ? null
+    : toPositiveInteger(params.actor.userId);
+  if (params.actor.userId !== null && params.actor.userId !== undefined && !actorUserId) {
+    throw new ApiError(401, 'معرّف المستخدم المنفّذ غير صالح');
+  }
+
+  try {
+    const row = await prisma.$transaction(async (tx) => {
+      if ((existing.cardinality === 'single' || isOrganizationLogoEntity(existing)) && existing.parentFileId === null) {
+        const conflictingActive = await tx.stored_files.findFirst({
+          where: {
+            organization_id: existing.organizationId,
+            entity_type: existing.entityType,
+            entity_id: existing.entityId,
+            field_name: existing.fieldName,
+            deleted_at: null,
+            parent_file_id: null,
+            id: { not: existing.id },
+          },
+          select: { id: true },
+        });
+        if (conflictingActive) {
+          throw new ApiError(409, RESTORE_CONFLICT_MESSAGE);
+        }
+      }
+
+      return tx.stored_files.update({
+        where: { id: existing.id },
+        data: {
+          deleted_at: null,
+          deleted_uid: null,
+          write_date: new Date(),
+          write_uid: actorUserId,
+        },
+        select: STORED_FILE_SELECT,
+      });
+    });
+    return mapStoredFile(row);
+  } catch (err) {
+    if (isUniqueConstraintError(err)) {
+      throw new ApiError(409, RESTORE_CONFLICT_MESSAGE);
+    }
+    throw err;
+  }
+};
+
+/**
+ * Deletes a file metadata row inside a transaction and unlinks the physical file
+ * after commit ONLY if no remaining record references its `storage_key`.
+ * Refuses to delete a parent file while derived variants still reference it so
+ * variants can never be orphaned or promoted into independent root files.
+ */
+export const deleteFile = async (params: {
+  fileId: number;
+  actor: FileActorContext;
+  expectedEntity?: Partial<FileEntityRef>;
+  includeDeleted?: boolean;
+  storageOptions?: StorageOptions;
+  authorize?: FileResourceAuthorizer;
+  onBeforeCommit?: (tx: Prisma.TransactionClient, deleted: StoredFileMetadata) => Promise<void>;
+}): Promise<StoredFileMetadata> => {
+  const existing = await getFileMetadata(params.fileId, params.actor, params.expectedEntity, {
+    includeDeleted: params.includeDeleted,
+    authorize: params.authorize,
+  });
+
+  try {
+    await prisma.$transaction(async (tx) => {
+      const variantCount = await tx.stored_files.count({
+        where: { parent_file_id: existing.id },
+      });
+      if (variantCount > 0) {
+        throw new ApiError(409, PARENT_HAS_VARIANTS_MESSAGE);
+      }
+      if (params.onBeforeCommit) {
+        await params.onBeforeCommit(tx, existing);
+      }
+      await tx.stored_files.delete({ where: { id: existing.id } });
+    });
+  } catch (err) {
+    if (isForeignKeyConstraintError(err)) {
+      throw new ApiError(409, PARENT_HAS_VARIANTS_MESSAGE);
+    }
+    throw err;
+  }
+
+  await deletePhysicalFileIfUnreferenced(
+    existing.storageKey,
+    prisma,
+    params.storageOptions,
+    existing.storageBackend
+  );
+  return existing;
+};
+
+/**
+ * Permanently purges a logically deleted file (and refuses to purge active files).
+ * Physical cleanup still checks reference counts first.
+ */
+export const purgeDeletedFile = async (params: {
+  fileId: number;
+  actor: FileActorContext;
+  expectedEntity?: Partial<FileEntityRef>;
+  storageOptions?: StorageOptions;
+  authorize?: FileResourceAuthorizer;
+}): Promise<StoredFileMetadata> => {
+  const existing = await getFileMetadata(params.fileId, params.actor, params.expectedEntity, {
+    includeDeleted: true,
+    authorize: params.authorize,
+  });
+  if (!existing.deletedAt) {
+    throw new ApiError(409, 'لا يمكن الحذف النهائي لملف نشط؛ يجب حذفه منطقياً أولاً');
+  }
+  return deleteFile({
+    ...params,
+    includeDeleted: true,
+  });
+};

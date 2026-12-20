@@ -159,9 +159,9 @@ describe('M27 forward-migration validation pipeline (unit contracts)', () => {
     const toHead = selectForwardMigrationsAfterCutoff(allDirs, HISTORICAL_M27_CUTOFF);
     expect(toHead.baselineMigrations).toHaveLength(27);
     expect(toHead.baselineMigrations[26]).toBe(HISTORICAL_M27_CUTOFF);
-    expect(toHead.forwardMigrations).toHaveLength(14);
+    expect(toHead.forwardMigrations).toHaveLength(15);
     expect(toHead.forwardMigrations[0]).toBe('20261125100000_add_tenant_permission_overrides_and_sessions');
-    expect(toHead.forwardMigrations[13]).toBe('20261214100000_platform_governance_foundation');
+    expect(toHead.forwardMigrations[14]).toBe('20261219100000_add_centralized_stored_files');
     expect(toHead.targetMigrations).toEqual([...toHead.baselineMigrations, ...toHead.forwardMigrations]);
 
     const { TEMPLATE_HISTORICAL_M27_EXTRA_CATALOG_PERMISSIONS } = require('../prisma/templateCatalogSpec.ts');
@@ -399,11 +399,11 @@ describe('M27 forward-migration validation pipeline (unit contracts)', () => {
     expect(result.cloneDatabaseName).toBe(cloneDb);
     expect(result.templateDatabaseName).toBe(m27Manifest.templateDatabaseName);
     expect(result.baselineMigrationCount).toBe(27);
-    expect(result.appliedForwardMigrations).toHaveLength(14);
-    expect(result.totalMigrationCount).toBe(41);
-    expect(result.activeTableCount).toBe(38);
-    expect(result.rlsTableCount).toBe(24);
-    expect(result.rlsPolicyCount).toBe(88);
+    expect(result.appliedForwardMigrations).toHaveLength(15);
+    expect(result.totalMigrationCount).toBe(42);
+    expect(result.activeTableCount).toBe(39);
+    expect(result.rlsTableCount).toBe(25);
+    expect(result.rlsPolicyCount).toBe(92);
     expect(stageMigrationsCaptured).toEqual(allMigrations);
     expect(fs.existsSync(stageDirCaptured)).toBe(false);
     expect(executedProvisionerSql.some((s) => s.includes('GRANT CONNECT, TEMPORARY') && s.includes('cfms_schema_owner'))).toBe(true);

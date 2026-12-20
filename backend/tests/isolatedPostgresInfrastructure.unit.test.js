@@ -216,12 +216,12 @@ describe('isolated PostgreSQL test infrastructure unit contracts', () => {
       const inventory = deriveSchemaAndRlsInventory(backendRoot);
       const manifest = computeTemplateManifest({ backendRoot });
 
-      // Reconciles 38 active models (35 baseline + 3 Phase 3A email outbox) + 4 @@ignore models; 24 RLS tables + 14 Group E non-RLS; 88 policies.
-      expect(inventory.activeTables).toHaveLength(38);
+      // Reconciles 39 active models (35 baseline + 3 Phase 3A email outbox + 1 stored_files) + 4 @@ignore models; 25 RLS tables + 14 Group E non-RLS; 92 policies.
+      expect(inventory.activeTables).toHaveLength(39);
       expect(inventory.ignoredModels).toHaveLength(4);
-      expect(inventory.rlsTables).toHaveLength(24);
+      expect(inventory.rlsTables).toHaveLength(25);
       expect(inventory.nonRlsActiveTables).toHaveLength(14);
-      expect(inventory.policies).toHaveLength(88);
+      expect(inventory.policies).toHaveLength(92);
       expect(manifest.templateDatabaseName).toMatch(/^cfms_test_template_[a-f0-9]{16}$/);
       expect(computeTemplateManifest({ backendRoot }).templateTag).toBe(manifest.templateTag);
     });
@@ -781,7 +781,7 @@ describe('isolated PostgreSQL test infrastructure unit contracts', () => {
       expect(ownerQueryClients[0].$queryRaw).toHaveBeenCalledTimes(1);
       expect(ownerQueryClients[0].$disconnect).toHaveBeenCalledTimes(1);
 
-      expect(harness.runSqlFile).toHaveBeenCalledTimes(9);
+      expect(harness.runSqlFile).toHaveBeenCalledTimes(10);
       expect(harness.runSqlFile.mock.calls.map((call) => path.basename(call[0].filePath))).toEqual([
         'baseline-runtime-grants.sql',
         'post-20261125100000-runtime-grants.sql',
@@ -792,6 +792,7 @@ describe('isolated PostgreSQL test infrastructure unit contracts', () => {
         'post-20261207160000-email-pii-retention-grants.sql',
         'post-20261207180000-email-org-offboarding-grants.sql',
         'post-20261214100000-governance-grants.sql',
+        'post-20261219100000-stored-files-grants.sql',
       ]);
       expect(harness.runSqlFile.mock.calls.map((call) => path.basename(call[0].filePath))).not.toContain(
         'post-rbac-rls-01-verification.sql'

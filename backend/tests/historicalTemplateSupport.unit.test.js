@@ -47,7 +47,7 @@ describe('historical PostgreSQL template support (Migration 27 baseline)', () =>
     const fullInventory = deriveSchemaAndRlsInventory(BACKEND_ROOT);
     const fullManifest = computeTemplateManifest({ backendRoot: BACKEND_ROOT });
 
-    expect(fullInventory.migrations).toHaveLength(41);
+    expect(fullInventory.migrations).toHaveLength(42);
     expect(fullInventory.migrations[26]).toBe(HISTORICAL_M27_CUTOFF);
     expect(fullInventory.grantFiles).toEqual([
       'baseline-runtime-grants.sql',
@@ -58,6 +58,7 @@ describe('historical PostgreSQL template support (Migration 27 baseline)', () =>
       'post-20261207160000-email-pii-retention-grants.sql',
       'post-20261207180000-email-org-offboarding-grants.sql',
       'post-20261214100000-governance-grants.sql',
+      'post-20261219100000-stored-files-grants.sql',
       'post-rbac-audit-01-runtime-grants.sql',
       'post-rbac-rls-01-verification.sql',
     ]);
@@ -75,7 +76,7 @@ describe('historical PostgreSQL template support (Migration 27 baseline)', () =>
     expect(fullManifest.untilMigration).toBeUndefined();
     expect(fullManifest.historicalSchemaCommit).toBeUndefined();
     expect(fullManifest.grantFiles).toBeUndefined();
-    expect(fullManifest.migrationNames).toHaveLength(41);
+    expect(fullManifest.migrationNames).toHaveLength(42);
     expect(fullManifest.templateDatabaseName).toMatch(/^cfms_test_template_[0-9a-f]{16}$/);
 
     const fullHeadGrantList = [
@@ -90,6 +91,7 @@ describe('historical PostgreSQL template support (Migration 27 baseline)', () =>
       'post-20261207160000-email-pii-retention-grants.sql',
       'post-20261207180000-email-org-offboarding-grants.sql',
       'post-20261214100000-governance-grants.sql',
+      'post-20261219100000-stored-files-grants.sql',
     ];
     expect(selectGrantFilesForMigrations(fullHeadGrantList, fullInventory.migrations)).toEqual([
       'baseline-runtime-grants.sql',
@@ -101,6 +103,7 @@ describe('historical PostgreSQL template support (Migration 27 baseline)', () =>
       'post-20261207160000-email-pii-retention-grants.sql',
       'post-20261207180000-email-org-offboarding-grants.sql',
       'post-20261214100000-governance-grants.sql',
+      'post-20261219100000-stored-files-grants.sql',
     ]);
   });
 

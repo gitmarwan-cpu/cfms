@@ -30,6 +30,7 @@ export const GRANT_SCRIPT_MIN_MIGRATION: Readonly<Record<string, string>> = Obje
   'post-20261207160000-email-pii-retention-grants.sql': '20261207160000_email_pii_retention_and_purge',
   'post-20261207180000-email-org-offboarding-grants.sql': '20261207180000_email_org_offboarding_lifecycle',
   'post-20261214100000-governance-grants.sql': '20261214100000_platform_governance_foundation',
+  'post-20261219100000-stored-files-grants.sql': '20261219100000_add_centralized_stored_files',
 });
 
 export type DerivedPolicyEntry = {

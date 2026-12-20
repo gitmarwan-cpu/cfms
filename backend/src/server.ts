@@ -3,20 +3,22 @@ import prisma from './prisma/client';
 import { verifyAuditLogDatabaseRole, verifyRuntimeDatabaseRole } from './prisma/runtimeRoleVerification';
 import { startSlaEvaluationWorker, stopSlaEvaluationWorker } from './workers/slaWorker';
 import { getValidatedJwtSecret } from './middlewares/auth';
+import { validateStorageConfiguration } from './services/fileStorageService';
 
 const PORT = process.env.PORT || 4000;
 
-const validateProductionConfiguration = (): void => {
+const validateProductionConfiguration = async (): Promise<void> => {
   getValidatedJwtSecret();
   if (process.env.NODE_ENV !== 'production') return;
   if (!process.env.CORS_ORIGIN) {
     throw new Error('CORS_ORIGIN is required in production');
   }
+  await validateStorageConfiguration();
 };
 
 const start = async (): Promise<void> => {
   try {
-    validateProductionConfiguration();
+    await validateProductionConfiguration();
     await prisma.$connect();
     if (process.env.NODE_ENV !== 'test') {
       await verifyRuntimeDatabaseRole(prisma);

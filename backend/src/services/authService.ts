@@ -422,6 +422,7 @@ export interface MembershipOrganization {
   name: string;
   shortName: string | null;
   slug: string;
+  logoUrl: string | null;
   isPrimary: boolean;
 }
 
@@ -446,7 +447,7 @@ export const getMyOrganizations = async (userId: number): Promise<MembershipOrga
     },
     select: {
       is_primary: true,
-      organizations: { select: { id: true, legal_name: true, short_name: true, slug: true } },
+      organizations: { select: { id: true, legal_name: true, short_name: true, slug: true, logo_url: true } },
     },
     orderBy: [{ is_primary: 'desc' }, { organization_id: 'asc' }],
   });
@@ -456,6 +457,7 @@ export const getMyOrganizations = async (userId: number): Promise<MembershipOrga
     name: membership.organizations.legal_name,
     shortName: membership.organizations.short_name,
     slug: membership.organizations.slug,
+    logoUrl: membership.organizations.logo_url ?? null,
     isPrimary: membership.is_primary,
   }));
 };

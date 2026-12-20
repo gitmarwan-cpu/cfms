@@ -176,3 +176,22 @@ export const resolveAuthenticatedTenant = async (
     next(error);
   }
 };
+
+/**
+ * Re-establishes the already-verified tenant RLS context in AsyncLocalStorage
+ * after stream-parsing middleware (e.g. Multer) breaks async context propagation.
+ * Uses only server-verified `req.organizationId` set by `resolveAuthenticatedTenant`
+ * or `resolvePublicTenant`; never reads client headers, params, or body.
+ */
+export const rebindVerifiedTenantRlsContext = (
+  req: any,
+  _res: any,
+  next: (error?: unknown) => void
+): void => {
+  const organizationId = toPositiveInteger(req.organizationId);
+  if (!organizationId) {
+    next(new ApiError(500, 'خطأ داخلي: لم يتم تحديد سياق المؤسسة قبل تنفيذ العملية'));
+    return;
+  }
+  runWithRlsContext({ mode: 'tenant', organizationId }, () => next());
+};

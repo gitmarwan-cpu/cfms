@@ -10,6 +10,13 @@ import {
 } from './slaEscalationPolicy';
 import { hasNodePermission, type ComplaintActorScope } from './complaintService';
 import { DEFAULT_WHATSAPP_CONFIG } from './whatsappService';
+import {
+  FILE_ENTITY_PRESETS,
+  getPublicOrganizationLogoFile,
+  softDeleteFile,
+  storeEntityFile,
+  type StoredFileMetadata,
+} from './fileStorageService';
 
 export type OrganizationId = string | number;
 
@@ -140,6 +147,18 @@ type OrganizationWithGovernorate = Prisma.organizationsGetPayload<{
 
 const ORGANIZATION_NOT_FOUND = 'المؤسسة غير موجودة';
 const MASKED_SECRET = '********';
+const INTERNAL_LOGO_PATH_PATTERN = /^\/api\/public\/([a-z0-9]+(?:-[a-z0-9]+)*)\/organization\/logo(?:\?v=[a-zA-Z0-9_-]+)?$/;
+
+const buildManagedOrganizationLogoUrl = (slug: string, checksum: string): string =>
+  `/api/public/${slug}/organization/logo?v=${checksum.slice(0, 12)}`;
+
+const validateLogoUrlForOrganization = (logoUrl: unknown, orgSlug: string): void => {
+  if (typeof logoUrl !== 'string' || !logoUrl.startsWith('/')) return;
+  const match = logoUrl.match(INTERNAL_LOGO_PATH_PATTERN);
+  if (!match || match[1] !== orgSlug) {
+    throw new ApiError(422, 'رابط الشعار الداخلي لا ينتمي إلى هذه المؤسسة');
+  }
+};
 
 const isRecord = (value: unknown): value is Record<string, any> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -336,6 +355,9 @@ export const updateOrganization = async (
         throw new ApiError(409, 'معرّف المؤسسة (slug) مستخدم مسبقاً');
       }
       data.slug = slug;
+      if (typeof organization.logo_url === 'string' && organization.logo_url.startsWith(`/api/public/${organization.slug}/organization/logo`)) {
+        data.logo_url = organization.logo_url.replace(`/api/public/${organization.slug}/organization/logo`, `/api/public/${slug}/organization/logo`);
+      }
     }
   }
   const fields = {
@@ -422,6 +444,9 @@ export const updateOrganization = async (
           };
         }
         data[databaseField] = mergeNotificationSettings(organization.notification_settings, newSettings);
+      } else if (databaseField === 'logo_url') {
+        validateLogoUrlForOrganization(value, (data.slug as string | undefined) || organization.slug);
+        data[databaseField] = value;
       } else {
         data[databaseField] = value;
       }
@@ -1256,4 +1281,213 @@ export const getTenantDashboardSummary = async (
         }))
       : null,
   };
+};
+
+export interface OrganizationLogoFileResponse {
+  logoUrl: string;
+  file: {
+    id: number;
+    originalFilename: string;
+    mimeType: string;
+    fileSize: number;
+    checksum: string;
+    createDate: Date;
+    writeDate: Date;
+    createUid: number | null;
+    writeUid: number | null;
+  };
+}
+
+const mapLogoFileResponse = (meta: StoredFileMetadata, logoUrl: string): OrganizationLogoFileResponse => ({
+  logoUrl,
+  file: {
+    id: meta.id,
+    originalFilename: meta.originalFilename,
+    mimeType: meta.mimeType,
+    fileSize: meta.fileSize,
+    checksum: meta.checksum,
+    createDate: meta.createDate,
+    writeDate: meta.writeDate,
+    createUid: meta.createUid,
+    writeUid: meta.writeUid,
+  },
+});
+
+export const getOrganizationLogoFile = async (organizationId: OrganizationId) => {
+  const parsedOrganizationId = toSafeInteger(organizationId);
+  if (!parsedOrganizationId) throw new ApiError(404, ORGANIZATION_NOT_FOUND);
+  return getPublicOrganizationLogoFile(parsedOrganizationId);
+};
+
+export const uploadOrganizationLogo = async (
+  organizationId: OrganizationId,
+  file: { buffer: Buffer; originalname: string; mimetype?: string } | undefined,
+  authUserId: number
+): Promise<OrganizationLogoFileResponse> => {
+  const parsedOrganizationId = toSafeInteger(organizationId);
+  if (!parsedOrganizationId) throw new ApiError(403, 'معرّف المؤسسة غير صالح');
+  if (!file || !Buffer.isBuffer(file.buffer)) {
+    throw new ApiError(400, 'يجب إرفاق ملف صورة للشعار');
+  }
+
+  const organization = await prisma.organizations.findUnique({
+    where: { id: parsedOrganizationId },
+    select: { id: true, slug: true, logo_url: true },
+  });
+  if (!organization) throw new ApiError(404, ORGANIZATION_NOT_FOUND);
+
+  const preset = FILE_ENTITY_PRESETS.organization_logo;
+  let savedLogoUrl = '';
+  let wasReplaced = false;
+
+  const isAuthorizedOrgLogoEntity = (
+    entity: { organizationId: number | null; entityType: string; entityId: number | null; fieldName: string },
+    actor: { scope: string; organizationId?: number; userId: number | null }
+  ): boolean =>
+    actor.scope === 'tenant'
+    && actor.organizationId === parsedOrganizationId
+    && actor.userId === authUserId
+    && entity.organizationId === parsedOrganizationId
+    && entity.entityType === preset.entityType
+    && entity.entityId === parsedOrganizationId
+    && entity.fieldName === preset.fieldName;
+
+  const savedMeta = await storeEntityFile({
+    actor: {
+      scope: 'tenant',
+      organizationId: parsedOrganizationId,
+      userId: authUserId,
+    },
+    entity: {
+      entityType: preset.entityType,
+      entityId: parsedOrganizationId,
+      fieldName: preset.fieldName,
+    },
+    cardinality: preset.cardinality,
+    isPublic: preset.isPublicDefault,
+    organizationId: parsedOrganizationId,
+    authorizeEntity: isAuthorizedOrgLogoEntity,
+    authorize: isAuthorizedOrgLogoEntity,
+    policy: {
+      allowedMimeTypes: preset.allowedMimeTypes,
+      maxSizeBytes: preset.maxSizeBytes,
+    },
+    file: {
+      buffer: file.buffer,
+      originalFilename: file.originalname,
+      declaredMimeType: file.mimetype,
+    },
+    onBeforeCommit: async (tx, saved, previous) => {
+      wasReplaced = previous !== null;
+      savedLogoUrl = buildManagedOrganizationLogoUrl(organization.slug, saved.checksum);
+      await tx.organizations.update({
+        where: { id: parsedOrganizationId },
+        data: {
+          logo_url: savedLogoUrl,
+          write_date: new Date(),
+          write_uid: authUserId,
+        },
+      });
+    },
+  });
+
+  await recordAuditEvent(prisma, {
+    organizationId: parsedOrganizationId,
+    actorUserId: authUserId,
+    action: 'organization.updated',
+    entityType: 'organization',
+    entityId: parsedOrganizationId,
+    metadata: {
+      fields: ['logoUrl'],
+      operation: wasReplaced ? 'logo_replaced' : 'logo_uploaded',
+      fileId: savedMeta.id,
+    },
+  });
+
+  return mapLogoFileResponse(savedMeta, savedLogoUrl);
+};
+
+export const deleteOrganizationLogo = async (
+  organizationId: OrganizationId,
+  authUserId: number
+): Promise<{ logoUrl: null }> => {
+  const parsedOrganizationId = toSafeInteger(organizationId);
+  if (!parsedOrganizationId) throw new ApiError(403, 'معرّف المؤسسة غير صالح');
+
+  const organization = await prisma.organizations.findUnique({
+    where: { id: parsedOrganizationId },
+    select: { id: true, logo_url: true },
+  });
+  if (!organization) throw new ApiError(404, ORGANIZATION_NOT_FOUND);
+
+  const existingLogo = await prisma.stored_files.findFirst({
+    where: {
+      organization_id: parsedOrganizationId,
+      entity_type: FILE_ENTITY_PRESETS.organization_logo.entityType,
+      entity_id: parsedOrganizationId,
+      field_name: FILE_ENTITY_PRESETS.organization_logo.fieldName,
+      deleted_at: null,
+      parent_file_id: null,
+    },
+    orderBy: [{ write_date: 'desc' }, { id: 'desc' }],
+    select: { id: true },
+  });
+
+  if (existingLogo) {
+    await softDeleteFile({
+      fileId: existingLogo.id,
+      actor: {
+        scope: 'tenant',
+        organizationId: parsedOrganizationId,
+        userId: authUserId,
+      },
+      expectedEntity: {
+        entityType: 'organization',
+        entityId: parsedOrganizationId,
+        fieldName: 'logo',
+      },
+      authorize: (metadata, actor) =>
+        actor.scope === 'tenant'
+        && actor.organizationId === parsedOrganizationId
+        && actor.userId === authUserId
+        && metadata.organizationId === parsedOrganizationId
+        && metadata.entityType === 'organization'
+        && metadata.entityId === parsedOrganizationId
+        && metadata.fieldName === 'logo',
+      onBeforeCommit: async (tx) => {
+        await tx.organizations.update({
+          where: { id: parsedOrganizationId },
+          data: {
+            logo_url: null,
+            write_date: new Date(),
+            write_uid: authUserId,
+          },
+        });
+      },
+    });
+  } else if (organization.logo_url !== null) {
+    await prisma.organizations.update({
+      where: { id: parsedOrganizationId },
+      data: {
+        logo_url: null,
+        write_date: new Date(),
+        write_uid: authUserId,
+      },
+    });
+  }
+
+  await recordAuditEvent(prisma, {
+    organizationId: parsedOrganizationId,
+    actorUserId: authUserId,
+    action: 'organization.updated',
+    entityType: 'organization',
+    entityId: parsedOrganizationId,
+    metadata: {
+      fields: ['logoUrl'],
+      operation: 'logo_deleted',
+      ...(existingLogo ? { fileId: existingLogo.id } : {}),
+    },
+  });
+
+  return { logoUrl: null };
 };

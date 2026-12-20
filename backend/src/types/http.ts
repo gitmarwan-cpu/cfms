@@ -29,6 +29,7 @@ export interface AppRequest {
   ip?: string;
   socket?: { remoteAddress?: string | undefined };
   app?: { get(setting: string): unknown };
+  file?: any;
   files?: any;
   user?: AppUser;
   sessionId?: string;

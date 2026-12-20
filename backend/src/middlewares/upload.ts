@@ -4,19 +4,20 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 const fsPromises = fs.promises;
 import ApiError from '../utils/ApiError';
+import {
+  ALLOWED_ATTACHMENT_MIME_TYPES,
+  ALLOWED_IMAGE_MIME_TYPES,
+  DEFAULT_MAX_ATTACHMENT_SIZE_BYTES,
+  DEFAULT_MAX_LOGO_SIZE_BYTES,
+  MIME_TO_EXTENSION,
+  ensureStorageDirectoriesSync,
+  hasValidFileSignature,
+  resolveStoragePath,
+} from '../utils/fileStorageCore';
 
-const ALLOWED_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
-const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_MIME_TYPES: readonly string[] = ALLOWED_ATTACHMENT_MIME_TYPES;
+const MAX_FILE_SIZE_BYTES = DEFAULT_MAX_ATTACHMENT_SIZE_BYTES;
 const MAX_FILES = 3;
-const MIME_TO_EXTENSION: Record<string, string> = {
-  'image/jpeg': '.jpg',
-  'image/png': '.png',
-  'image/webp': '.webp',
-  'application/pdf': '.pdf',
-};
-
-const uploadDirectory = process.env.CFMS_UPLOAD_DIR || path.join(process.cwd(), 'uploads');
-fs.mkdirSync(uploadDirectory, { recursive: true });
 
 const TRACKED_UPLOAD_NAMES = Symbol('cfmsTrackedUploadNames');
 const CLEANED_UPLOAD_NAMES = Symbol('cfmsCleanedUploadNames');
@@ -79,20 +80,20 @@ export const cleanupUploadedFilesOnError = (
 };
 
 export const resolveStoredUploadPath = (storedFileName: string): string | null => {
-  if (!storedFileName || storedFileName.includes('\0') || path.basename(storedFileName) !== storedFileName) {
+  if (!storedFileName || storedFileName.includes('\0')) {
     return null;
   }
-
-  const uploadRoot = path.resolve(uploadDirectory);
-  const resolvedPath = path.resolve(uploadRoot, storedFileName);
-  const relativePath = path.relative(uploadRoot, resolvedPath);
-  if (!relativePath || relativePath.startsWith('..') || path.isAbsolute(relativePath)) return null;
-  return resolvedPath;
+  return resolveStoragePath(storedFileName);
 };
 
 const storage = multer.diskStorage({
   destination: (req: any, file: any, cb: (error: Error | null, destination: string) => void) => {
-    cb(null, uploadDirectory);
+    try {
+      const uploadDirectory = ensureStorageDirectoriesSync();
+      cb(null, uploadDirectory);
+    } catch (err) {
+      cb(err instanceof Error ? err : new Error(String(err)), '');
+    }
   },
   filename: (req: any, file: { mimetype: string }, cb: (error: Error | null, filename: string) => void) => {
     const uniqueSuffix = crypto.randomBytes(16).toString('hex');
@@ -110,15 +111,6 @@ const fileFilter = (req: any, file: { mimetype: string }, cb: (error: Error | nu
   cb(null, true);
 };
 
-const hasValidFileSignature = async (file: { path: string; mimetype: string }): Promise<boolean> => {
-  const header = await fsPromises.readFile(file.path, { encoding: null, flag: 'r' });
-  if (file.mimetype === 'image/jpeg') return header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff;
-  if (file.mimetype === 'image/png') return header.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-  if (file.mimetype === 'image/webp') return header.subarray(0, 4).toString('ascii') === 'RIFF' && header.subarray(8, 12).toString('ascii') === 'WEBP';
-  if (file.mimetype === 'application/pdf') return header.subarray(0, 5).toString('ascii') === '%PDF-';
-  return false;
-};
-
 export const validateUploadedFileSignatures = async (req: any, res: any, next: (error?: unknown) => void): Promise<void> => {
   const files = Array.isArray(req.files) ? req.files : [];
   try {
@@ -134,6 +126,17 @@ export const validateUploadedFileSignatures = async (req: any, res: any, next: (
     next(new ApiError(422, 'تعذر التحقق من محتوى الملفات المرفوعة'));
   }
 };
+
+export const organizationLogoUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: DEFAULT_MAX_LOGO_SIZE_BYTES, files: 1 },
+  fileFilter: (_req, file, cb) => {
+    if (file.mimetype === 'image/svg+xml' || !ALLOWED_IMAGE_MIME_TYPES.includes(file.mimetype as any)) {
+      return cb(new ApiError(422, 'نوع شعار المؤسسة غير مدعوم. الأنواع المسموحة: JPEG, PNG, WEBP فقط'));
+    }
+    cb(null, true);
+  },
+});
 
 const upload = multer({ storage, fileFilter, limits: { fileSize: MAX_FILE_SIZE_BYTES, files: MAX_FILES } });
 

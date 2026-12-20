@@ -53,10 +53,22 @@ const validateWhatsAppSettings = (value: unknown): true => {
   return true;
 };
 
+const INTERNAL_LOGO_PATH_PATTERN = /^\/api\/public\/[a-z0-9]+(?:-[a-z0-9]+)*\/organization\/logo(?:\?v=[a-zA-Z0-9_-]+)?$/;
+
+const isValidLogoUrl = (value: string): boolean => {
+  if (INTERNAL_LOGO_PATH_PATTERN.test(value)) return true;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
+
 const updateOrganizationValidation = [
   body('legalName').optional().trim().isLength({ min: 2, max: 200 }),
   body('shortName').optional({ checkFalsy: true }).isLength({ max: 80 }),
-  body('logoUrl').optional({ checkFalsy: true }).isURL().withMessage('رابط الشعار غير صالح'),
+  body('logoUrl').optional({ checkFalsy: true }).isString().custom(isValidLogoUrl).withMessage('رابط الشعار غير صالح'),
   body('faviconUrl').optional({ checkFalsy: true }).isURL().withMessage('رابط الأيقونة غير صالح'),
   body('email').optional({ checkFalsy: true }).isEmail(),
   body('website').optional({ checkFalsy: true }).isURL(),

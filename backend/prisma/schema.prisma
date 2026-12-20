@@ -589,6 +589,7 @@ model organizations {
   email_suppressions                  email_suppressions[]
   complaint_feedback                  complaint_feedback[]
   complaint_communication_outcomes    complaint_communication_outcomes[]
+  stored_files                        stored_files[]
 
   @@index([country_id], map: "organizations_country_id")
   @@index([parent_id], map: "organizations_parent_id")
@@ -864,6 +865,9 @@ model users {
   complainants_written                             complainants[]                @relation("complainants_write_uidTousers")
   complaint_attachments_created                    complaint_attachments[]       @relation("complaint_attachments_create_uidTousers")
   complaint_attachments_written                    complaint_attachments[]       @relation("complaint_attachments_write_uidTousers")
+  stored_files_created                             stored_files[]                @relation("stored_files_create_uidTousers")
+  stored_files_written                             stored_files[]                @relation("stored_files_write_uidTousers")
+  stored_files_deleted                             stored_files[]                @relation("stored_files_deleted_uidTousers")
   complaints_created                               complaints[]                  @relation("complaints_create_uidTousers")
   complaints_written                               complaints[]                  @relation("complaints_write_uidTousers")
   countries_created                                countries[]                   @relation("countries_create_uidTousers")
@@ -1208,4 +1212,52 @@ model impersonation_sessions {
 
   @@index([actor_user_id, ended_at, expires_at], map: "impersonation_sessions_actor_active")
   @@index([organization_id, started_at], map: "impersonation_sessions_org")
+}
+
+/// Centralized platform-wide attachment metadata (Odoo `ir.attachment` pattern).
+/// Binary contents live outside PostgreSQL via the configured `StorageDriver`
+/// (currently `local` under `CFMS_STORAGE_ROOT`; portable to future S3-compatible backends).
+/// `organization_id` is nullable strictly for approved platform-level entities
+/// (`platform`, `platform_setting`, `platform_branding`).
+/// Supports single/multiple attachments per entity, logical deletion (`deleted_at`),
+/// derived variants (`parent_file_id`, `variant_kind` for thumbnails/previews),
+/// and reference tracking on `storage_key`.
+/// Intentional raw-SQL-only objects: CHECK constraints, partial unique index for
+/// active single-cardinality root files, audit preservation trigger, and Row-Level
+/// Security policies managed by forward migration.
+model stored_files {
+  id                Int            @id @default(autoincrement())
+  organization_id   Int?
+  entity_type       String         @db.VarChar(100)
+  entity_id         Int?
+  field_name        String         @db.VarChar(100)
+  cardinality       String         @default("multiple") @db.VarChar(16)
+  storage_backend   String         @default("local") @db.VarChar(32)
+  storage_key       String         @db.VarChar(255)
+  checksum          String         @db.VarChar(64)
+  mime_type         String         @db.VarChar(100)
+  file_size         Int
+  original_filename String         @db.VarChar(255)
+  is_public         Boolean        @default(false)
+  parent_file_id    Int?
+  variant_kind      String?        @db.VarChar(32)
+  deleted_at        DateTime?      @db.Timestamptz(6)
+  deleted_uid       Int?
+  create_date       DateTime       @default(now()) @db.Timestamptz(6)
+  write_date        DateTime       @default(now()) @db.Timestamptz(6)
+  create_uid        Int?
+  write_uid         Int?
+  organizations     organizations? @relation(fields: [organization_id], references: [id], onDelete: Restrict)
+  parent_file       stored_files?  @relation("stored_files_variants", fields: [parent_file_id], references: [id], onDelete: Restrict)
+  variants          stored_files[] @relation("stored_files_variants")
+  deleted_user      users?         @relation("stored_files_deleted_uidTousers", fields: [deleted_uid], references: [id], onDelete: SetNull)
+  create_user       users?         @relation("stored_files_create_uidTousers", fields: [create_uid], references: [id], onDelete: SetNull)
+  write_user        users?         @relation("stored_files_write_uidTousers", fields: [write_uid], references: [id], onDelete: SetNull)
+
+  @@index([organization_id], map: "stored_files_organization_id")
+  @@index([organization_id, entity_type, entity_id, field_name], map: "stored_files_org_entity_field")
+  @@index([organization_id, deleted_at], map: "stored_files_org_deleted_at")
+  @@index([parent_file_id], map: "stored_files_parent_file_id")
+  @@index([storage_key], map: "stored_files_storage_key_idx")
+  @@index([checksum], map: "stored_files_checksum")
 }

@@ -1,8 +1,9 @@
 import express from 'express';
 import * as organizationController from '../controllers/organizationController';
 import validate from '../middlewares/validate';
+import { organizationLogoUpload } from '../middlewares/upload';
 import { authenticate, authorizeAnyPermissionAtAnyScope, authorizePermission } from '../middlewares/auth';
-import { resolveAuthenticatedTenant } from '../middlewares/tenant';
+import { rebindVerifiedTenantRlsContext, resolveAuthenticatedTenant } from '../middlewares/tenant';
 import {
   updateOrganizationValidation,
   createNodeValidation,
@@ -20,6 +21,15 @@ router.get(
   organizationController.getDashboardSummary
 );
 router.put('/', authorizePermission('organization.manage'), validate(updateOrganizationValidation), organizationController.updateSettings);
+router.get('/logo', authorizePermission('organization.view'), organizationController.getLogo);
+router.post(
+  '/logo',
+  authorizePermission('organization.manage'),
+  organizationLogoUpload.single('logo'),
+  rebindVerifiedTenantRlsContext,
+  organizationController.uploadLogo
+);
+router.delete('/logo', authorizePermission('organization.manage'), organizationController.deleteLogo);
 
 router.get('/nodes', authorizePermission('org_structure.view'), organizationController.listNodes);
 router.post('/nodes', authorizePermission('org_structure.manage'), validate(createNodeValidation), organizationController.createNode);

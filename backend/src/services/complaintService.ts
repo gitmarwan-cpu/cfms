@@ -1,5 +1,4 @@
 import { Prisma } from '@prisma/client';
-import fs from 'node:fs/promises';
 import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
 import * as locationService from './locationService';
@@ -10,7 +9,8 @@ import { assertTrackingPinDeliveryAvailable, sendComplaintReceipt } from './what
 import generateReferenceCode from '../utils/generateReferenceCode';
 import { generatePin, hashPin, verifyPin } from '../utils/pin';
 import { resolveActiveItem, resolveActiveItemWithClient } from './referenceDataService';
-import { cleanupUploadedFiles, resolveStoredUploadPath } from '../middlewares/upload';
+import { cleanupUploadedFiles } from '../middlewares/upload';
+import { resolveReadableAttachmentPath } from './fileStorageService';
 import { findTenantWideUsersWithPermissions, userHasEffectiveTenantPermissionAtScope } from './rbacService';
 
 type DatabaseClient = typeof prisma | Prisma.TransactionClient;
@@ -1113,15 +1113,8 @@ export const getComplaintAttachmentForDownload = async (
   });
   if (!attachment) throw new ApiError(404, NOT_FOUND_ERROR);
 
-  const filePath = resolveStoredUploadPath(attachment.stored_file_name);
+  const filePath = await resolveReadableAttachmentPath(attachment.stored_file_name);
   if (!filePath) throw new ApiError(404, NOT_FOUND_ERROR);
-
-  try {
-    const fileStat = await fs.stat(filePath);
-    if (!fileStat.isFile()) throw new Error('Attachment is not a regular file');
-  } catch {
-    throw new ApiError(404, NOT_FOUND_ERROR);
-  }
 
   return {
     filePath,

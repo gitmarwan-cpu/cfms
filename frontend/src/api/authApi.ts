@@ -5,6 +5,7 @@ export interface MembershipOrganization {
   name: string;
   shortName: string | null;
   slug: string;
+  logoUrl?: string | null;
   isPrimary: boolean;
 }
 

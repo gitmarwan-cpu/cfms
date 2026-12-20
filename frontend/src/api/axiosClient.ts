@@ -32,10 +32,28 @@ const extractErrorCode = (details: ApiErrorResponse['details']): string | undefi
   return undefined;
 };
 
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000/api';
+
 const axiosClient: AxiosInstance = axios.create({
-  baseURL: import.meta.env.VITE_API_BASE_URL || 'http://localhost:4000/api',
+  baseURL: API_BASE_URL,
   timeout: 15000,
 });
+
+/**
+ * Resolves internal `/api/...` asset paths (such as managed organization logos)
+ * against the configured API origin while preserving absolute external URLs.
+ */
+export const resolveApiAssetUrl = (url: string | null | undefined): string | null => {
+  if (!url) return null;
+  if (/^https?:\/\//i.test(url)) return url;
+  if (!url.startsWith('/api/')) return url;
+  try {
+    const apiOrigin = new URL(API_BASE_URL, window.location.origin).origin;
+    return `${apiOrigin}${url}`;
+  } catch {
+    return url;
+  }
+};
 
 /**
  * Session-scoped key holding the currently selected organization id. Written

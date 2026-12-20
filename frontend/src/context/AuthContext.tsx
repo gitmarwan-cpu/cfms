@@ -22,6 +22,15 @@ interface AuthContextValue {
   hasPermissionAtAnyScope: (permissionCode: string, organizationId?: number) => boolean;
   hasPlatformPermission: (permissionCode: string) => boolean;
   /**
+   * Immediately updates the in-memory identity (name, shortName, slug, logoUrl)
+   * of an active membership after a successful organization settings save so
+   * header/switcher UI reflects changes without an extra network round-trip.
+   */
+  updateOrganizationIdentity: (
+    organizationId: number,
+    patch: Partial<Pick<MembershipOrganization, 'name' | 'shortName' | 'slug' | 'logoUrl'>>
+  ) => void;
+  /**
    * Re-fetches /auth/me and re-resolves the active organization through the
    * existing precedence (stored selection → default → first membership).
    * Used after membership-affecting changes made by the logged-in user
@@ -154,6 +163,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   };
 
+  const updateOrganizationIdentity = (
+    organizationId: number,
+    patch: Partial<Pick<MembershipOrganization, 'name' | 'shortName' | 'slug' | 'logoUrl'>>
+  ) => {
+    setOrganizations((current) =>
+      current.map((org) => (org.id === organizationId ? { ...org, ...patch } : org))
+    );
+  };
+
   const refreshMe = async () => {
     const requestVersion = ++authRequestVersionRef.current;
     try {
@@ -237,6 +255,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         hasPermission,
         hasPermissionAtAnyScope,
         hasPlatformPermission,
+        updateOrganizationIdentity,
         refreshMe,
       }}
     >

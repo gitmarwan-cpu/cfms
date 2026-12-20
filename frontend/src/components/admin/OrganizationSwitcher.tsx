@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
-import { Building2, Check } from 'lucide-react';
+import { Check, ChevronDown } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
+import { cn } from '../../utils/cn';
+import OrganizationAvatar from '../ui/OrganizationAvatar';
 
 /**
- * Organization switcher for the admin header.
+ * Organization switcher for the admin header (Tailwind CSS + design tokens).
  *
- * - Renders the current organization name (never a bare numeric id).
+ * - Renders the current organization logo (32px) and name (never a bare numeric id).
  * - The dropdown is available only when the user has MORE THAN ONE membership
- *   confirmed by /auth/me; with a single membership it degrades to a label.
+ *   confirmed by /auth/me; with a single membership it degrades to a quiet label.
  * - Switching only ever targets memberships the backend confirmed; the
  *   backend re-validates the X-Organization-Id header on every request.
- * - Keyboard accessible (Escape closes, native focus order), RTL-friendly,
- *   mobile-safe (constrained dropdown width), duplicate-switch guarded.
+ * - Keyboard accessible (ArrowUp/ArrowDown/Home/End/Escape), RTL/LTR-native,
+ *   light/dark token-backed, mobile-safe, duplicate-switch guarded.
  */
 export default function OrganizationSwitcher() {
   const { organizations, currentOrganization, currentOrganizationId, switchOrganization, isSwitching } = useAuth();
@@ -108,26 +110,58 @@ export default function OrganizationSwitcher() {
   };
 
   return (
-    <div className="org-switcher" ref={containerRef} onKeyDown={handleKeyDown}>
+    <div className="relative min-w-0 max-w-[min(260px,100%)]" ref={containerRef} onKeyDown={handleKeyDown}>
       <button
         ref={triggerRef}
         type="button"
-        className="org-switcher__trigger"
+        className={cn(
+          'group flex w-full min-w-0 max-w-[260px] items-center gap-2 rounded-md border border-border bg-surface px-2 py-1 text-start text-sm leading-snug text-foreground transition-colors duration-150',
+          canSwitch
+            ? 'cursor-pointer hover:border-[var(--color-border-strong)] hover:bg-[var(--color-bg-subtle)]'
+            : 'cursor-default',
+          'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--focus-outline-color)]',
+          'disabled:cursor-progress disabled:opacity-60',
+          'max-sm:max-w-[min(210px,calc(100vw-32px))]'
+        )}
         onClick={() => canSwitch && setOpen((value) => !value)}
-        aria-haspopup="listbox"
-        aria-expanded={open}
+        aria-haspopup={canSwitch ? 'listbox' : undefined}
+        aria-expanded={canSwitch ? open : undefined}
         disabled={isSwitching}
         title={currentOrganization.name}
       >
-        <span className="org-switcher__icon" aria-hidden="true"><Building2 size={18} /></span>
-        <span className="org-switcher__name">{currentOrganization.name}</span>
-        {canSwitch && <span className="org-switcher__chevron" aria-hidden="true">{open ? '▴' : '▾'}</span>}
+        <OrganizationAvatar
+          name={currentOrganization.name}
+          shortName={currentOrganization.shortName}
+          logoUrl={currentOrganization.logoUrl}
+          size="sm"
+        />
+        <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-foreground" dir="auto">
+          {currentOrganization.name}
+        </span>
+        {canSwitch && (
+          <ChevronDown
+            size={15}
+            aria-hidden="true"
+            className={cn(
+              'shrink-0 text-muted transition-transform duration-150 group-hover:text-foreground',
+              open && 'rotate-180'
+            )}
+          />
+        )}
       </button>
 
       {open && canSwitch && (
-        <div className="org-switcher__menu" role="listbox" aria-label="تبديل المؤسسة النشطة">
+        <div
+          className={cn(
+            'absolute top-[calc(100%+6px)] start-0 z-[var(--z-dropdown,60)] flex flex-col overflow-hidden rounded-md border border-border bg-surface shadow-[var(--shadow-dropdown)]',
+            'w-[320px] max-w-[min(340px,calc(100vw-32px))] max-h-[min(420px,calc(100dvh-var(--sh-header-h,56px)-24px))]',
+            'max-sm:fixed max-sm:inset-x-4 max-sm:top-[calc(var(--sh-header-h,56px)+8px)] max-sm:w-auto max-sm:max-w-none max-sm:max-h-[calc(100dvh-var(--sh-header-h,56px)-24px)]'
+          )}
+          role="listbox"
+          aria-label="تبديل المؤسسة النشطة"
+        >
           {showSearch && (
-            <div className="org-switcher__search">
+            <div className="shrink-0 border-b border-border bg-surface p-2">
               <input
                 ref={searchInputRef}
                 type="search"
@@ -136,11 +170,14 @@ export default function OrganizationSwitcher() {
                 placeholder="بحث في المؤسسات…"
                 aria-label="بحث في المؤسسات"
                 dir="auto"
+                className="w-full min-w-0 rounded-sm border border-border bg-background px-2.5 py-1.5 text-[13px] leading-snug text-foreground transition-colors duration-150 placeholder:text-[var(--color-text-faint)] focus:border-primary focus:bg-surface focus:outline-none focus:ring-2 focus:ring-[var(--color-primary-light)]"
               />
             </div>
           )}
-          <div className="org-switcher__options">
-            {filtered.length === 0 && <p className="org-switcher__empty">لا توجد نتائج</p>}
+          <div className="min-h-0 max-h-[min(320px,50vh)] flex-1 space-y-0.5 overflow-y-auto overscroll-contain p-1.5 max-sm:max-h-[calc(100dvh-var(--sh-header-h,56px)-104px)]">
+            {filtered.length === 0 && (
+              <p className="m-0 px-3 py-3 text-center text-xs text-muted">لا توجد نتائج</p>
+            )}
             {filtered.map((org) => {
               const isCurrent = org.id === currentOrganizationId;
               return (
@@ -153,24 +190,54 @@ export default function OrganizationSwitcher() {
                   type="button"
                   role="option"
                   aria-selected={isCurrent}
-                  className={`org-switcher__option ${isCurrent ? 'org-switcher__option--current' : ''}`}
+                  aria-disabled={isCurrent || isSwitching}
+                  className={cn(
+                    'flex min-h-[56px] w-full min-w-0 scroll-my-1.5 items-center justify-between gap-2.5 rounded-sm border-s-2 px-3 py-2.5 text-start text-[13px] transition-colors duration-100',
+                    'focus-visible:bg-[var(--color-bg-subtle)] focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--focus-outline-color)]',
+                    'disabled:cursor-default',
+                    isCurrent
+                      ? 'cursor-default border-s-primary bg-[var(--color-primary-light)] text-[var(--color-primary-text)]'
+                      : 'cursor-pointer border-s-transparent bg-transparent text-foreground hover:bg-[var(--color-bg-subtle)]'
+                  )}
                   title={org.name}
-                  disabled={isSwitching || isCurrent}
+                  disabled={isSwitching}
                   onClick={() => {
                     setOpen(false);
                     setQuery('');
-                    switchOrganization(org.id);
+                    if (!isCurrent) {
+                      switchOrganization(org.id);
+                    }
                   }}
                 >
-                  <span className="org-switcher__option-icon" aria-hidden="true">
-                    <Building2 size={16} />
+                  <span className="flex min-w-0 flex-1 items-center gap-2.5">
+                    <OrganizationAvatar
+                      name={org.name}
+                      shortName={org.shortName}
+                      logoUrl={org.logoUrl}
+                      size="md"
+                    />
+                    <span className="flex min-w-0 flex-1 flex-col items-start justify-center">
+                      <span
+                        className={cn(
+                          'block w-full min-w-0 truncate leading-snug',
+                          isCurrent ? 'font-semibold' : 'font-medium'
+                        )}
+                        dir="auto"
+                      >
+                        {org.name}
+                      </span>
+                      {org.isPrimary && (
+                        <span className="text-[11px] font-medium leading-tight text-muted">
+                          الأساسية
+                        </span>
+                      )}
+                    </span>
                   </span>
-                  <span className="org-switcher__option-details">
-                    <span className="org-switcher__option-name" dir="auto">{org.name}</span>
-                    {org.isPrimary && <span className="org-switcher__badge">الأساسية</span>}
-                  </span>
-                  <span className="org-switcher__check" aria-hidden={!isCurrent}>
-                    {isCurrent && <Check size={16} />}
+                  <span
+                    className="inline-flex h-5 w-5 shrink-0 items-center justify-center text-[var(--color-primary-text)]"
+                    aria-hidden={!isCurrent}
+                  >
+                    {isCurrent && <Check size={15} />}
                   </span>
                 </button>
               );

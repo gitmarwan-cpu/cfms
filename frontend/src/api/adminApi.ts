@@ -833,6 +833,30 @@ export const updateRole = (id: number, payload: Partial<Pick<Role, 'nameAr' | 'n
 export const deleteRole = (id: number) => axiosClient.delete(`/roles/${id}`);
 export const fetchOrganization = () => unwrap<OrganizationSettings>(axiosClient.get('/organization'));
 export const updateOrganization = (payload: Partial<OrganizationSettings>) => unwrap<OrganizationSettings>(axiosClient.put('/organization', payload));
+export interface OrganizationLogoUploadResponse {
+  logoUrl: string;
+  file: {
+    id: number;
+    originalFilename: string;
+    mimeType: string;
+    fileSize: number;
+    checksum: string;
+    createDate: string;
+    writeDate: string;
+    createUid: number | null;
+    writeUid: number | null;
+  };
+}
+export const uploadOrganizationLogo = (file: File) => {
+  const formData = new FormData();
+  formData.append('logo', file);
+  return unwrap<OrganizationLogoUploadResponse>(
+    axiosClient.post('/organization/logo', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    })
+  );
+};
+export const deleteOrganizationLogo = () => unwrap<{ logoUrl: null }>(axiosClient.delete('/organization/logo'));
 export const fetchOrgUnitTypes = () => unwrap<OrgUnitType[]>(axiosClient.get('/org-structure/unit-types'));
 export const createOrgUnit = (payload: Record<string, unknown>) => unwrap<OrgUnit>(axiosClient.post('/org-structure/units', payload));
 export const updateOrgUnit = (id: number, payload: Record<string, unknown>) => unwrap<OrgUnit>(axiosClient.put(`/org-structure/units/${id}`, payload));

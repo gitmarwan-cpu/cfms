@@ -1,35 +1,66 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
+  deleteOrganizationLogo,
   fetchOrganization,
   updateOrganization,
+  uploadOrganizationLogo,
   type OrganizationSettings,
   type WhatsAppNotificationSettings,
 } from '../../api/adminApi';
-import type { ApiClientError } from '../../api/axiosClient';
+import { resolveApiAssetUrl, type ApiClientError } from '../../api/axiosClient';
 import { DataState } from '../../components/admin/AdminUi';
 import { PageHeader } from '../../components/patterns/PageHeader';
 import LocationSelect from '../../components/LocationSelect';
 import { useAuth } from '../../context/AuthContext';
 import { CheckboxRow } from '../../components/ui/Checkbox';
+import {
+  createEmptyPendingLogoState,
+  removePendingLogo,
+  resetPendingLogo,
+  resolveDisplayedLogoUrl,
+  saveOrganizationWithLogo,
+  selectPendingLogo,
+  type PendingLogoState,
+} from '../../utils/organizationLogo';
 
 const WHATSAPP_API_KEY_MAX_LENGTH = 4096;
 const WHATSAPP_PHONE_NUMBER_ID_MAX_LENGTH = 256;
 
 export default function OrganizationPage() {
-  const { hasPermission, currentOrganizationId } = useAuth();
+  const { hasPermission, currentOrganizationId, updateOrganizationIdentity } = useAuth();
   const canManage = currentOrganizationId !== null && currentOrganizationId !== undefined
     && hasPermission('organization.manage', currentOrganizationId);
   const [data, setData] = useState<OrganizationSettings | null>(null);
+  const [savedData, setSavedData] = useState<OrganizationSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
+  const [pendingLogo, setPendingLogo] = useState<PendingLogoState>(() => createEmptyPendingLogoState());
+  const [logoPreviewFailedUrl, setLogoPreviewFailedUrl] = useState<string | null>(null);
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingPreviewUrlRef = useRef<string | null>(null);
+  const submittingRef = useRef(false);
+
+  pendingPreviewUrlRef.current = pendingLogo.previewUrl;
+
+  useEffect(() => () => {
+    if (pendingPreviewUrlRef.current) {
+      URL.revokeObjectURL(pendingPreviewUrlRef.current);
+      pendingPreviewUrlRef.current = null;
+    }
+  }, []);
 
   const load = () => {
     setLoading(true);
     setError('');
+    setPendingLogo((prev) => resetPendingLogo(prev, (url) => URL.revokeObjectURL(url)));
+    setLogoPreviewFailedUrl(null);
     fetchOrganization()
-      .then(setData)
+      .then((loaded) => {
+        setData(loaded);
+        setSavedData(loaded);
+      })
       .catch((e: ApiClientError) => setError(e.message))
       .finally(() => setLoading(false));
   };
@@ -93,18 +124,112 @@ export default function OrganizationPage() {
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!data) return;
+    if (!data || !canManage || submittingRef.current) return;
+    submittingRef.current = true;
     setSaving(true);
+    setError('');
     setNotice('');
     try {
-      setData(await updateOrganization(data));
-      setNotice('تم حفظ إعدادات المؤسسة.');
-    } catch (err) {
-      setError((err as ApiClientError).message);
+      const result = await saveOrganizationWithLogo({
+        draft: data,
+        saved: savedData,
+        pending: pendingLogo,
+        updateOrganization,
+        uploadOrganizationLogo,
+        deleteOrganizationLogo,
+        revokeObjectUrl: (url) => URL.revokeObjectURL(url),
+      });
+
+      setSavedData(result.savedData);
+      setData(result.nextDraft);
+      setPendingLogo(result.nextPending);
+
+      if (!result.ok) {
+        setError(result.errorMessage || 'تعذر حفظ إعدادات المؤسسة.');
+        // Keep identity synchronized if settings already committed before a logo error
+        updateOrganizationIdentity(result.savedData.id, {
+          name: result.savedData.legalName,
+          shortName: result.savedData.shortName,
+          slug: result.savedData.slug,
+          logoUrl: result.savedData.logoUrl,
+        });
+        return;
+      }
+
+      setLogoPreviewFailedUrl(null);
+      updateOrganizationIdentity(result.savedData.id, {
+        name: result.savedData.legalName,
+        shortName: result.savedData.shortName,
+        slug: result.savedData.slug,
+        logoUrl: result.savedData.logoUrl,
+      });
+
+      if (result.logoOperation === 'uploaded') {
+        setNotice('تم حفظ إعدادات المؤسسة وشعارها بنجاح.');
+      } else if (result.logoOperation === 'deleted') {
+        setNotice('تم حفظ إعدادات المؤسسة وحذف الشعار بنجاح.');
+      } else {
+        setNotice('تم حفظ إعدادات المؤسسة.');
+      }
     } finally {
+      submittingRef.current = false;
       setSaving(false);
     }
   };
+
+  const handleLogoFileChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !canManage || saving) return;
+    const outcome = selectPendingLogo(
+      pendingLogo,
+      file,
+      (selected) => URL.createObjectURL(selected),
+      (url) => URL.revokeObjectURL(url)
+    );
+    if (outcome.error) {
+      setError(outcome.error);
+      return;
+    }
+    setError('');
+    setNotice('');
+    setLogoPreviewFailedUrl(null);
+    setPendingLogo(outcome.state);
+  };
+
+  const handleLogoDelete = () => {
+    if (!canManage || saving) return;
+    setError('');
+    setNotice('');
+    setLogoPreviewFailedUrl(null);
+    setPendingLogo((prev) =>
+      removePendingLogo(prev, Boolean(savedData?.logoUrl), (url) => URL.revokeObjectURL(url))
+    );
+  };
+
+  const handleUndoLogoRemoval = () => {
+    if (!canManage || saving) return;
+    setError('');
+    setNotice('');
+    setLogoPreviewFailedUrl(null);
+    setPendingLogo((prev) => resetPendingLogo(prev, (url) => URL.revokeObjectURL(url)));
+  };
+
+  const handleCancelChanges = () => {
+    if (!savedData || saving) return;
+    setData(savedData);
+    setError('');
+    setNotice('');
+    setLogoPreviewFailedUrl(null);
+    setPendingLogo((prev) => resetPendingLogo(prev, (url) => URL.revokeObjectURL(url)));
+  };
+
+  const hasPendingLogoChange = pendingLogo.file !== null || pendingLogo.removed;
+  const hasUnsavedChanges = Boolean(
+    hasPendingLogoChange || (data && savedData && JSON.stringify(data) !== JSON.stringify(savedData))
+  );
+  const resolvedLogoUrl = resolveDisplayedLogoUrl(savedData?.logoUrl ?? data?.logoUrl, pendingLogo, resolveApiAssetUrl);
+  const showLogoImage = Boolean(resolvedLogoUrl) && logoPreviewFailedUrl !== resolvedLogoUrl;
 
   return (
     <>
@@ -246,6 +371,89 @@ export default function OrganizationPage() {
                   onChange={(e) => change('accentColor', e.target.value)}
                 />
               </label>
+              <div className="field admin-field--full">
+                <span>شعار المؤسسة</span>
+                <div className="mt-2 flex flex-wrap items-center gap-4">
+                  {showLogoImage ? (
+                    <div className="inline-flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-border bg-surface dark:bg-white/95">
+                      <img
+                        key={resolvedLogoUrl}
+                        src={resolvedLogoUrl!}
+                        alt={data.shortName || data.legalName}
+                        width={64}
+                        height={64}
+                        onError={() => setLogoPreviewFailedUrl(resolvedLogoUrl)}
+                        className="block h-full w-full object-cover"
+                      />
+                    </div>
+                  ) : (
+                    <div className="flex h-16 w-16 shrink-0 items-center justify-center rounded-lg border border-dashed border-border bg-[var(--color-surface-muted)] px-1 text-center text-xs text-muted">
+                      لا يوجد شعار
+                    </div>
+                  )}
+                  {canManage && (
+                    <div className="flex flex-wrap gap-2">
+                      <input
+                        ref={logoInputRef}
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp"
+                        className="hidden"
+                        onChange={handleLogoFileChange}
+                        disabled={saving}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-outline"
+                        disabled={saving}
+                        onClick={() => logoInputRef.current?.click()}
+                      >
+                        {resolvedLogoUrl ? 'استبدال الشعار' : 'اختيار شعار'}
+                      </button>
+                      {pendingLogo.file ? (
+                        <button
+                          type="button"
+                          className="btn btn-outline"
+                          disabled={saving}
+                          onClick={handleLogoDelete}
+                        >
+                          إلغاء الشعار المحدد
+                        </button>
+                      ) : pendingLogo.removed ? (
+                        <button
+                          type="button"
+                          className="btn btn-outline"
+                          disabled={saving}
+                          onClick={handleUndoLogoRemoval}
+                        >
+                          إلغاء حذف الشعار
+                        </button>
+                      ) : savedData?.logoUrl ? (
+                        <button
+                          type="button"
+                          className="btn btn-outline"
+                          disabled={saving}
+                          onClick={handleLogoDelete}
+                        >
+                          حذف الشعار
+                        </button>
+                      ) : null}
+                    </div>
+                  )}
+                </div>
+                {pendingLogo.file && (
+                  <p className="cd-assign-hint" role="status">
+                    تم تجهيز معاينة الشعار الجديد ({pendingLogo.file.name}). لن يُرفع أو يُحفظ إلا بعد الضغط على «حفظ التغييرات».
+                  </p>
+                )}
+                {pendingLogo.removed && (
+                  <p className="cd-assign-hint" role="status">
+                    تم تحديد الشعار للحذف. لن يُحذف فعلياً إلا بعد الضغط على «حفظ التغييرات».
+                  </p>
+                )}
+                <small style={{ color: 'var(--color-text-muted)' }}>
+                  الصيغ المدعومة: JPEG, PNG, WEBP — الحد الأقصى: 2 ميجابايت (لا يتم قبول ملفات SVG).
+                </small>
+              </div>
             </div>
 
             <hr style={{ margin: '32px 0', borderColor: 'var(--color-border)' }} />
@@ -435,9 +643,17 @@ export default function OrganizationPage() {
               )}
             </div>
             </fieldset>
-            {canManage && <footer className="admin-form-footer">
-              <button className="btn btn-primary" disabled={saving}>
+            {canManage && <footer className="admin-form-footer" style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+              <button type="submit" className="btn btn-primary" disabled={saving}>
                 {saving ? 'جارٍ الحفظ…' : 'حفظ التغييرات'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-outline"
+                disabled={saving || !hasUnsavedChanges}
+                onClick={handleCancelChanges}
+              >
+                إلغاء التغييرات
               </button>
             </footer>}
           </form>

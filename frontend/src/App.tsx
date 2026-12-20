@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import ComplaintPage from './pages/ComplaintPage';
 import TrackComplaintPage from './pages/TrackComplaintPage';
 import { OrganizationProvider, useOrganization } from './context/OrganizationContext';
+import { resolveApiAssetUrl } from './api/axiosClient';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import ProtectedRoute from './components/admin/ProtectedRoute';
 import AppShell from './components/shell/AppShell';
@@ -60,7 +61,7 @@ function AppHeader() {
   // إعدادات المؤسسة في قاعدة البيانات (organizationApi) بمجرد توفرها.
   const legalName = organization?.legalName || 'نظام إدارة الشكاوى والمقترحات';
   const shortName = organization?.shortName || 'CFMS';
-  const logoUrl = organization?.logoUrl;
+  const logoUrl = resolveApiAssetUrl(organization?.logoUrl);
 
   return (
     <header className="app-header">

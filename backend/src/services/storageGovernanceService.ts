@@ -6,6 +6,7 @@ import {
   getGlobalStorageKeyReferenceCount,
   getStorageDriver,
   isSafeStorageKey,
+  setPostCommitCleanupFailureHandler,
   type FileActorContext,
   type StorageOptions,
 } from './fileStorageService';
@@ -516,6 +517,30 @@ export const createDefaultGlobalReferenceChecker = (
   client: PrismaClient | Prisma.TransactionClient = prisma
 ): GlobalReferenceChecker => ({ storageBackend, storageKey }) =>
   getGlobalStorageKeyReferenceCount({ storageBackend, storageKey }, client);
+
+/**
+ * Registers the durable PostgreSQL post-commit cleanup failure handler
+ * unconditionally during storage initialization so failed physical cleanups
+ * are persisted in `public.stored_file_cleanup_jobs` even when the periodic
+ * cleanup worker is disabled.
+ */
+export const registerDurablePostCommitCleanupHandler = (
+  client: PrismaClient | Prisma.TransactionClient = prisma
+): void => {
+  const durableQueue = new PostgresCleanupJobQueue(client);
+  setPostCommitCleanupFailureHandler(async (details) => {
+    await durableQueue.enqueue({
+      scope: details.organizationId !== null ? 'tenant' : 'platform',
+      operation: details.operation,
+      fileId: details.fileId,
+      organizationId: details.organizationId,
+      storageBackend: details.storageBackend,
+      storageKey: details.storageKey,
+      lastError: details.error instanceof Error ? details.error.message : String(details.error),
+    });
+    return true;
+  });
+};
 
 /**
  * Operational entry point for retention purging that always wires the

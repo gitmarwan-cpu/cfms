@@ -5,7 +5,7 @@ import { startSlaEvaluationWorker, stopSlaEvaluationWorker } from './workers/sla
 import { startStorageCleanupWorker, stopStorageCleanupWorker } from './workers/storageCleanupWorker';
 import { getValidatedJwtSecret } from './middlewares/auth';
 import { setPostCommitCleanupFailureHandler, validateStorageConfiguration } from './services/fileStorageService';
-import { PostgresCleanupJobQueue } from './services/storageGovernanceService';
+import { registerDurablePostCommitCleanupHandler } from './services/storageGovernanceService';
 
 const PORT = process.env.PORT || 4000;
 
@@ -28,23 +28,13 @@ const start = async (): Promise<void> => {
     }
     console.log('✓ تم الاتصال بقاعدة البيانات بنجاح');
     if (process.env.NODE_ENV !== 'test') {
+      // Register durable post-commit retry enqueueing independently of worker enablement
+      // so failed physical cleanups are persisted even when the periodic worker is off.
+      registerDurablePostCommitCleanupHandler(prisma);
       startSlaEvaluationWorker();
       console.log('✓ تم تشغيل خدمة تقييم مهلة المعالجة الآلية في الخلفية');
       const cleanupTimer = startStorageCleanupWorker();
       if (cleanupTimer) {
-        const durableQueue = new PostgresCleanupJobQueue(prisma);
-        setPostCommitCleanupFailureHandler(async (details) => {
-          await durableQueue.enqueue({
-            scope: details.organizationId !== null ? 'tenant' : 'platform',
-            operation: details.operation,
-            fileId: details.fileId,
-            organizationId: details.organizationId,
-            storageBackend: details.storageBackend,
-            storageKey: details.storageKey,
-            lastError: details.error instanceof Error ? details.error.message : String(details.error),
-          });
-          return true;
-        });
         console.log('✓ تم تشغيل عامل تنظيف ملفات التخزين الدائم في الخلفية');
       }
     }

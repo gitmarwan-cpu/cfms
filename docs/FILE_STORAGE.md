@@ -67,21 +67,48 @@ Ensure the container runtime user owns `/var/lib/cfms/filestore` with permission
 PostgreSQL and `CFMS_STORAGE_ROOT` must be backed up and restored **together** so `stored_files.storage_key` references match physical files on disk.
 
 ### Backup
-1. Snapshot PostgreSQL:
+1. Quiesce writes (maintenance mode / read-only window) **or** take an atomic filesystem/volume snapshot (LVM, ZFS, cloud block snapshot) coordinated with PostgreSQL backup so in-flight uploads, replacements, and deletions cannot skew metadata against disk payloads:
+   - **In-flight create:** if a file is written to disk before DB commit and captured by the archive, it appears as an orphan (`confirmed_orphan` in global scans) and must never be auto-deleted during backup.
+   - **In-flight replace:** if DB commits before the old payload is removed, both payloads exist on disk; if a backup captures DB after commit and disk after unlink of the previous key, the new key is still present. Never run destructive purge jobs while a backup is running.
+   - **In-flight delete/purge:** pause retention/cleanup jobs during backup windows so a committed DB deletion cannot remove a payload that an earlier DB snapshot still references.
+2. Snapshot PostgreSQL:
    ```bash
    pg_dump -Fc "$DATABASE_URL" -f cfms_db.dump
    ```
-2. Archive the filestore (excluding `.tmp/`):
+3. Archive the centralized filestore (excluding `.tmp/`):
    ```bash
    tar --exclude='./.tmp' -C "$CFMS_STORAGE_ROOT" -czf cfms_filestore.tar.gz .
    ```
    (On Docker: mount `cfms_filestore` read-only into a backup helper container and archive `/var/lib/cfms/filestore`.)
+4. If pre-migration `complaint_attachments` files still reside in the legacy `uploads/` directory, archive it alongside `cfms_filestore.tar.gz` so legacy downloads remain recoverable.
+5. Record the backup timestamp, manifest SHA-256 checksums of both archives, and active `CFMS_STORAGE_BACKEND` / `CFMS_STORAGE_ROOT` metadata.
 
 ### Restore
-1. Restore PostgreSQL from `cfms_db.dump`.
-2. Extract `cfms_filestore.tar.gz` into the target `CFMS_STORAGE_ROOT` (outside the repository).
-3. Restore ownership and permissions (`cfms:cfms`, `0750` directories, `0640` files on Linux/Docker; service account ACLs on Windows).
-4. Start the backend; startup validates `CFMS_STORAGE_ROOT` writability and creates `.tmp/` if missing.
+1. Stop backend writers and cleanup jobs.
+2. Restore PostgreSQL from `cfms_db.dump`.
+3. Extract `cfms_filestore.tar.gz` into a clean target `CFMS_STORAGE_ROOT` (outside the repository). Restore legacy `uploads/` if applicable.
+4. Restore ownership and permissions (`cfms:cfms`, `0750` directories, `0640` files on Linux/Docker; service account ACLs on Windows).
+5. Run the read-only post-restore integrity verification script (with checksum verification):
+   ```bash
+   cd backend
+   npx tsx scripts/verifyStorageIntegrity.ts --verify-checksums --fail-on-issues --json
+   ```
+   Confirm `counts.bySeverity.critical === 0` (no `missing_physical_file`, `checksum_mismatch`, `invalid_storage_metadata`, or `unexpected_path`).
+   *(Add `--global-visibility` ONLY when executing with a maintenance/owner database role that can observe all organizations; otherwise unmatched files are safely classified as `inconclusive_rls`.)*
+6. Start the backend; startup validates `CFMS_STORAGE_ROOT` writability and creates `.tmp/` if missing.
+
+### Recovery Verification Checklist
+- `missing_physical_file` count is `0`.
+- `checksum_mismatch` count is `0` when run with `--verify-checksums`.
+- `logo_inconsistency` count is `0` for active organizations.
+- `unexpected_path` count is `0` (no symlinks or path escapes).
+- A representative private attachment and public organization logo download successfully with matching SHA-256 checksums.
+
+### Limitations & Pending Approval-Dependent Capabilities
+- Sequential `pg_dump` + `tar` on a live mutating system is **not** point-in-time atomic; use volume snapshots or pause write/purge traffic for strict consistency.
+- Runtime role `cfms_app` is `NOBYPASSRLS`, so global cross-organization reference counting and cross-restart durable retry queueing are **not** yet backed by database migrations. Approving those requires separate reviewed migrations:
+  1. A narrow `SECURITY DEFINER` aggregate-only function (`public.cfms_count_storage_key_references(p_storage_backend TEXT, p_storage_key TEXT)`, owned by `cfms_schema_owner`, fixed `search_path = public, pg_temp`, returning integer count only, `GRANT EXECUTE` strictly to `cfms_app`).
+  2. A durable retry/lock table (`stored_file_cleanup_jobs`) for persisting failed post-commit physical cleanups and coordinating cleanup jobs across multiple backend instances.
 
 ## Metadata, Ownership, and Security Model
 

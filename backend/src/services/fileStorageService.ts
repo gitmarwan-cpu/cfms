@@ -655,6 +655,12 @@ export const getGlobalStorageKeyReferenceCount = async (
   return parsed;
 };
 
+/**
+ * Deletes a physical file ONLY after verifying zero global references via
+ * `public.cfms_count_storage_key_references` (cross-tenant + legacy attachments).
+ * Fails closed: throws if the key/backend is invalid, RLS context is missing, or
+ * global verification fails — never deletes when reference safety is uncertain.
+ */
 export const deletePhysicalFileIfUnreferenced = async (
   storageKey: string,
   client: DbClient = prisma,
@@ -662,9 +668,13 @@ export const deletePhysicalFileIfUnreferenced = async (
   backendName?: string
 ): Promise<boolean> => {
   if (!isSafeStorageKey(storageKey)) return false;
-  const stillReferenced = await isStorageKeyReferenced(storageKey, client, backendName);
-  if (stillReferenced) return false;
-  const driver = getStorageDriver(backendName, options);
+  const resolvedBackend = backendName?.trim().toLowerCase() || resolveActiveStorageBackendName();
+  const globalRefCount = await getGlobalStorageKeyReferenceCount(
+    { storageBackend: resolvedBackend, storageKey },
+    client
+  );
+  if (globalRefCount > 0) return false;
+  const driver = getStorageDriver(resolvedBackend, options);
   return driver.remove(storageKey);
 };
 

@@ -225,6 +225,16 @@ const mockPrisma = {
         .sort((a, b) => b.id - a.id)
         .map((row) => ({ id: row.id, checksum: row.checksum, is_public: Boolean(row.is_public) }));
     }
+    if (/SELECT\s+public\.cfms_count_storage_key_references/i.test(sql)) {
+      const [backend, storageKey] = values;
+      const sf = [...mockStoredFilesRows.values()].filter(
+        (row) => row.storage_backend === backend && row.storage_key === storageKey
+      ).length;
+      const bareName = path.basename(storageKey);
+      const candidates = bareName !== storageKey ? [storageKey, bareName] : [storageKey];
+      const ca = mockAttachments.filter((a) => candidates.includes(a.stored_file_name)).length;
+      return [{ ref_count: sf + ca }];
+    }
     throw new Error(`Unexpected $queryRaw SQL in mock: ${sql}`);
   }),
   $transaction: jest.fn(async (cb) => {
@@ -1605,17 +1615,24 @@ describe('Phase 2: storage lifecycle consistency, restore integrity, cleanup err
       stored_files: { count: async () => 0 },
     };
     await expect(
-      fileStorageService.deletePhysicalFileIfUnreferenced(f.storageKey, brokenClient, {}, 'local')
+      fileStorageService.getFileReferenceCount(f.storageKey, brokenClient, 'local')
     ).rejects.toThrow(/legacy complaint_attachments/i);
+    await expect(
+      fileStorageService.deletePhysicalFileIfUnreferenced(f.storageKey, brokenClient, {}, 'local')
+    ).rejects.toThrow();
     expect(fs.existsSync(fPath)).toBe(true);
 
     const invalidCountClient = {
       stored_files: { count: async () => Number.NaN },
       complaint_attachments: { count: async () => 0 },
+      $queryRaw: async () => [{ ref_count: -1 }],
     };
     await expect(
-      fileStorageService.deletePhysicalFileIfUnreferenced(f.storageKey, invalidCountClient, {}, 'local')
+      fileStorageService.getFileReferenceCount(f.storageKey, invalidCountClient, 'local')
     ).rejects.toThrow(/valid stored_files reference count/i);
+    await expect(
+      fileStorageService.deletePhysicalFileIfUnreferenced(f.storageKey, invalidCountClient, {}, 'local')
+    ).rejects.toThrow(/invalid count/i);
     expect(fs.existsSync(fPath)).toBe(true);
 
     // 5. Backend-scoped reference count distinguishes storage_backend

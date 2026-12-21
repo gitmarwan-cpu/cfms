@@ -2,6 +2,7 @@ import app from './app';
 import prisma from './prisma/client';
 import { verifyAuditLogDatabaseRole, verifyRuntimeDatabaseRole } from './prisma/runtimeRoleVerification';
 import { startSlaEvaluationWorker, stopSlaEvaluationWorker } from './workers/slaWorker';
+import { startStorageCleanupWorker, stopStorageCleanupWorker } from './workers/storageCleanupWorker';
 import { getValidatedJwtSecret } from './middlewares/auth';
 import { validateStorageConfiguration } from './services/fileStorageService';
 
@@ -28,13 +29,19 @@ const start = async (): Promise<void> => {
     if (process.env.NODE_ENV !== 'test') {
       startSlaEvaluationWorker();
       console.log('✓ تم تشغيل خدمة تقييم مهلة المعالجة الآلية في الخلفية');
+      const cleanupTimer = startStorageCleanupWorker();
+      if (cleanupTimer) {
+        console.log('✓ تم تشغيل عامل تنظيف ملفات التخزين الدائم في الخلفية');
+      }
     }
     const server = app.listen(PORT, () => console.log(`✓ خادم CFMS يعمل على المنفذ ${PORT}`));
     const shutdown = (signal: string) => {
       console.log(`إيقاف الخادم بسبب ${signal}`);
       stopSlaEvaluationWorker();
-      server.close(() => {
-        void prisma.$disconnect().finally(() => process.exit(0));
+      void stopStorageCleanupWorker().finally(() => {
+        server.close(() => {
+          void prisma.$disconnect().finally(() => process.exit(0));
+        });
       });
     };
     process.once('SIGTERM', () => shutdown('SIGTERM'));

@@ -517,6 +517,81 @@ export const createDefaultGlobalReferenceChecker = (
 ): GlobalReferenceChecker => ({ storageBackend, storageKey }) =>
   getGlobalStorageKeyReferenceCount({ storageBackend, storageKey }, client);
 
+/**
+ * Operational entry point for retention purging that always wires the
+ * PostgreSQL global reference checker (`cfms_count_storage_key_references`)
+ * while preserving `dryRun: true` as the safe default.
+ */
+export const runOperationalRetentionPurge = (
+  params: Omit<RetentionPurgeParams, 'globalReferenceChecker'>
+): Promise<RetentionPurgeReport> =>
+  runRetentionPurge({
+    ...params,
+    globalReferenceChecker: createDefaultGlobalReferenceChecker(params.client ?? prisma),
+  });
+
+export interface CleanupQueueHealthSnapshot {
+  pending: number;
+  processing: number;
+  retrying: number;
+  completed: number;
+  skippedReferenced: number;
+  deadLetter: number;
+  expiredProcessing: number;
+  oldestPendingAgeSeconds: number | null;
+}
+
+/**
+ * Returns aggregate-only operational health metrics for
+ * `public.stored_file_cleanup_jobs` visible within the caller's active RLS
+ * scope. Never exposes storage keys, host paths, error strings, or org IDs.
+ */
+export const getStorageCleanupQueueHealth = async (
+  client: PrismaClient | Prisma.TransactionClient = prisma,
+  now: Date = new Date()
+): Promise<CleanupQueueHealthSnapshot> => {
+  const rows = await client.$queryRaw<
+    Array<{
+      pending: number | bigint;
+      processing: number | bigint;
+      retrying: number | bigint;
+      completed: number | bigint;
+      skipped_referenced: number | bigint;
+      dead_letter: number | bigint;
+      expired_processing: number | bigint;
+      oldest_pending_at: Date | null;
+    }>
+  >`
+    SELECT
+      pg_catalog.count(*) FILTER (WHERE status = 'pending') AS pending,
+      pg_catalog.count(*) FILTER (WHERE status = 'processing') AS processing,
+      pg_catalog.count(*) FILTER (WHERE status = 'retrying') AS retrying,
+      pg_catalog.count(*) FILTER (WHERE status = 'completed') AS completed,
+      pg_catalog.count(*) FILTER (WHERE status = 'skipped_referenced') AS skipped_referenced,
+      pg_catalog.count(*) FILTER (WHERE status = 'dead_letter') AS dead_letter,
+      pg_catalog.count(*) FILTER (WHERE status = 'processing' AND lease_expires_at <= ${now}) AS expired_processing,
+      MIN(created_at) FILTER (WHERE status IN ('pending', 'retrying')) AS oldest_pending_at
+    FROM public.stored_file_cleanup_jobs
+  `;
+  const row = rows[0];
+  const oldestAt = row?.oldest_pending_at ? new Date(row.oldest_pending_at) : null;
+  const oldestPendingAgeSeconds =
+    oldestAt && Number.isFinite(oldestAt.getTime())
+      ? Math.max(0, Math.floor((now.getTime() - oldestAt.getTime()) / 1000))
+      : null;
+
+  return {
+    pending: Number(row?.pending ?? 0),
+    processing: Number(row?.processing ?? 0),
+    retrying: Number(row?.retrying ?? 0),
+    completed: Number(row?.completed ?? 0),
+    skippedReferenced: Number(row?.skipped_referenced ?? 0),
+    deadLetter: Number(row?.dead_letter ?? 0),
+    expiredProcessing: Number(row?.expired_processing ?? 0),
+    oldestPendingAgeSeconds,
+  };
+};
+
 export type GlobalReferenceChecker = (params: {
   storageBackend: string;
   storageKey: string;
@@ -1155,6 +1230,13 @@ export const processCleanupRetryQueue = async (params: {
   const startedMs = Date.now();
   const isDurable = params.queue instanceof PostgresCleanupJobQueue;
   const workerId = params.workerId?.trim() || `worker-${process.pid}`;
+  if (typeof params.referenceChecker !== 'function') {
+    throw new ApiError(
+      409,
+      'لا يمكن معالجة مهام التنظيف دون آلية تحقق عالمية من المراجع',
+      { code: 'GLOBAL_REFERENCE_VERIFICATION_REQUIRED' }
+    );
+  }
 
   const execute = async (): Promise<RetryQueueRunResult> => {
     const result: RetryQueueRunResult = {

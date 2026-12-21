@@ -124,15 +124,37 @@ Migration `20261221210000_storage_durable_cleanup_and_global_refs` (plus grants 
    - Immutability trigger (`stored_file_cleanup_jobs_guard_trg`) protects `scope`, `organization_id`, `storage_backend`, `storage_key`, and `created_at`.
    - Fail-closed RLS (`ENABLE ROW LEVEL SECURITY` without `FORCE`): `tenant` sees only its own `scope = 'tenant'` jobs; `platform_admin` sees only `scope IN ('platform', 'global') AND organization_id IS NULL`. `cfms_app` has `SELECT, INSERT, UPDATE` only (no `DELETE` / `TRUNCATE` / `REFERENCES` / `TRIGGER`) so completed and `dead_letter` records remain auditable.
 
-3. **Operations & Dead-Letter Handling**
+3. **Durable Cleanup Worker (`backend/src/workers/storageCleanupWorker.ts`)**
+   - Opt-in periodic runner wired into `backend/src/server.ts` (never starts in `NODE_ENV=test` or on module import, and starts idempotently once per process).
+   - Environment variables:
+     - `STORAGE_CLEANUP_WORKER_ENABLED` (default `false`; set `true` only after applying migration `20261221210000_storage_durable_cleanup_and_global_refs` and `post-20261221210000-storage-cleanup-grants.sql`).
+     - `STORAGE_CLEANUP_POLL_INTERVAL_MS` (default `60000`, valid range `5000..3600000`).
+     - `STORAGE_CLEANUP_BATCH_SIZE` (default `25`, valid range `1..100`).
+     - `STORAGE_CLEANUP_LEASE_MS` (default `60000`, valid range `10000..1800000`).
+   - Uses `PostgresCleanupJobQueue` with `FOR UPDATE SKIP LOCKED` and lease fencing so multiple backend instances coordinate without duplicate destructive work.
+   - Stops cleanly on `SIGTERM`/`SIGINT` via `stopStorageCleanupWorker()` (signals `AbortController` between jobs and waits up to timeout).
+   - Emits aggregate-only structured logs (`attempted`, `succeeded`, `retried`, `exhausted`, `skippedReferenced`, `leaseLost`, `interrupted`, `durationMs`) — never logs storage keys, absolute paths, or tenant metadata.
+   - Default worker RLS scope is `platform_admin` (`scope IN ('platform', 'global') AND organization_id IS NULL`). Processing `scope = 'tenant'` jobs requires calling `runStorageCleanupCycle({ rlsContext: { mode: 'tenant', organizationId } })` within that tenant's context.
+
+4. **Operational Health, Dead-Letter Handling & Pre-Enable Checklist**
+   - Aggregate health snapshot via `getStorageCleanupQueueHealth(client)`: returns `pending`, `processing`, `retrying`, `completed`, `skippedReferenced`, `deadLetter`, `expiredProcessing`, and `oldestPendingAgeSeconds` within the caller's active RLS scope (zero keys, paths, or error strings).
    - Inspect stuck or permanently failed jobs via `PostgresCleanupJobQueue.listDeadLetter(limit)` within the appropriate RLS scope.
-   - Before manually retrying any `dead_letter` job, fix the underlying storage permission/I/O/backend issue and verify the target key still has `cfms_count_storage_key_references(...) = 0`.
+   - Before enabling `STORAGE_CLEANUP_WORKER_ENABLED=true` in production:
+     1. Apply migration `20261221210000_storage_durable_cleanup_and_global_refs` and grants script `post-20261221210000-storage-cleanup-grants.sql` using the official deployment workflow.
+     2. Confirm `public.cfms_count_storage_key_references` is owned by `cfms_schema_owner`, `SECURITY DEFINER`, has fixed `search_path = pg_catalog, public, pg_temp`, `PUBLIC` revoked, and `EXECUTE` granted only to `cfms_app`.
+     3. Run `npx tsx scripts/verifyStorageIntegrity.ts --verify-checksums --fail-on-issues --json` to confirm baseline storage health.
+     4. Verify `runOperationalRetentionPurge({ dryRun: true, ... })` output before approving any destructive run.
    - Note: `InMemoryCleanupFailureQueue` and `activeCleanupJobLocks` remain exported strictly as deprecated test-only helpers.
+
+5. **Physical Deletion Path Protection**
+   - `deletePhysicalFileIfUnreferenced` (`fileStorageService.ts`) now calls `getGlobalStorageKeyReferenceCount` directly (fail-closed across all organizations and legacy `complaint_attachments`).
+   - `runRetentionPurge` requires an explicit `globalReferenceChecker` (use `runOperationalRetentionPurge` to wire `createDefaultGlobalReferenceChecker` automatically).
+   - `processCleanupRetryQueue` requires a valid `referenceChecker` function and re-checks global references at execution time immediately before calling `driver.remove`.
+   - Uncommitted staging/rollback cleanups (`storeFileInternal`, `replaceFile` rollback, `writeBinaryToStorage` `.tmp/`, `middlewares/upload.ts` request staging) only remove newly generated temporary payloads created before DB commit.
 
 ### Limitations
 - Sequential `pg_dump` + `tar` on a live mutating system is **not** point-in-time atomic; use volume snapshots or pause write/purge traffic for strict consistency.
-- Migration `20261221210000_storage_durable_cleanup_and_global_refs` must be applied (along with `post-20261221210000-storage-cleanup-grants.sql`) to target databases via the standard deployment migration workflow before enabling durable queue execution in production.
-- No automatic background worker daemon is started automatically for `stored_file_cleanup_jobs` in this phase; invoke `processCleanupRetryQueue` from an explicit operational runner or future scheduled worker.
+- Default `storageCleanupWorker` processes `platform_admin` (`platform`/`global`) jobs under existing RLS policies; tenant-scoped jobs require explicit tenant-context invocation without weakening RLS.
 
 ## Metadata, Ownership, and Security Model
 

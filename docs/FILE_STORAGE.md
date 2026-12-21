@@ -128,13 +128,15 @@ Migration `20261221210000_storage_durable_cleanup_and_global_refs` (plus grants 
    - Opt-in periodic runner wired into `backend/src/server.ts` (never starts in `NODE_ENV=test` or on module import, and starts idempotently once per process).
    - Environment variables:
      - `STORAGE_CLEANUP_WORKER_ENABLED` (default `false`; set `true` only after applying migration `20261221210000_storage_durable_cleanup_and_global_refs` and `post-20261221210000-storage-cleanup-grants.sql`).
+     - `STORAGE_CLEANUP_INCLUDE_TENANTS` (default `false`; when `true`, processes `platform_admin` jobs first and then iterates active root organizations, executing each strictly inside its own `runWithRlsContext({ mode: 'tenant', organizationId })` scope).
      - `STORAGE_CLEANUP_POLL_INTERVAL_MS` (default `60000`, valid range `5000..3600000`).
      - `STORAGE_CLEANUP_BATCH_SIZE` (default `25`, valid range `1..100`).
      - `STORAGE_CLEANUP_LEASE_MS` (default `60000`, valid range `10000..1800000`).
+   - When started from `server.ts`, registers `setPostCommitCleanupFailureHandler` backed by `PostgresCleanupJobQueue` so failed post-commit physical cleanups are durably enqueued for retry instead of relying on logs alone.
    - Uses `PostgresCleanupJobQueue` with `FOR UPDATE SKIP LOCKED` and lease fencing so multiple backend instances coordinate without duplicate destructive work.
-   - Stops cleanly on `SIGTERM`/`SIGINT` via `stopStorageCleanupWorker()` (signals `AbortController` between jobs and waits up to timeout).
-   - Emits aggregate-only structured logs (`attempted`, `succeeded`, `retried`, `exhausted`, `skippedReferenced`, `leaseLost`, `interrupted`, `durationMs`) — never logs storage keys, absolute paths, or tenant metadata.
-   - Default worker RLS scope is `platform_admin` (`scope IN ('platform', 'global') AND organization_id IS NULL`). Processing `scope = 'tenant'` jobs requires calling `runStorageCleanupCycle({ rlsContext: { mode: 'tenant', organizationId } })` within that tenant's context.
+   - Stops cleanly on `SIGTERM`/`SIGINT` via `stopStorageCleanupWorker()` (signals `AbortController` between scopes/jobs and waits up to timeout).
+   - Emits aggregate-only structured logs (`attempted`, `succeeded`, `retried`, `exhausted`, `skippedReferenced`, `leaseLost`, `interrupted`, `tenantsProcessed`, `tenantErrors`, `durationMs`) — never logs storage keys, absolute paths, tenant IDs, or tenant metadata.
+   - Never uses `platform_admin` to process tenant jobs; each organization executes strictly under its own `tenant` RLS context with isolated error handling.
 
 4. **Operational Health, Dead-Letter Handling & Pre-Enable Checklist**
    - Aggregate health snapshot via `getStorageCleanupQueueHealth(client)`: returns `pending`, `processing`, `retrying`, `completed`, `skippedReferenced`, `deadLetter`, `expiredProcessing`, and `oldestPendingAgeSeconds` within the caller's active RLS scope (zero keys, paths, or error strings).

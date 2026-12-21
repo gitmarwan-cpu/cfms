@@ -448,6 +448,28 @@ const readLockedStoredFile = async (
   return row ? mapStoredFile(row) : null;
 };
 
+export type PostCommitCleanupFailureHandler = (details: {
+  operation: 'replace' | 'delete' | 'purge';
+  fileId: number;
+  organizationId: number | null;
+  storageBackend: string;
+  storageKey: string;
+  error: unknown;
+}) => Promise<boolean>;
+
+let postCommitCleanupFailureHandler: PostCommitCleanupFailureHandler | null = null;
+
+/**
+ * Registers an optional handler (e.g. backed by `PostgresCleanupJobQueue`) to
+ * durably enqueue failed post-commit physical cleanups without introducing a
+ * circular dependency between `fileStorageService` and `storageGovernanceService`.
+ */
+export const setPostCommitCleanupFailureHandler = (
+  handler: PostCommitCleanupFailureHandler | null
+): void => {
+  postCommitCleanupFailureHandler = handler;
+};
+
 const logStorageCleanupFailure = (details: {
   event: 'stored_file_post_commit_cleanup_failed' | 'stored_file_rollback_cleanup_failed';
   operation: 'create' | 'replace' | 'delete' | 'purge';
@@ -456,6 +478,7 @@ const logStorageCleanupFailure = (details: {
   storageBackend: string;
   storageKey: string;
   error: unknown;
+  queuedForRetry?: boolean;
 }): void => {
   console.warn(
     JSON.stringify({
@@ -466,6 +489,7 @@ const logStorageCleanupFailure = (details: {
       storageBackend: details.storageBackend,
       storageKey: details.storageKey,
       error: details.error instanceof Error ? details.error.message : String(details.error),
+      ...(details.queuedForRetry !== undefined ? { queuedForRetry: details.queuedForRetry } : {}),
       retryable: true,
     })
   );
@@ -487,6 +511,21 @@ const cleanupPhysicalFileAfterCommit = async (context: {
       context.storageBackend
     );
   } catch (err) {
+    let queuedForRetry = false;
+    if (postCommitCleanupFailureHandler) {
+      try {
+        queuedForRetry = await postCommitCleanupFailureHandler({
+          operation: context.operation,
+          fileId: context.fileId,
+          organizationId: context.organizationId,
+          storageBackend: context.storageBackend,
+          storageKey: context.storageKey,
+          error: err,
+        });
+      } catch {
+        queuedForRetry = false;
+      }
+    }
     logStorageCleanupFailure({
       event: 'stored_file_post_commit_cleanup_failed',
       operation: context.operation,
@@ -495,6 +534,7 @@ const cleanupPhysicalFileAfterCommit = async (context: {
       storageBackend: context.storageBackend,
       storageKey: context.storageKey,
       error: err,
+      queuedForRetry,
     });
     return false;
   }

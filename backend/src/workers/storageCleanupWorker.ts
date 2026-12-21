@@ -27,6 +27,7 @@ export const MAX_STORAGE_CLEANUP_LEASE_MS = 1_800_000;
 
 export interface StorageCleanupWorkerConfig {
   enabled: boolean;
+  includeTenants: boolean;
   pollIntervalMs: number;
   batchSize: number;
   leaseDurationMs: number;
@@ -35,7 +36,9 @@ export interface StorageCleanupWorkerConfig {
 
 export interface StorageCleanupWorkerCycleSummary {
   workerId: string;
-  scope: RlsContext['mode'];
+  scope: RlsContext['mode'] | 'multi_scope';
+  tenantsProcessed?: number;
+  tenantErrors?: number;
   attempted: number;
   succeeded: number;
   retried: number;
@@ -50,6 +53,13 @@ export interface StorageCleanupWorkerCycleSummary {
 export interface StorageCleanupWorkerOptions {
   client?: PrismaClient;
   rlsContext?: RlsContext;
+  /**
+   * When `true` (and no explicit `rlsContext` is provided), processes
+   * `platform_admin` (`platform`/`global`) jobs first and then iterates active
+   * root organizations, executing each strictly inside its own
+   * `runWithRlsContext({ mode: 'tenant', organizationId })` scope.
+   */
+  includeTenants?: boolean;
   pollIntervalMs?: number;
   batchSize?: number;
   leaseDurationMs?: number;
@@ -82,6 +92,11 @@ export const resolveStorageCleanupWorkerConfig = (
       ? Boolean(overrides.enabled)
       : env.STORAGE_CLEANUP_WORKER_ENABLED?.trim().toLowerCase() === 'true';
 
+  const includeTenants =
+    overrides.includeTenants !== undefined
+      ? Boolean(overrides.includeTenants)
+      : env.STORAGE_CLEANUP_INCLUDE_TENANTS?.trim().toLowerCase() === 'true';
+
   const pollIntervalMs = parseBoundedInt(
     overrides.pollIntervalMs ?? env.STORAGE_CLEANUP_POLL_INTERVAL_MS,
     DEFAULT_STORAGE_CLEANUP_POLL_INTERVAL_MS,
@@ -103,7 +118,7 @@ export const resolveStorageCleanupWorkerConfig = (
   const rawWorkerId = overrides.workerId?.trim() || `cfms-storage-${os.hostname()}-${process.pid}`;
   const workerId = rawWorkerId.slice(0, 128);
 
-  return { enabled, pollIntervalMs, batchSize, leaseDurationMs, workerId };
+  return { enabled, includeTenants, pollIntervalMs, batchSize, leaseDurationMs, workerId };
 };
 
 let workerIntervalTimer: NodeJS.Timeout | null = null;
@@ -120,9 +135,13 @@ const logWorkerCycle = (event: string, summary: Record<string, unknown>): void =
 
 /**
  * Executes a single bounded, non-overlapping cleanup cycle against the durable
- * PostgreSQL queue under an explicit RLS context.
- * Defaults to `platform_admin` scope so `scope IN ('platform', 'global')` jobs
- * are processed without weakening tenant RLS isolation.
+ * PostgreSQL queue under explicit RLS contexts.
+ * - When `options.rlsContext` is provided: executes strictly in that scope.
+ * - Otherwise executes `platform_admin` (`scope IN ('platform', 'global')`).
+ * - When `includeTenants` is enabled (and no explicit `rlsContext` override is
+ *   given), also iterates active root organizations and executes each strictly
+ *   inside its own `runWithRlsContext({ mode: 'tenant', organizationId })`
+ *   scope — never using `platform_admin` for tenant jobs.
  */
 export const runStorageCleanupCycle = async (
   options: StorageCleanupWorkerOptions = {}
@@ -134,38 +153,111 @@ export const runStorageCleanupCycle = async (
 
   const config = resolveStorageCleanupWorkerConfig({ ...options, enabled: true });
   const client = options.client ?? prisma;
-  const rlsContext: RlsContext = options.rlsContext ?? { mode: 'platform_admin' };
+  const runMultiScope = options.rlsContext === undefined && config.includeTenants;
+  const primaryContext: RlsContext = options.rlsContext ?? { mode: 'platform_admin' };
   const startedAt = Date.now();
+
+  const processScope = async (
+    queue: PostgresCleanupJobQueue,
+    context: RlsContext
+  ): Promise<RetryQueueRunResult> =>
+    runWithRlsContext(context, () =>
+      processCleanupRetryQueue({
+        queue,
+        workerId: config.workerId,
+        leaseDurationMs: config.leaseDurationMs,
+        batchSize: config.batchSize,
+        retryPolicy: options.retryPolicy ?? DEFAULT_CLEANUP_RETRY_POLICY,
+        referenceChecker: createDefaultGlobalReferenceChecker(client),
+        storageOptions: options.storageOptions,
+        signal: controller.signal,
+      })
+    );
 
   const cycle = async (): Promise<StorageCleanupWorkerCycleSummary> => {
     try {
       const queue = new PostgresCleanupJobQueue(client);
-      const result: RetryQueueRunResult = await runWithRlsContext(rlsContext, () =>
-        processCleanupRetryQueue({
-          queue,
-          workerId: config.workerId,
-          leaseDurationMs: config.leaseDurationMs,
-          batchSize: config.batchSize,
-          retryPolicy: options.retryPolicy ?? DEFAULT_CLEANUP_RETRY_POLICY,
-          referenceChecker: createDefaultGlobalReferenceChecker(client),
-          storageOptions: options.storageOptions,
-          signal: controller.signal,
-        })
-      );
-
       const summary: StorageCleanupWorkerCycleSummary = {
         workerId: config.workerId,
-        scope: rlsContext.mode,
-        attempted: result.attempted,
-        succeeded: result.succeeded,
-        retried: result.retried,
-        exhausted: result.exhausted,
-        skippedReferenced: result.skippedReferenced,
-        leaseLost: result.leaseLost ?? 0,
-        interrupted: result.interrupted,
-        durationMs: result.durationMs,
+        scope: runMultiScope ? 'multi_scope' : primaryContext.mode,
+        ...(runMultiScope ? { tenantsProcessed: 0, tenantErrors: 0 } : {}),
+        attempted: 0,
+        succeeded: 0,
+        retried: 0,
+        exhausted: 0,
+        skippedReferenced: 0,
+        leaseLost: 0,
+        interrupted: false,
+        durationMs: 0,
       };
-      if (result.attempted > 0 || result.exhausted > 0 || result.interrupted) {
+
+      const mergeResult = (result: RetryQueueRunResult): void => {
+        summary.attempted += result.attempted;
+        summary.succeeded += result.succeeded;
+        summary.retried += result.retried;
+        summary.exhausted += result.exhausted;
+        summary.skippedReferenced += result.skippedReferenced;
+        summary.leaseLost += result.leaseLost ?? 0;
+        if (result.interrupted) summary.interrupted = true;
+      };
+
+      try {
+        mergeResult(await processScope(queue, primaryContext));
+      } catch (primaryErr) {
+        if (!runMultiScope) throw primaryErr;
+        summary.error = sanitizeCleanupErrorMessage(primaryErr);
+        console.error(
+          JSON.stringify({
+            event: 'storage_cleanup_worker_scope_error',
+            workerId: config.workerId,
+            scope: primaryContext.mode,
+            error: summary.error,
+          })
+        );
+      }
+
+      if (runMultiScope && !controller.signal.aborted) {
+        const activeOrgs = await client.organizations.findMany({
+          where: {
+            is_active: true,
+            deleted_at: null,
+            parent_id: null,
+            root_organization_id: null,
+            org_unit_type_id: null,
+          },
+          orderBy: [{ id: 'asc' }],
+          select: { id: true },
+        });
+
+        for (const org of activeOrgs) {
+          if (controller.signal.aborted) {
+            summary.interrupted = true;
+            break;
+          }
+          try {
+            const tenantResult = await processScope(queue, {
+              mode: 'tenant',
+              organizationId: org.id,
+            });
+            mergeResult(tenantResult);
+            summary.tenantsProcessed = (summary.tenantsProcessed ?? 0) + 1;
+          } catch (tenantErr) {
+            summary.tenantErrors = (summary.tenantErrors ?? 0) + 1;
+            // Never log tenant ID, slug, storage key, or paths in aggregate operational logs.
+            console.error(
+              JSON.stringify({
+                event: 'storage_cleanup_worker_scope_error',
+                workerId: config.workerId,
+                scope: 'tenant',
+                error: sanitizeCleanupErrorMessage(tenantErr),
+              })
+            );
+          }
+        }
+      }
+
+      summary.durationMs = Math.max(0, Date.now() - startedAt);
+      if (summary.attempted > 0 || summary.exhausted > 0 || summary.interrupted || (summary.tenantErrors ?? 0) > 0) {
         logWorkerCycle('storage_cleanup_worker_cycle', { ...summary });
       }
       return summary;
@@ -173,7 +265,7 @@ export const runStorageCleanupCycle = async (
       const safeMessage = sanitizeCleanupErrorMessage(err);
       const summary: StorageCleanupWorkerCycleSummary = {
         workerId: config.workerId,
-        scope: rlsContext.mode,
+        scope: runMultiScope ? 'multi_scope' : primaryContext.mode,
         attempted: 0,
         succeeded: 0,
         retried: 0,
@@ -223,7 +315,8 @@ export const startStorageCleanupWorker = (
     pollIntervalMs: config.pollIntervalMs,
     batchSize: config.batchSize,
     leaseDurationMs: config.leaseDurationMs,
-    scope: (options.rlsContext ?? { mode: 'platform_admin' }).mode,
+    scope: options.rlsContext ? options.rlsContext.mode : config.includeTenants ? 'multi_scope' : 'platform_admin',
+    includeTenants: config.includeTenants,
   });
 
   return workerIntervalTimer;

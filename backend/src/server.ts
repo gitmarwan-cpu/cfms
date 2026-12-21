@@ -4,7 +4,8 @@ import { verifyAuditLogDatabaseRole, verifyRuntimeDatabaseRole } from './prisma/
 import { startSlaEvaluationWorker, stopSlaEvaluationWorker } from './workers/slaWorker';
 import { startStorageCleanupWorker, stopStorageCleanupWorker } from './workers/storageCleanupWorker';
 import { getValidatedJwtSecret } from './middlewares/auth';
-import { validateStorageConfiguration } from './services/fileStorageService';
+import { setPostCommitCleanupFailureHandler, validateStorageConfiguration } from './services/fileStorageService';
+import { PostgresCleanupJobQueue } from './services/storageGovernanceService';
 
 const PORT = process.env.PORT || 4000;
 
@@ -31,6 +32,19 @@ const start = async (): Promise<void> => {
       console.log('✓ تم تشغيل خدمة تقييم مهلة المعالجة الآلية في الخلفية');
       const cleanupTimer = startStorageCleanupWorker();
       if (cleanupTimer) {
+        const durableQueue = new PostgresCleanupJobQueue(prisma);
+        setPostCommitCleanupFailureHandler(async (details) => {
+          await durableQueue.enqueue({
+            scope: details.organizationId !== null ? 'tenant' : 'platform',
+            operation: details.operation,
+            fileId: details.fileId,
+            organizationId: details.organizationId,
+            storageBackend: details.storageBackend,
+            storageKey: details.storageKey,
+            lastError: details.error instanceof Error ? details.error.message : String(details.error),
+          });
+          return true;
+        });
         console.log('✓ تم تشغيل عامل تنظيف ملفات التخزين الدائم في الخلفية');
       }
     }
@@ -38,6 +52,7 @@ const start = async (): Promise<void> => {
     const shutdown = (signal: string) => {
       console.log(`إيقاف الخادم بسبب ${signal}`);
       stopSlaEvaluationWorker();
+      setPostCommitCleanupFailureHandler(null);
       void stopStorageCleanupWorker().finally(() => {
         server.close(() => {
           void prisma.$disconnect().finally(() => process.exit(0));

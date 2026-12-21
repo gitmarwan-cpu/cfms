@@ -619,6 +619,42 @@ export const isStorageKeyReferenced = async (
   return counts.totalCount > 0;
 };
 
+/**
+ * Invokes the narrow SECURITY DEFINER PostgreSQL function
+ * `public.cfms_count_storage_key_references(p_storage_backend, p_storage_key)`
+ * to obtain a global aggregate reference count across all organizations and
+ * legacy `complaint_attachments` without exposing cross-tenant rows or metadata.
+ *
+ * Fails closed by throwing whenever the function is unavailable, unauthorized,
+ * or returns a non-integer / negative value.
+ */
+export const getGlobalStorageKeyReferenceCount = async (
+  params: { storageBackend: string; storageKey: string },
+  client: DbClient = prisma
+): Promise<number> => {
+  const backend = params.storageBackend?.trim().toLowerCase() ?? '';
+  const storageKey = params.storageKey?.trim() ?? '';
+  if (!/^[a-z0-9_-]{1,32}$/.test(backend)) {
+    throw new Error(`Invalid storage backend identifier: ${backend}`);
+  }
+  if (!isSafeStorageKey(storageKey)) {
+    throw new Error('Invalid or unsafe storage key for global reference check');
+  }
+
+  const rows = await client.$queryRaw<Array<{ ref_count: number | bigint | string }>>`
+    SELECT public.cfms_count_storage_key_references(${backend}::text, ${storageKey}::text) AS ref_count
+  `;
+  if (!Array.isArray(rows) || rows.length !== 1) {
+    throw new Error('Global reference verification returned unexpected result shape');
+  }
+  const raw = rows[0].ref_count;
+  const parsed = typeof raw === 'bigint' ? Number(raw) : typeof raw === 'string' ? Number(raw) : raw;
+  if (!isValidNonNegativeCount(parsed)) {
+    throw new Error('Global reference verification returned invalid count');
+  }
+  return parsed;
+};
+
 export const deletePhysicalFileIfUnreferenced = async (
   storageKey: string,
   client: DbClient = prisma,

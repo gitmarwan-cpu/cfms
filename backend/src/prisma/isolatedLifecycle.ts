@@ -676,6 +676,7 @@ export const ensureIsolatedTestTemplate = async ({
         'post-20261207180000-email-org-offboarding-grants.sql',
         'post-20261214100000-governance-grants.sql',
         'post-20261219100000-stored-files-grants.sql',
+        'post-20261221210000-storage-cleanup-grants.sql',
       ];
       const grantScripts = selectGrantFilesForMigrations(allGrantScripts, manifest.migrationNames, untilMigration);
       if (

@@ -104,11 +104,35 @@ PostgreSQL and `CFMS_STORAGE_ROOT` must be backed up and restored **together** s
 - `unexpected_path` count is `0` (no symlinks or path escapes).
 - A representative private attachment and public organization logo download successfully with matching SHA-256 checksums.
 
-### Limitations & Pending Approval-Dependent Capabilities
+### Phase 4: Global Reference Verification & Durable Cleanup Jobs
+Migration `20261221210000_storage_durable_cleanup_and_global_refs` (plus grants script `post-20261221210000-storage-cleanup-grants.sql`) adds:
+
+1. **Narrow Aggregate Global Reference Counter (`public.cfms_count_storage_key_references`)**
+   - `SECURITY DEFINER`, `STABLE`, owned by `cfms_schema_owner`, fixed `SET search_path = pg_catalog, public, pg_temp`.
+   - Returns **only** an integer aggregate count across `public.stored_files` (active & soft-deleted) and `public.complaint_attachments` — never exposes cross-tenant rows, organization IDs, filenames, or metadata.
+   - Fails closed (`42501`) if called outside `tenant` or `platform_admin` RLS mode as `cfms_app`, or by unauthorized roles.
+   - `PUBLIC` execute is revoked; `EXECUTE` is granted strictly to `cfms_app`. No role receives `BYPASSRLS`.
+   - Exposed in TypeScript as `getGlobalStorageKeyReferenceCount` (`fileStorageService.ts`) and `createDefaultGlobalReferenceChecker` (`storageGovernanceService.ts`), and integrated optionally into `scanStorageIntegrity({ useGlobalReferenceCheck: true })`.
+
+2. **Durable Cleanup Job Queue (`public.stored_file_cleanup_jobs`)**
+   - Replaces in-memory retry queueing in production via `PostgresCleanupJobQueue` (`storageGovernanceService.ts`).
+   - States: `pending` → `processing` → `completed` | `skipped_referenced` | `retrying` → `dead_letter`.
+   - Active-key deduplication via partial unique index `stored_file_cleanup_jobs_active_key_uidx` on `(storage_backend, storage_key)` where `status IN ('pending', 'processing', 'retrying')`.
+   - Multi-worker safe claiming via `FOR UPDATE SKIP LOCKED` with explicit `lease_owner` and `lease_expires_at`.
+   - Crash recovery: any `processing` job whose `lease_expires_at <= now` is eligible for reclamation by the next worker; stale workers are fenced by `WHERE id = $1 AND status = 'processing' AND lease_owner = $2`.
+   - Bounded retries with exponential backoff and sanitized `last_error` (host paths stripped and truncated).
+   - Immutability trigger (`stored_file_cleanup_jobs_guard_trg`) protects `scope`, `organization_id`, `storage_backend`, `storage_key`, and `created_at`.
+   - Fail-closed RLS (`ENABLE ROW LEVEL SECURITY` without `FORCE`): `tenant` sees only its own `scope = 'tenant'` jobs; `platform_admin` sees only `scope IN ('platform', 'global') AND organization_id IS NULL`. `cfms_app` has `SELECT, INSERT, UPDATE` only (no `DELETE` / `TRUNCATE` / `REFERENCES` / `TRIGGER`) so completed and `dead_letter` records remain auditable.
+
+3. **Operations & Dead-Letter Handling**
+   - Inspect stuck or permanently failed jobs via `PostgresCleanupJobQueue.listDeadLetter(limit)` within the appropriate RLS scope.
+   - Before manually retrying any `dead_letter` job, fix the underlying storage permission/I/O/backend issue and verify the target key still has `cfms_count_storage_key_references(...) = 0`.
+   - Note: `InMemoryCleanupFailureQueue` and `activeCleanupJobLocks` remain exported strictly as deprecated test-only helpers.
+
+### Limitations
 - Sequential `pg_dump` + `tar` on a live mutating system is **not** point-in-time atomic; use volume snapshots or pause write/purge traffic for strict consistency.
-- Runtime role `cfms_app` is `NOBYPASSRLS`, so global cross-organization reference counting and cross-restart durable retry queueing are **not** yet backed by database migrations. Approving those requires separate reviewed migrations:
-  1. A narrow `SECURITY DEFINER` aggregate-only function (`public.cfms_count_storage_key_references(p_storage_backend TEXT, p_storage_key TEXT)`, owned by `cfms_schema_owner`, fixed `search_path = public, pg_temp`, returning integer count only, `GRANT EXECUTE` strictly to `cfms_app`).
-  2. A durable retry/lock table (`stored_file_cleanup_jobs`) for persisting failed post-commit physical cleanups and coordinating cleanup jobs across multiple backend instances.
+- Migration `20261221210000_storage_durable_cleanup_and_global_refs` must be applied (along with `post-20261221210000-storage-cleanup-grants.sql`) to target databases via the standard deployment migration workflow before enabling durable queue execution in production.
+- No automatic background worker daemon is started automatically for `stored_file_cleanup_jobs` in this phase; invoke `processCleanupRetryQueue` from an explicit operational runner or future scheduled worker.
 
 ## Metadata, Ownership, and Security Model
 

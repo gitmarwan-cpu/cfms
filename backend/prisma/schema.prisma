@@ -590,6 +590,7 @@ model organizations {
   complaint_feedback                  complaint_feedback[]
   complaint_communication_outcomes    complaint_communication_outcomes[]
   stored_files                        stored_files[]
+  stored_file_cleanup_jobs            stored_file_cleanup_jobs[]
 
   @@index([country_id], map: "organizations_country_id")
   @@index([parent_id], map: "organizations_parent_id")
@@ -868,6 +869,7 @@ model users {
   stored_files_created                             stored_files[]                @relation("stored_files_create_uidTousers")
   stored_files_written                             stored_files[]                @relation("stored_files_write_uidTousers")
   stored_files_deleted                             stored_files[]                @relation("stored_files_deleted_uidTousers")
+  stored_file_cleanup_jobs_created                 stored_file_cleanup_jobs[]    @relation("stored_file_cleanup_jobs_created_by_uidTousers")
   complaints_created                               complaints[]                  @relation("complaints_create_uidTousers")
   complaints_written                               complaints[]                  @relation("complaints_write_uidTousers")
   countries_created                                countries[]                   @relation("countries_create_uidTousers")
@@ -1260,4 +1262,33 @@ model stored_files {
   @@index([parent_file_id], map: "stored_files_parent_file_id")
   @@index([storage_key], map: "stored_files_storage_key_idx")
   @@index([checksum], map: "stored_files_checksum")
+}
+
+/// Durable cleanup retry queue for post-commit physical storage deletions.
+/// Intentional raw-SQL-only objects: CHECK constraints, partial unique active-key
+/// deduplication index, immutability trigger, and fail-closed RLS policies.
+model stored_file_cleanup_jobs {
+  id               String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  scope            String         @db.VarChar(16)
+  organization_id  Int?
+  file_id          Int?
+  operation        String         @db.VarChar(32)
+  storage_backend  String         @db.VarChar(32)
+  storage_key      String         @db.VarChar(255)
+  status           String         @default("pending") @db.VarChar(24)
+  attempts         Int            @default(0)
+  max_attempts     Int            @default(5)
+  next_attempt_at  DateTime       @default(now()) @db.Timestamptz(6)
+  lease_owner      String?        @db.VarChar(128)
+  lease_expires_at DateTime?      @db.Timestamptz(6)
+  last_error       String?
+  created_by_uid   Int?
+  created_at       DateTime       @default(now()) @db.Timestamptz(6)
+  updated_at       DateTime       @default(now()) @db.Timestamptz(6)
+  completed_at     DateTime?      @db.Timestamptz(6)
+  organizations    organizations? @relation(fields: [organization_id], references: [id], onDelete: SetNull)
+  created_by_user  users?         @relation("stored_file_cleanup_jobs_created_by_uidTousers", fields: [created_by_uid], references: [id], onDelete: SetNull)
+
+  @@index([status, next_attempt_at], map: "stored_file_cleanup_jobs_status_next_attempt_idx")
+  @@index([organization_id, status], map: "stored_file_cleanup_jobs_org_status_idx")
 }

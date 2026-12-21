@@ -8,6 +8,7 @@ import {
   FILE_ENTITY_PRESETS,
   LOCAL_STORAGE_BACKEND,
   assertRegularFileWithinRoot,
+  getGlobalStorageKeyReferenceCount,
   isPathInsideDirectory,
   isPlatformEntityType,
   isSafeStorageKey,
@@ -99,6 +100,13 @@ export interface StorageIntegrityScanOptions {
    * `inconclusive_rls` rather than `confirmed_orphan`.
    */
   hasGlobalVisibility?: boolean;
+  /**
+   * When `true` and `hasGlobalVisibility` is `false`, verifies unmatched disk
+   * files via the narrow aggregate-only PostgreSQL function
+   * `public.cfms_count_storage_key_references` before classifying orphans.
+   * Any verification error fails closed to `inconclusive_rls`.
+   */
+  useGlobalReferenceCheck?: boolean;
   /** When `true`, computes SHA-256 for existing local payloads and reports mismatches. */
   verifyChecksums?: boolean;
   /** When `true`, includes informational entries for soft-deleted rows whose payloads remain on disk. */
@@ -645,6 +653,31 @@ export const scanStorageIntegrity = async (
             message: 'Physical file has no matching record in stored_files or complaint_attachments',
             details: { fileSize: lstat.size },
           });
+        } else if (options.useGlobalReferenceCheck) {
+          try {
+            const globalCount = await getGlobalStorageKeyReferenceCount(
+              { storageBackend, storageKey: relPosix },
+              client
+            );
+            if (globalCount === 0) {
+              pushIssue('confirmed_orphan', 'warning', `orphan:${relPosix}`, {
+                relativePath: relPosix,
+                fileId: null,
+                organizationId: null,
+                message: 'Physical file has zero global references in stored_files or complaint_attachments',
+                details: { fileSize: lstat.size, verifiedViaGlobalCount: true },
+              });
+            }
+            // globalCount > 0 means referenced outside this RLS scope; do not leak which scope owns it.
+          } catch {
+            pushIssue('inconclusive_rls', 'info', `inconclusive:${relPosix}`, {
+              relativePath: relPosix,
+              fileId: null,
+              organizationId: null,
+              message: 'Unmatched physical file cannot be classified as orphan because global reference verification failed',
+              details: { fileSize: lstat.size, visibilityScope },
+            });
+          }
         } else {
           pushIssue('inconclusive_rls', 'info', `inconclusive:${relPosix}`, {
             relativePath: relPosix,

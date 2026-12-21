@@ -31,6 +31,7 @@ export const GRANT_SCRIPT_MIN_MIGRATION: Readonly<Record<string, string>> = Obje
   'post-20261207180000-email-org-offboarding-grants.sql': '20261207180000_email_org_offboarding_lifecycle',
   'post-20261214100000-governance-grants.sql': '20261214100000_platform_governance_foundation',
   'post-20261219100000-stored-files-grants.sql': '20261219100000_add_centralized_stored_files',
+  'post-20261221210000-storage-cleanup-grants.sql': '20261221210000_storage_durable_cleanup_and_global_refs',
 });
 
 export type DerivedPolicyEntry = {

@@ -3,6 +3,7 @@ import prisma from '../prisma/client';
 import ApiError from '../utils/ApiError';
 import { recordAuditEvent } from './auditService';
 import {
+  getGlobalStorageKeyReferenceCount,
   getStorageDriver,
   isSafeStorageKey,
   type FileActorContext,
@@ -20,6 +21,22 @@ export const MAX_PURGE_BATCH_SIZE = 500;
 export const DEFAULT_CLEANUP_MAX_ATTEMPTS = 5;
 export const DEFAULT_CLEANUP_BASE_BACKOFF_MS = 5_000;
 export const DEFAULT_CLEANUP_MAX_BACKOFF_MS = 60 * 60 * 1000;
+export const DEFAULT_CLEANUP_LEASE_MS = 60_000;
+export const MAX_CLEANUP_ERROR_LENGTH = 400;
+
+/**
+ * Strips absolute host paths and truncates error text so persisted
+ * `stored_file_cleanup_jobs.last_error` never leaks filesystem roots or secrets.
+ */
+export const sanitizeCleanupErrorMessage = (err: unknown): string => {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Unknown cleanup error');
+  const redacted = raw
+    .replace(/[A-Za-z]:\\[^\s'"]+/g, '<path>')
+    .replace(/(?:^|[\s'"])\/(?:var|etc|home|opt|srv|tmp|usr|app|root|mnt|data)[^\s'"]*/g, ' <path>')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return (redacted || 'Cleanup operation failed').slice(0, MAX_CLEANUP_ERROR_LENGTH);
+};
 
 export interface StorageRetentionPolicy {
   /** Default retention window for soft-deleted files (independent of tenant lifecycle retention). */
@@ -64,10 +81,29 @@ export const DEFAULT_CLEANUP_RETRY_POLICY: Readonly<CleanupRetryPolicy> = Object
   maxDelayMs: DEFAULT_CLEANUP_MAX_BACKOFF_MS,
 });
 
-export type CleanupFailureStatus = 'pending' | 'retrying' | 'succeeded' | 'exhausted' | 'skipped_referenced';
+export type CleanupJobScope = 'tenant' | 'platform' | 'global';
+
+export type CleanupJobStatus =
+  | 'pending'
+  | 'processing'
+  | 'retrying'
+  | 'completed'
+  | 'dead_letter'
+  | 'skipped_referenced';
+
+export type CleanupFailureStatus =
+  | 'pending'
+  | 'processing'
+  | 'retrying'
+  | 'completed'
+  | 'dead_letter'
+  | 'succeeded'
+  | 'exhausted'
+  | 'skipped_referenced';
 
 export interface CleanupFailureRecord {
   id: string;
+  scope?: CleanupJobScope;
   operation: 'create' | 'replace' | 'delete' | 'purge' | 'retention_purge';
   fileId: number | null;
   organizationId: number | null;
@@ -77,23 +113,51 @@ export interface CleanupFailureRecord {
   maxAttempts: number;
   status: CleanupFailureStatus;
   nextAttemptAt: Date;
+  leaseOwner?: string | null;
+  leaseExpiresAt?: Date | null;
   lastError: string | null;
+  createdByUid?: number | null;
   createdAt: Date;
   updatedAt: Date;
+  completedAt?: Date | null;
+}
+
+export interface EnqueueCleanupJobInput {
+  scope?: CleanupJobScope;
+  operation: CleanupFailureRecord['operation'];
+  fileId: number | null;
+  organizationId: number | null;
+  storageBackend: string;
+  storageKey: string;
+  lastError: string | null;
+  createdByUid?: number | null;
+  maxAttempts?: number;
+  now?: Date;
 }
 
 /**
  * Storage-agnostic retry queue contract.
- * NOTE: `InMemoryCleanupFailureQueue` does NOT survive process restarts.
- * Cross-restart durability requires a separately approved DB migration
- * (e.g. `stored_file_cleanup_jobs` table + RLS/grants).
+ * Production deployments use `PostgresCleanupJobQueue` backed by
+ * `public.stored_file_cleanup_jobs` (`FOR UPDATE SKIP LOCKED` + lease recovery).
  */
 export interface CleanupFailureQueue {
-  enqueue(item: Omit<CleanupFailureRecord, 'id' | 'attempts' | 'status' | 'nextAttemptAt' | 'createdAt' | 'updatedAt' | 'maxAttempts'> & { maxAttempts?: number; now?: Date }): Promise<CleanupFailureRecord>;
+  enqueue(item: EnqueueCleanupJobInput): Promise<CleanupFailureRecord>;
   listDue(now: Date, limit: number): Promise<CleanupFailureRecord[]>;
-  update(id: string, patch: Partial<Pick<CleanupFailureRecord, 'attempts' | 'status' | 'nextAttemptAt' | 'lastError' | 'updatedAt'>>): Promise<CleanupFailureRecord | null>;
+  update(
+    id: string,
+    patch: Partial<
+      Pick<
+        CleanupFailureRecord,
+        'attempts' | 'status' | 'nextAttemptAt' | 'leaseOwner' | 'leaseExpiresAt' | 'lastError' | 'updatedAt' | 'completedAt'
+      >
+    >
+  ): Promise<CleanupFailureRecord | null>;
 }
 
+/**
+ * @deprecated Test-only in-memory fallback. Does NOT survive process restarts
+ * or coordinate multiple workers. Use `PostgresCleanupJobQueue` in production.
+ */
 export class InMemoryCleanupFailureQueue implements CleanupFailureQueue {
   private readonly items = new Map<string, CleanupFailureRecord>();
   private seq = 1;
@@ -163,6 +227,295 @@ export class InMemoryCleanupFailureQueue implements CleanupFailureQueue {
     return [...this.items.values()].map((item) => ({ ...item }));
   }
 }
+
+type CleanupJobDbRow = {
+  id: string;
+  scope: string;
+  organization_id: number | null;
+  file_id: number | null;
+  operation: string;
+  storage_backend: string;
+  storage_key: string;
+  status: string;
+  attempts: number;
+  max_attempts: number;
+  next_attempt_at: Date;
+  lease_owner: string | null;
+  lease_expires_at: Date | null;
+  last_error: string | null;
+  created_by_uid: number | null;
+  created_at: Date;
+  updated_at: Date;
+  completed_at: Date | null;
+};
+
+const mapCleanupJobRow = (row: CleanupJobDbRow): CleanupFailureRecord => ({
+  id: row.id,
+  scope: row.scope as CleanupJobScope,
+  organizationId: row.organization_id,
+  fileId: row.file_id,
+  operation: row.operation as CleanupFailureRecord['operation'],
+  storageBackend: row.storage_backend,
+  storageKey: row.storage_key,
+  status: row.status as CleanupFailureStatus,
+  attempts: row.attempts,
+  maxAttempts: row.max_attempts,
+  nextAttemptAt: new Date(row.next_attempt_at),
+  leaseOwner: row.lease_owner,
+  leaseExpiresAt: row.lease_expires_at ? new Date(row.lease_expires_at) : null,
+  lastError: row.last_error,
+  createdByUid: row.created_by_uid,
+  createdAt: new Date(row.created_at),
+  updatedAt: new Date(row.updated_at),
+  completedAt: row.completed_at ? new Date(row.completed_at) : null,
+});
+
+const resolveJobScope = (input: Pick<EnqueueCleanupJobInput, 'scope' | 'organizationId'>): CleanupJobScope => {
+  if (input.scope) return input.scope;
+  return input.organizationId !== null ? 'tenant' : 'platform';
+};
+
+/**
+ * Durable PostgreSQL-backed cleanup job queue operating on
+ * `public.stored_file_cleanup_jobs` under the caller's active RLS context.
+ *
+ * Guarantees:
+ * - Active-key deduplication via partial unique index.
+ * - Multi-worker atomic claiming via `FOR UPDATE SKIP LOCKED`.
+ * - Crash recovery via expired `lease_expires_at` reclamation.
+ * - Lease-fenced completion/retry updates (stale workers cannot clobber new owners).
+ * - Preserves `completed`, `skipped_referenced`, and `dead_letter` records for audit.
+ */
+export class PostgresCleanupJobQueue implements CleanupFailureQueue {
+  private readonly client: PrismaClient | Prisma.TransactionClient;
+
+  constructor(client: PrismaClient | Prisma.TransactionClient = prisma) {
+    this.client = client;
+  }
+
+  async enqueue(input: EnqueueCleanupJobInput): Promise<CleanupFailureRecord> {
+    const now = input.now ?? new Date();
+    const scope = resolveJobScope(input);
+    const maxAttempts = Math.min(Math.max(1, input.maxAttempts ?? DEFAULT_CLEANUP_MAX_ATTEMPTS), 50);
+    const sanitizedError = input.lastError !== null ? sanitizeCleanupErrorMessage(input.lastError) : null;
+
+    if (!isSafeStorageKey(input.storageKey)) {
+      throw new ApiError(422, 'مفتاح التخزين غير صالح لجدولة التنظيف');
+    }
+
+    const inserted = await this.client.$queryRaw<CleanupJobDbRow[]>`
+      INSERT INTO public.stored_file_cleanup_jobs (
+        scope, organization_id, file_id, operation, storage_backend, storage_key,
+        status, attempts, max_attempts, next_attempt_at, last_error, created_by_uid,
+        created_at, updated_at
+      ) VALUES (
+        ${scope}, ${input.organizationId}, ${input.fileId}, ${input.operation},
+        ${input.storageBackend}, ${input.storageKey}, 'pending', 0, ${maxAttempts},
+        ${now}, ${sanitizedError}, ${input.createdByUid ?? null}, ${now}, ${now}
+      )
+      ON CONFLICT (storage_backend, storage_key)
+        WHERE status IN ('pending', 'processing', 'retrying')
+      DO NOTHING
+      RETURNING *
+    `;
+
+    if (inserted.length > 0) {
+      return mapCleanupJobRow(inserted[0]);
+    }
+
+    // Deduplication hit: return existing active job ONLY if visible in caller's RLS scope.
+    const existing = await this.client.$queryRaw<CleanupJobDbRow[]>`
+      SELECT *
+      FROM public.stored_file_cleanup_jobs
+      WHERE storage_backend = ${input.storageBackend}
+        AND storage_key = ${input.storageKey}
+        AND status IN ('pending', 'processing', 'retrying')
+      LIMIT 1
+    `;
+    if (existing.length > 0) {
+      return mapCleanupJobRow(existing[0]);
+    }
+
+    // Do not leak another organization's active cleanup job details.
+    throw new ApiError(409, 'مهمة تنظيف نشطة مسجلة بالفعل لهذا المفتاح خارج نطاق الرؤية الحالي', {
+      code: 'CLEANUP_JOB_CONFLICT',
+    });
+  }
+
+  async claimDueBatch(params: {
+    workerId: string;
+    leaseDurationMs?: number;
+    limit?: number;
+    now?: Date;
+  }): Promise<CleanupFailureRecord[]> {
+    const workerId = params.workerId.trim().slice(0, 128);
+    if (!workerId) throw new Error('workerId is required to claim cleanup jobs');
+    const now = params.now ?? new Date();
+    const leaseDurationMs = Math.max(1_000, params.leaseDurationMs ?? DEFAULT_CLEANUP_LEASE_MS);
+    const leaseExpiresAt = new Date(now.getTime() + leaseDurationMs);
+    const limit = Math.min(Math.max(1, params.limit ?? 50), MAX_PURGE_BATCH_SIZE);
+
+    const claimed = await this.client.$queryRaw<CleanupJobDbRow[]>`
+      WITH due_jobs AS (
+        SELECT id
+        FROM public.stored_file_cleanup_jobs
+        WHERE (
+          (status IN ('pending', 'retrying') AND next_attempt_at <= ${now})
+          OR (status = 'processing' AND lease_expires_at <= ${now})
+        )
+        ORDER BY next_attempt_at ASC, created_at ASC, id ASC
+        FOR UPDATE SKIP LOCKED
+        LIMIT ${limit}
+      )
+      UPDATE public.stored_file_cleanup_jobs AS j
+      SET status = 'processing',
+          lease_owner = ${workerId},
+          lease_expires_at = ${leaseExpiresAt},
+          updated_at = NOW()
+      FROM due_jobs
+      WHERE j.id = due_jobs.id
+      RETURNING j.*
+    `;
+    return claimed.map(mapCleanupJobRow);
+  }
+
+  async completeClaimed(params: {
+    id: string;
+    workerId: string;
+    attempts: number;
+    status: 'completed' | 'skipped_referenced';
+    now?: Date;
+  }): Promise<CleanupFailureRecord | null> {
+    const now = params.now ?? new Date();
+    const rows = await this.client.$queryRaw<CleanupJobDbRow[]>`
+      UPDATE public.stored_file_cleanup_jobs
+      SET status = ${params.status},
+          attempts = ${params.attempts},
+          lease_owner = NULL,
+          lease_expires_at = NULL,
+          last_error = NULL,
+          completed_at = ${now},
+          updated_at = NOW()
+      WHERE id = ${params.id}::uuid
+        AND status = 'processing'
+        AND lease_owner = ${params.workerId}
+      RETURNING *
+    `;
+    return rows.length > 0 ? mapCleanupJobRow(rows[0]) : null;
+  }
+
+  async failClaimed(params: {
+    id: string;
+    workerId: string;
+    attempts: number;
+    maxAttempts: number;
+    lastError: string;
+    retryPolicy?: CleanupRetryPolicy;
+    now?: Date;
+  }): Promise<{ record: CleanupFailureRecord | null; status: 'retrying' | 'dead_letter' | 'lease_lost' }> {
+    const now = params.now ?? new Date();
+    const sanitizedError = sanitizeCleanupErrorMessage(params.lastError);
+    const exhausted = params.attempts >= params.maxAttempts;
+    const nextStatus = exhausted ? 'dead_letter' : 'retrying';
+    const nextAttemptAt = exhausted
+      ? now
+      : new Date(now.getTime() + computeBackoffDelayMs(params.attempts, params.retryPolicy ?? DEFAULT_CLEANUP_RETRY_POLICY));
+    const completedAt = exhausted ? now : null;
+
+    const rows = await this.client.$queryRaw<CleanupJobDbRow[]>`
+      UPDATE public.stored_file_cleanup_jobs
+      SET status = ${nextStatus},
+          attempts = ${params.attempts},
+          next_attempt_at = ${nextAttemptAt},
+          lease_owner = NULL,
+          lease_expires_at = NULL,
+          last_error = ${sanitizedError},
+          completed_at = ${completedAt},
+          updated_at = NOW()
+      WHERE id = ${params.id}::uuid
+        AND status = 'processing'
+        AND lease_owner = ${params.workerId}
+      RETURNING *
+    `;
+    if (rows.length === 0) return { record: null, status: 'lease_lost' };
+    return { record: mapCleanupJobRow(rows[0]), status: nextStatus };
+  }
+
+  async listDue(now: Date, limit: number): Promise<CleanupFailureRecord[]> {
+    const safeLimit = Math.min(Math.max(0, limit), MAX_PURGE_BATCH_SIZE);
+    const rows = await this.client.$queryRaw<CleanupJobDbRow[]>`
+      SELECT *
+      FROM public.stored_file_cleanup_jobs
+      WHERE (
+        (status IN ('pending', 'retrying') AND next_attempt_at <= ${now})
+        OR (status = 'processing' AND lease_expires_at <= ${now})
+      )
+      ORDER BY next_attempt_at ASC, created_at ASC, id ASC
+      LIMIT ${safeLimit}
+    `;
+    return rows.map(mapCleanupJobRow);
+  }
+
+  async listDeadLetter(limit = 50): Promise<CleanupFailureRecord[]> {
+    const safeLimit = Math.min(Math.max(1, limit), MAX_PURGE_BATCH_SIZE);
+    const rows = await this.client.$queryRaw<CleanupJobDbRow[]>`
+      SELECT *
+      FROM public.stored_file_cleanup_jobs
+      WHERE status = 'dead_letter'
+      ORDER BY updated_at DESC, id ASC
+      LIMIT ${safeLimit}
+    `;
+    return rows.map(mapCleanupJobRow);
+  }
+
+  async update(
+    id: string,
+    patch: Partial<
+      Pick<
+        CleanupFailureRecord,
+        'attempts' | 'status' | 'nextAttemptAt' | 'leaseOwner' | 'leaseExpiresAt' | 'lastError' | 'updatedAt' | 'completedAt'
+      >
+    >
+  ): Promise<CleanupFailureRecord | null> {
+    const normalizedStatus =
+      patch.status === 'succeeded'
+        ? 'completed'
+        : patch.status === 'exhausted'
+          ? 'dead_letter'
+          : patch.status;
+    const sanitizedError =
+      patch.lastError !== undefined
+        ? patch.lastError === null
+          ? null
+          : sanitizeCleanupErrorMessage(patch.lastError)
+        : undefined;
+
+    const updated = await this.client.stored_file_cleanup_jobs.updateMany({
+      where: { id },
+      data: {
+        ...(patch.attempts !== undefined ? { attempts: patch.attempts } : {}),
+        ...(normalizedStatus !== undefined ? { status: normalizedStatus } : {}),
+        ...(patch.nextAttemptAt !== undefined ? { next_attempt_at: patch.nextAttemptAt } : {}),
+        ...(patch.leaseOwner !== undefined ? { lease_owner: patch.leaseOwner } : {}),
+        ...(patch.leaseExpiresAt !== undefined ? { lease_expires_at: patch.leaseExpiresAt } : {}),
+        ...(sanitizedError !== undefined ? { last_error: sanitizedError } : {}),
+        ...(patch.completedAt !== undefined ? { completed_at: patch.completedAt } : {}),
+      },
+    });
+    if (updated.count === 0) return null;
+    const row = await this.client.stored_file_cleanup_jobs.findUnique({ where: { id } });
+    return row ? mapCleanupJobRow(row as unknown as CleanupJobDbRow) : null;
+  }
+}
+
+/**
+ * Default global reference checker backed by PostgreSQL's narrow
+ * `SECURITY DEFINER` function `public.cfms_count_storage_key_references`.
+ */
+export const createDefaultGlobalReferenceChecker = (
+  client: PrismaClient | Prisma.TransactionClient = prisma
+): GlobalReferenceChecker => ({ storageBackend, storageKey }) =>
+  getGlobalStorageKeyReferenceCount({ storageBackend, storageKey }, client);
 
 export type GlobalReferenceChecker = (params: {
   storageBackend: string;
@@ -457,8 +810,9 @@ export const runRetentionPurge = async (
   const startedAtDate = params.now ?? new Date();
   const startedMs = Date.now();
   const auditSink = params.auditSink ?? defaultAuditSink;
+  const effectiveGlobalReferenceChecker: GlobalReferenceChecker | undefined = params.globalReferenceChecker;
 
-  if (!dryRun && !hasGlobalVisibility && typeof params.globalReferenceChecker !== 'function') {
+  if (!dryRun && !hasGlobalVisibility && typeof effectiveGlobalReferenceChecker !== 'function') {
     throw new ApiError(
       409,
       'لا يمكن تنفيذ الحذف النهائي دون آلية تحقق عالمية من المراجع عبر المؤسسات',
@@ -504,9 +858,9 @@ export const runRetentionPurge = async (
       excludeFileId: number,
       db: PrismaClient | Prisma.TransactionClient
     ): Promise<number> => {
-      if (params.globalReferenceChecker) {
+      if (effectiveGlobalReferenceChecker) {
         // Checker returns total references across ALL orgs/tables including self.
-        const globalTotal = await params.globalReferenceChecker({ storageBackend, storageKey });
+        const globalTotal = await effectiveGlobalReferenceChecker({ storageBackend, storageKey });
         if (!Number.isSafeInteger(globalTotal) || globalTotal < 0) {
           throw new Error('Global reference checker returned invalid count');
         }
@@ -546,7 +900,7 @@ export const runRetentionPurge = async (
         where: { parent_file_id: candidate.id },
       });
       const otherRefs =
-        dryRun && !hasGlobalVisibility && !params.globalReferenceChecker
+        dryRun && !hasGlobalVisibility && !effectiveGlobalReferenceChecker
           ? 0
           : await countOtherReferences(candidate.storage_backend, candidate.storage_key, candidate.id, client);
 
@@ -674,15 +1028,22 @@ export const runRetentionPurge = async (
             }
           }
         } catch (cleanupErr) {
-          const errorMessage = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+          const errorMessage = sanitizeCleanupErrorMessage(cleanupErr);
           if (params.retryQueue) {
             await params.retryQueue.enqueue({
+              scope:
+                params.actor.scope === 'tenant'
+                  ? 'tenant'
+                  : params.actor.scope === 'global_maintenance'
+                    ? 'global'
+                    : 'platform',
               operation: 'retention_purge',
               fileId: committed.row.id,
               organizationId: committed.row.organization_id,
               storageBackend: committed.row.storage_backend,
               storageKey: committed.row.storage_key,
               lastError: errorMessage,
+              createdByUid: params.actor.userId ?? null,
               now: startedAtDate,
             });
             queuedForRetry = true;
@@ -765,16 +1126,20 @@ export interface RetryQueueRunResult {
   retried: number;
   exhausted: number;
   skippedReferenced: number;
+  leaseLost?: number;
   interrupted: boolean;
   durationMs: number;
 }
 
 /**
  * Processes due post-commit cleanup failures with bounded attempts, exponential
- * backoff, non-overlapping scope locking, and reference-safety checks.
+ * backoff, durable multi-worker lease claiming (when backed by
+ * `PostgresCleanupJobQueue`), and global reference-safety checks.
  */
 export const processCleanupRetryQueue = async (params: {
   queue: CleanupFailureQueue;
+  workerId?: string;
+  leaseDurationMs?: number;
   scopeKey?: string;
   batchSize?: number;
   retryPolicy?: CleanupRetryPolicy;
@@ -788,19 +1153,30 @@ export const processCleanupRetryQueue = async (params: {
   const retryPolicy = params.retryPolicy ?? DEFAULT_CLEANUP_RETRY_POLICY;
   const now = params.now ?? new Date();
   const startedMs = Date.now();
+  const isDurable = params.queue instanceof PostgresCleanupJobQueue;
+  const workerId = params.workerId?.trim() || `worker-${process.pid}`;
 
-  return withCleanupJobLock(scopeKey, async () => {
+  const execute = async (): Promise<RetryQueueRunResult> => {
     const result: RetryQueueRunResult = {
       attempted: 0,
       succeeded: 0,
       retried: 0,
       exhausted: 0,
       skippedReferenced: 0,
+      ...(isDurable ? { leaseLost: 0 } : {}),
       interrupted: false,
       durationMs: 0,
     };
 
-    const due = await params.queue.listDue(now, batchSize);
+    const due = isDurable
+      ? await (params.queue as PostgresCleanupJobQueue).claimDueBatch({
+          workerId,
+          leaseDurationMs: params.leaseDurationMs,
+          limit: batchSize,
+          now,
+        })
+      : await params.queue.listDue(now, batchSize);
+
     for (const item of due) {
       if (params.signal?.aborted) {
         result.interrupted = true;
@@ -809,55 +1185,73 @@ export const processCleanupRetryQueue = async (params: {
 
       result.attempted += 1;
       const nextAttempt = item.attempts + 1;
+      const maxAttempts = Math.min(item.maxAttempts, retryPolicy.maxAttempts);
 
-      try {
-        if (!isSafeStorageKey(item.storageKey)) {
-          await params.queue.update(item.id, {
+      const completeJob = async (status: 'completed' | 'skipped_referenced'): Promise<boolean> => {
+        if (isDurable) {
+          const updated = await (params.queue as PostgresCleanupJobQueue).completeClaimed({
+            id: item.id,
+            workerId,
             attempts: nextAttempt,
-            status: 'exhausted',
-            lastError: 'Unsafe storage key',
-            updatedAt: now,
+            status,
+            now,
           });
-          result.exhausted += 1;
-          continue;
+          if (!updated) {
+            result.leaseLost = (result.leaseLost ?? 0) + 1;
+            return false;
+          }
+          return true;
         }
-
-        const refs = await params.referenceChecker({
-          storageBackend: item.storageBackend,
-          storageKey: item.storageKey,
-        });
-        if (!Number.isSafeInteger(refs) || refs < 0) {
-          throw new Error('Reference checker returned invalid count');
-        }
-        if (refs > 0) {
-          await params.queue.update(item.id, {
-            attempts: nextAttempt,
-            status: 'skipped_referenced',
-            lastError: null,
-            updatedAt: now,
-          });
-          result.skippedReferenced += 1;
-          continue;
-        }
-
-        const driver = getStorageDriver(item.storageBackend, params.storageOptions);
-        // `remove` returns true if deleted, false if already absent (ENOENT is idempotent success).
-        await driver.remove(item.storageKey);
         await params.queue.update(item.id, {
           attempts: nextAttempt,
-          status: 'succeeded',
+          status: status === 'completed' ? 'succeeded' : 'skipped_referenced',
           lastError: null,
           updatedAt: now,
         });
-        result.succeeded += 1;
-      } catch (err) {
-        const errorMessage = err instanceof Error ? err.message : String(err);
-        const maxAttempts = Math.min(item.maxAttempts, retryPolicy.maxAttempts);
-        if (nextAttempt >= maxAttempts) {
+        return true;
+      };
+
+      const failJob = async (errorMessage: string, forceDeadLetter = false): Promise<void> => {
+        const sanitized = sanitizeCleanupErrorMessage(errorMessage);
+        if (isDurable) {
+          const outcome = await (params.queue as PostgresCleanupJobQueue).failClaimed({
+            id: item.id,
+            workerId,
+            attempts: nextAttempt,
+            maxAttempts: forceDeadLetter ? nextAttempt : maxAttempts,
+            lastError: sanitized,
+            retryPolicy,
+            now,
+          });
+          if (outcome.status === 'lease_lost') {
+            result.leaseLost = (result.leaseLost ?? 0) + 1;
+            return;
+          }
+          if (outcome.status === 'dead_letter') {
+            result.exhausted += 1;
+            emitGovernanceLog({
+              event: 'stored_file_cleanup_retry_exhausted',
+              jobId: item.id,
+              operation: item.operation,
+              fileId: item.fileId,
+              organizationId: item.organizationId,
+              storageBackend: item.storageBackend,
+              storageKey: item.storageKey,
+              attempts: nextAttempt,
+              error: sanitized,
+              retryable: false,
+            });
+          } else {
+            result.retried += 1;
+          }
+          return;
+        }
+
+        if (forceDeadLetter || nextAttempt >= maxAttempts) {
           await params.queue.update(item.id, {
             attempts: nextAttempt,
             status: 'exhausted',
-            lastError: errorMessage,
+            lastError: sanitized,
             updatedAt: now,
           });
           result.exhausted += 1;
@@ -870,7 +1264,7 @@ export const processCleanupRetryQueue = async (params: {
             storageBackend: item.storageBackend,
             storageKey: item.storageKey,
             attempts: nextAttempt,
-            error: errorMessage,
+            error: sanitized,
             retryable: false,
           });
         } else {
@@ -879,15 +1273,52 @@ export const processCleanupRetryQueue = async (params: {
             attempts: nextAttempt,
             status: 'retrying',
             nextAttemptAt: new Date(now.getTime() + delayMs),
-            lastError: errorMessage,
+            lastError: sanitized,
             updatedAt: now,
           });
           result.retried += 1;
         }
+      };
+
+      try {
+        if (!isSafeStorageKey(item.storageKey)) {
+          await failJob('Unsafe storage key', true);
+          continue;
+        }
+
+        const refs = await params.referenceChecker({
+          storageBackend: item.storageBackend,
+          storageKey: item.storageKey,
+        });
+        if (!Number.isSafeInteger(refs) || refs < 0) {
+          throw new Error('Reference checker returned invalid count');
+        }
+        if (refs > 0) {
+          if (await completeJob('skipped_referenced')) {
+            result.skippedReferenced += 1;
+          }
+          continue;
+        }
+
+        const driver = getStorageDriver(item.storageBackend, params.storageOptions);
+        // `remove` returns true if deleted, false if already absent (ENOENT is idempotent success).
+        await driver.remove(item.storageKey);
+        if (await completeJob('completed')) {
+          result.succeeded += 1;
+        }
+      } catch (err) {
+        await failJob(err instanceof Error ? err.message : String(err));
       }
     }
 
     result.durationMs = Math.max(0, Date.now() - startedMs);
     return result;
-  });
+  };
+
+  // Durable PostgreSQL queues coordinate across multiple workers via FOR UPDATE SKIP LOCKED
+  // and leases — do not block concurrent workers with an in-process Set lock.
+  if (isDurable) {
+    return execute();
+  }
+  return withCleanupJobLock(scopeKey, execute);
 };

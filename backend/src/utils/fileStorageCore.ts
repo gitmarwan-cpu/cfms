@@ -510,6 +510,18 @@ export const readBinaryFromStorage = async (
   return { filePath: targetPath, buffer, size };
 };
 
+const isErrnoCode = (err: unknown, codes: ReadonlyArray<string>): boolean => {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: unknown }).code;
+  return typeof code === 'string' && codes.includes(code);
+};
+
+/**
+ * Safely unlinks a regular file inside the resolved storage root.
+ * - Returns `true` if the file existed and was deleted.
+ * - Returns `false` if the file was already absent (`ENOENT` / `ENOTDIR`) or the key is invalid.
+ * - Throws on non-regular files (symlinks, directories), boundary escapes, and genuine I/O or permission errors.
+ */
 export const unlinkPhysicalFile = async (
   storageKey: string,
   options: StorageOptions = {}
@@ -518,14 +530,36 @@ export const unlinkPhysicalFile = async (
   const targetPath = resolveStoragePath(storageKey, { ...options, storageRoot: root });
   if (!targetPath) return false;
 
-  const size = await assertRegularFileWithinRoot(targetPath, root);
-  if (size === null) return false;
+  let lstat: fs.Stats;
+  try {
+    lstat = await fsPromises.lstat(targetPath);
+  } catch (err) {
+    if (isErrnoCode(err, ['ENOENT', 'ENOTDIR'])) {
+      return false;
+    }
+    throw err;
+  }
+
+  if (lstat.isSymbolicLink() || !lstat.isFile()) {
+    throw new Error('Refusing to unlink non-regular file inside storage root');
+  }
+
+  const [realRoot, realTarget] = await Promise.all([
+    fsPromises.realpath(root),
+    fsPromises.realpath(targetPath),
+  ]);
+  if (!isPathInsideDirectory(realTarget, realRoot) || realTarget === realRoot) {
+    throw new Error('Refusing to unlink file outside storage root');
+  }
 
   try {
     await fsPromises.unlink(targetPath);
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    if (isErrnoCode(err, ['ENOENT', 'ENOTDIR'])) {
+      return false;
+    }
+    throw err;
   }
 };
 

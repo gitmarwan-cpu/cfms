@@ -136,6 +136,21 @@ const mockPrisma = {
       mockStoredFilesRows.set(existing.id, updated);
       return { ...updated };
     }),
+    updateMany: jest.fn(async ({ where, data }) => {
+      let count = 0;
+      for (const [id, row] of mockStoredFilesRows.entries()) {
+        if (!matchesWhere(row, where)) continue;
+        mockStoredFilesRows.set(id, {
+          ...row,
+          ...(data.deleted_at !== undefined ? { deleted_at: data.deleted_at } : {}),
+          ...(data.deleted_uid !== undefined ? { deleted_uid: data.deleted_uid } : {}),
+          ...(data.write_uid !== undefined ? { write_uid: data.write_uid } : {}),
+          write_date: new Date(),
+        });
+        count += 1;
+      }
+      return { count };
+    }),
     delete: jest.fn(async ({ where }) => {
       const existing = mockStoredFilesRows.get(where.id);
       if (!existing) throw new Error('row not found');
@@ -166,10 +181,19 @@ const mockPrisma = {
       mockOrganizations.set(where.id, updated);
       return { ...updated };
     }),
+    updateMany: jest.fn(async ({ where, data }) => {
+      let count = 0;
+      for (const [id, org] of mockOrganizations.entries()) {
+        if (!matchesWhere(org, where)) continue;
+        mockOrganizations.set(id, { ...org, ...data });
+        count += 1;
+      }
+      return { count };
+    }),
   },
   $queryRaw: jest.fn(async (strings, ...values) => {
     const sql = Array.isArray(strings) ? strings.join('?') : String(strings);
-    if (/SELECT\s+id\s+FROM\s+stored_files\s+WHERE\s+id\s*=\s*\?\s+FOR\s+UPDATE/i.test(sql)) {
+    if (/SELECT\s+id\s+FROM\s+stored_files\s+WHERE\s+id\s*=\s*\?\s+FOR\s+(?:UPDATE|SHARE)/i.test(sql)) {
       const targetId = values[0];
       lockQueries.push({ sql, targetId });
       if (typeof nextBeforeLockHook === 'function') {
@@ -179,6 +203,27 @@ const mockPrisma = {
       }
       const row = mockStoredFilesRows.get(targetId);
       return row ? [{ id: row.id }] : [];
+    }
+    if (/SELECT\s+id,\s*checksum,\s*is_public\s+FROM\s+stored_files\s+WHERE\s+organization_id\s*=\s*\?/i.test(sql)) {
+      const [orgId, entityType, entityId, fieldName] = values;
+      lockQueries.push({ sql, targetId: orgId });
+      if (typeof nextBeforeLockHook === 'function') {
+        const hook = nextBeforeLockHook;
+        nextBeforeLockHook = null;
+        await hook(orgId);
+      }
+      return [...mockStoredFilesRows.values()]
+        .filter(
+          (row) =>
+            row.organization_id === orgId
+            && row.entity_type === entityType
+            && row.entity_id === entityId
+            && row.field_name === fieldName
+            && row.deleted_at === null
+            && row.parent_file_id === null
+        )
+        .sort((a, b) => b.id - a.id)
+        .map((row) => ({ id: row.id, checksum: row.checksum, is_public: Boolean(row.is_public) }));
     }
     throw new Error(`Unexpected $queryRaw SQL in mock: ${sql}`);
   }),
@@ -205,6 +250,10 @@ const mockPrisma = {
           markWrite();
           return mockPrisma.stored_files.update(args);
         },
+        updateMany: async (args) => {
+          markWrite();
+          return mockPrisma.stored_files.updateMany(args);
+        },
         delete: async (args) => {
           markWrite();
           return mockPrisma.stored_files.delete(args);
@@ -215,6 +264,10 @@ const mockPrisma = {
         update: async (args) => {
           markWrite();
           return mockPrisma.organizations.update(args);
+        },
+        updateMany: async (args) => {
+          markWrite();
+          return mockPrisma.organizations.updateMany(args);
         },
       },
     };
@@ -1368,5 +1421,242 @@ describe('File storage concurrency races (Phase 1)', () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+});
+
+describe('Phase 2: storage lifecycle consistency, restore integrity, cleanup errors, and reference counting', () => {
+  it('deactivates managed logo and blocks public endpoint on updateOrganization(logoUrl: null | external), rejects stale internal URL, and syncs slug changes', async () => {
+    const uploaded = await organizationService.uploadOrganizationLogo(
+      1,
+      { buffer: VALID_PNG, originalname: 'brand.png', mimetype: 'image/png' },
+      77
+    );
+    expect(await organizationService.getOrganizationLogoFile(1)).not.toBeNull();
+
+    // 1. Slug change rewrites logo_url using the active managed logo checksum
+    const renamed = await organizationService.updateOrganization(1, { slug: 'org-one-new' }, 77);
+    expect(renamed.logoUrl).toBe(`/api/public/org-one-new/organization/logo?v=${uploaded.file.checksum.slice(0, 12)}`);
+    expect(await organizationService.getOrganizationLogoFile(1)).not.toBeNull();
+
+    // 2. Stale/mismatched internal logoUrl is rejected with 422
+    await expect(
+      organizationService.updateOrganization(1, { logoUrl: '/api/public/org-one-new/organization/logo?v=deadbeef0000' }, 77)
+    ).rejects.toMatchObject({ statusCode: 422 });
+
+    // 3. Stale logo_url in DB prevents serving an unrelated managed logo via public helper
+    mockOrganizations.set(1, { ...mockOrganizations.get(1), logo_url: '/api/public/org-one-new/organization/logo?v=000000000000' });
+    expect(await organizationService.getOrganizationLogoFile(1)).toBeNull();
+    mockOrganizations.set(1, { ...mockOrganizations.get(1), logo_url: renamed.logoUrl });
+    expect(await organizationService.getOrganizationLogoFile(1)).not.toBeNull();
+
+    // 4. Updating logoUrl to null soft-deletes the active managed logo and hides public endpoint
+    await organizationService.updateOrganization(1, { logoUrl: null }, 88);
+    expect(mockOrganizations.get(1).logo_url).toBeNull();
+    expect(mockStoredFilesRows.get(uploaded.file.id).deleted_at).not.toBeNull();
+    expect(mockStoredFilesRows.get(uploaded.file.id).deleted_uid).toBe(88);
+    expect(await organizationService.getOrganizationLogoFile(1)).toBeNull();
+
+    // 5. Restore logo atomically restores organizations.logo_url with current slug
+    const actor = { scope: 'tenant', organizationId: 1, userId: 88 };
+    const restored = await fileStorageService.restoreFile({
+      fileId: uploaded.file.id,
+      actor,
+      authorize: allowAll,
+    });
+    expect(restored.deletedAt).toBeNull();
+    expect(mockOrganizations.get(1).logo_url).toBe(`/api/public/org-one-new/organization/logo?v=${uploaded.file.checksum.slice(0, 12)}`);
+    expect(await organizationService.getOrganizationLogoFile(1)).not.toBeNull();
+
+    // 6. Updating logoUrl to an external URL soft-deletes active managed logo and hides public endpoint
+    await organizationService.updateOrganization(1, { logoUrl: 'https://cdn.example.org/brand.png' }, 99);
+    expect(mockOrganizations.get(1).logo_url).toBe('https://cdn.example.org/brand.png');
+    expect(mockStoredFilesRows.get(uploaded.file.id).deleted_at).not.toBeNull();
+    expect(await organizationService.getOrganizationLogoFile(1)).toBeNull();
+  });
+
+  it('rejects restoring a file whose physical payload is missing and blocks restoring a variant while its parent is soft-deleted', async () => {
+    const actor = { scope: 'tenant', organizationId: 1, userId: 50 };
+
+    // Missing physical file blocks restore with 409 and keeps row soft-deleted
+    const logo = await organizationService.uploadOrganizationLogo(
+      1,
+      { buffer: VALID_PNG, originalname: 'gone.png', mimetype: 'image/png' },
+      50
+    );
+    const logoRow = mockStoredFilesRows.get(logo.file.id);
+    await organizationService.deleteOrganizationLogo(1, 50);
+    await fileStorageService.unlinkPhysicalFile(logoRow.storage_key);
+
+    await expect(
+      fileStorageService.restoreFile({ fileId: logo.file.id, actor, authorize: allowAll })
+    ).rejects.toMatchObject({ statusCode: 409 });
+    expect(mockStoredFilesRows.get(logo.file.id).deleted_at).not.toBeNull();
+    expect(mockOrganizations.get(1).logo_url).toBeNull();
+
+    // Private logo restoration does not expose logo_url publicly
+    const privActor = { scope: 'tenant', organizationId: 2, userId: 50 };
+    const privLogo = await fileStorageService.storeFile({
+      actor: privActor,
+      entity: { entityType: 'organization', entityId: 2, fieldName: 'logo' },
+      isPublic: false,
+      file: { buffer: VALID_PNG, originalFilename: 'priv.png', declaredMimeType: 'image/png' },
+      authorizeEntity: allowAll,
+    });
+    await fileStorageService.softDeleteFile({ fileId: privLogo.id, actor: privActor, authorize: allowAll });
+    await fileStorageService.restoreFile({ fileId: privLogo.id, actor: privActor, authorize: allowAll });
+    expect(mockOrganizations.get(2).logo_url).toBeNull();
+
+    // Variant cannot be restored while its parent is soft-deleted
+    const parent = await fileStorageService.storeFile({
+      actor,
+      entity: { entityType: 'evidence', entityId: 777, fieldName: 'documents' },
+      file: { buffer: VALID_PNG, originalFilename: 'parent.png', declaredMimeType: 'image/png' },
+      authorizeEntity: allowAll,
+    });
+    const variant = await fileStorageService.storeFileVariant({
+      parentFileId: parent.id,
+      variantKind: 'thumbnail',
+      actor,
+      file: { buffer: VALID_WEBP, originalFilename: 'thumb.webp', declaredMimeType: 'image/webp' },
+      authorize: allowAll,
+    });
+    await fileStorageService.softDeleteFile({ fileId: variant.id, actor, authorize: allowAll });
+    await fileStorageService.softDeleteFile({ fileId: parent.id, actor, authorize: allowAll });
+
+    await expect(
+      fileStorageService.restoreFile({ fileId: variant.id, actor, authorize: allowAll })
+    ).rejects.toMatchObject({ statusCode: 409 });
+    expect(mockStoredFilesRows.get(variant.id).deleted_at).not.toBeNull();
+
+    // Restoring parent first allows variant restoration
+    await fileStorageService.restoreFile({ fileId: parent.id, actor, authorize: allowAll });
+    const restoredVariant = await fileStorageService.restoreFile({ fileId: variant.id, actor, authorize: allowAll });
+    expect(restoredVariant.deletedAt).toBeNull();
+  });
+
+  it('treats ENOENT idempotently, throws on genuine unlink failures, logs rollback cleanup failures while preserving the original error, and fails closed on incomplete reference counts', async () => {
+    // 1. ENOENT is idempotent (returns false without throwing)
+    expect(await fileStorageService.unlinkPhysicalFile('aa/does-not-exist-00000000000000000000000000000000.png')).toBe(false);
+
+    // 2. Non-regular target (directory) throws instead of silently returning false
+    const dirBucket = path.join(storageRoot, 'dd');
+    const dirKey = 'dd/not-a-file.png';
+    fs.mkdirSync(path.join(storageRoot, dirKey), { recursive: true });
+    try {
+      await expect(fileStorageService.unlinkPhysicalFile(dirKey)).rejects.toThrow(/non-regular/i);
+    } finally {
+      fs.rmSync(dirBucket, { recursive: true, force: true });
+    }
+
+    // 3. Rollback cleanup failure during storeFile logs structured retryable warning AND preserves original DB error
+    const failingRollbackBackend = 'mock_rollback_throw';
+    fileStorageService.registerStorageDriver(failingRollbackBackend, () => ({
+      backendName: failingRollbackBackend,
+      ensureReady: async () => storageRoot,
+      write: async (buf, mime) => {
+        const res = await fileStorageService.getStorageDriver('local').write(buf, mime);
+        return { ...res, backendName: failingRollbackBackend };
+      },
+      read: async (k) => fileStorageService.getStorageDriver('local').read(k),
+      resolveLocalPath: async (k) => fileStorageService.getStorageDriver('local').resolveLocalPath(k),
+      exists: async (k) => fileStorageService.getStorageDriver('local').exists(k),
+      remove: async () => {
+        throw new Error('simulated rollback unlink error');
+      },
+    }));
+
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      forceNextCreateFail = true;
+      await expect(
+        fileStorageService.storeFile({
+          actor: { scope: 'tenant', organizationId: 1, userId: 1 },
+          entity: { entityType: 'evidence', entityId: 888, fieldName: 'documents' },
+          file: { buffer: VALID_PNG, originalFilename: 'rb.png', declaredMimeType: 'image/png' },
+          backendName: failingRollbackBackend,
+          authorizeEntity: allowAll,
+        })
+      ).rejects.toThrow('simulated db create failure');
+
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const parsed = JSON.parse(warnSpy.mock.calls[0][0]);
+      expect(parsed).toMatchObject({
+        event: 'stored_file_rollback_cleanup_failed',
+        operation: 'create',
+        fileId: null,
+        organizationId: 1,
+        storageBackend: failingRollbackBackend,
+        retryable: true,
+      });
+    } finally {
+      warnSpy.mockRestore();
+    }
+
+    // 4. Reference counting fails closed if complaint_attachments delegate is missing or returns invalid count
+    const f = await fileStorageService.storeFile({
+      actor: { scope: 'tenant', organizationId: 1, userId: 1 },
+      entity: { entityType: 'evidence', entityId: 889, fieldName: 'documents' },
+      file: { buffer: VALID_PNG, originalFilename: 'keep-me.png', declaredMimeType: 'image/png' },
+      authorizeEntity: allowAll,
+    });
+    const fPath = fileStorageService.resolveStoragePath(f.storageKey);
+
+    const brokenClient = {
+      stored_files: { count: async () => 0 },
+    };
+    await expect(
+      fileStorageService.deletePhysicalFileIfUnreferenced(f.storageKey, brokenClient, {}, 'local')
+    ).rejects.toThrow(/legacy complaint_attachments/i);
+    expect(fs.existsSync(fPath)).toBe(true);
+
+    const invalidCountClient = {
+      stored_files: { count: async () => Number.NaN },
+      complaint_attachments: { count: async () => 0 },
+    };
+    await expect(
+      fileStorageService.deletePhysicalFileIfUnreferenced(f.storageKey, invalidCountClient, {}, 'local')
+    ).rejects.toThrow(/valid stored_files reference count/i);
+    expect(fs.existsSync(fPath)).toBe(true);
+
+    // 5. Backend-scoped reference count distinguishes storage_backend
+    expect((await fileStorageService.getFileReferenceCount(f.storageKey, mockPrisma, 'local')).totalCount).toBe(1);
+    expect((await fileStorageService.getFileReferenceCount(f.storageKey, mockPrisma, 'other_backend')).totalCount).toBe(0);
+  });
+
+  it('allows slug-only update with no logo, and rejects with 409 when a first logo upload commits concurrently', async () => {
+    // 1. Normal slug-only update with no logo and no concurrent upload succeeds
+    const cleanRename = await organizationService.updateOrganization(1, { slug: 'org-one-clean' }, 77);
+    expect(cleanRename.slug).toBe('org-one-clean');
+    expect(cleanRename.logoUrl).toBeNull();
+    expect(mockOrganizations.get(1).slug).toBe('org-one-clean');
+    expect(mockOrganizations.get(1).logo_url).toBeNull();
+
+    // 2. Concurrent first logo upload commits after lockActiveOrganizationLogoRows returns []
+    //    and before organizations.update inside updateOrganization({ slug })
+    const defaultFindUnique = mockPrisma.organizations.findUnique.getMockImplementation();
+    let uploadedDuringRace = null;
+    // Call 1 is the initial read in updateOrganization; call 2 is inside tx after lockActiveOrganizationLogoRows
+    mockPrisma.organizations.findUnique
+      .mockImplementationOnce(defaultFindUnique)
+      .mockImplementationOnce(async (args) => {
+        uploadedDuringRace = await organizationService.uploadOrganizationLogo(
+          1,
+          { buffer: VALID_PNG, originalname: 'first-race.png', mimetype: 'image/png' },
+          88
+        );
+        return defaultFindUnique(args);
+      });
+
+    await expect(
+      organizationService.updateOrganization(1, { slug: 'org-one-raced' }, 77)
+    ).rejects.toMatchObject({ statusCode: 409 });
+
+    // Slug change rolled back; concurrently uploaded logo and its URL stay consistent
+    expect(uploadedDuringRace).not.toBeNull();
+    expect(mockOrganizations.get(1).slug).toBe('org-one-clean');
+    expect(mockOrganizations.get(1).logo_url).toBe(
+      `/api/public/org-one-clean/organization/logo?v=${uploadedDuringRace.file.checksum.slice(0, 12)}`
+    );
+    expect(await organizationService.getOrganizationLogoFile(1)).not.toBeNull();
   });
 });

@@ -956,4 +956,164 @@ describe('Centralized file storage PostgreSQL RLS, audit trigger, and FK integri
       }
     }
   });
+
+  it('enforces Phase 2 logo lifecycle consistency, restore integrity, and RLS-scoped reference checks in PostgreSQL', async () => {
+    const p2Org = await createOrganization({ legalName: 'Phase 2 Org', slug: `phase2-org-${Date.now()}` });
+    const actor = { scope: 'tenant', organizationId: p2Org.id, userId: userA.id };
+
+    // 1. Upload logo -> slug update -> stale internal URL rejected -> null clears managed logo -> restore resyncs logo_url -> external URL deactivates managed logo
+    const uploaded = await runWithRlsContext({ mode: 'tenant', organizationId: p2Org.id }, () =>
+      organizationService.uploadOrganizationLogo(
+        p2Org.id,
+        { buffer: VALID_PNG, originalname: 'p2.png', mimetype: 'image/png' },
+        userA.id
+      )
+    );
+    createdTenantFiles.push({ id: uploaded.file.id, organizationId: p2Org.id });
+
+    const newSlug = `phase2-renamed-${Date.now()}`;
+    const renamed = await runWithRlsContext({ mode: 'tenant', organizationId: p2Org.id }, () =>
+      organizationService.updateOrganization(p2Org.id, { slug: newSlug }, userA.id)
+    );
+    expect(renamed.logoUrl).toBe(`/api/public/${newSlug}/organization/logo?v=${uploaded.file.checksum.slice(0, 12)}`);
+    const servedAfterSlug = await runWithRlsContext({ mode: 'tenant', organizationId: p2Org.id }, () =>
+      organizationService.getOrganizationLogoFile(p2Org.id)
+    );
+    expect(servedAfterSlug).not.toBeNull();
+    expect(servedAfterSlug.metadata.id).toBe(uploaded.file.id);
+
+    await expect(
+      runWithRlsContext({ mode: 'tenant', organizationId: p2Org.id }, () =>
+        organizationService.updateOrganization(p2Org.id, { logoUrl: `/api/public/${newSlug}/organization/logo?v=bad000000000` }, userA.id)
+      )
+    ).rejects.toMatchObject({ statusCode: 422 });
+
+    await runWithRlsContext({ mode: 'tenant', organizationId: p2Org.id }, () =>
+      organizationService.updateOrganization(p2Org.id, { logoUrl: null }, userB.id)
+    );
+    expect((await prisma.organizations.findUnique({ where: { id: p2Org.id } })).logo_url).toBeNull();
+    expect((await runWithRlsContext({ mode: 'tenant', organizationId: p2Org.id }, () =>
+      prisma.stored_files.findUnique({ where: { id: uploaded.file.id } })
+    )).deleted_at).not.toBeNull();
+    expect(await runWithRlsContext({ mode: 'tenant', organizationId: p2Org.id }, () =>
+      organizationService.getOrganizationLogoFile(p2Org.id)
+    )).toBeNull();
+
+    // Restore resyncs logo_url atomically with current slug
+    await runWithRlsContext({ mode: 'tenant', organizationId: p2Org.id }, () =>
+      fileStorageService.restoreFile({ fileId: uploaded.file.id, actor, authorize: allowAll })
+    );
+    expect((await prisma.organizations.findUnique({ where: { id: p2Org.id } })).logo_url).toBe(
+      `/api/public/${newSlug}/organization/logo?v=${uploaded.file.checksum.slice(0, 12)}`
+    );
+
+    // External URL deactivates managed logo and blocks public managed endpoint
+    await runWithRlsContext({ mode: 'tenant', organizationId: p2Org.id }, () =>
+      organizationService.updateOrganization(p2Org.id, { logoUrl: 'https://cdn.example.org/p2.png' }, userB.id)
+    );
+    expect((await prisma.organizations.findUnique({ where: { id: p2Org.id } })).logo_url).toBe('https://cdn.example.org/p2.png');
+    expect((await runWithRlsContext({ mode: 'tenant', organizationId: p2Org.id }, () =>
+      prisma.stored_files.findUnique({ where: { id: uploaded.file.id } })
+    )).deleted_at).not.toBeNull();
+    expect(await runWithRlsContext({ mode: 'tenant', organizationId: p2Org.id }, () =>
+      organizationService.getOrganizationLogoFile(p2Org.id)
+    )).toBeNull();
+
+    // 2. Concurrent upload vs delete and upload vs updateOrganization(logoUrl: null) always leave DB consistent
+    const concOrg = await createOrganization({ legalName: 'Phase 2 Conc', slug: `p2-conc-${Date.now()}` });
+    for (let i = 0; i < 4; i += 1) {
+      await Promise.allSettled([
+        runWithRlsContext({ mode: 'tenant', organizationId: concOrg.id }, () =>
+          organizationService.uploadOrganizationLogo(
+            concOrg.id,
+            { buffer: i % 2 === 0 ? VALID_PNG : VALID_JPEG, originalname: `c-${i}.png`, mimetype: i % 2 === 0 ? 'image/png' : 'image/jpeg' },
+            userA.id
+          )
+        ),
+        runWithRlsContext({ mode: 'tenant', organizationId: concOrg.id }, () =>
+          i % 2 === 0
+            ? organizationService.deleteOrganizationLogo(concOrg.id, userB.id)
+            : organizationService.updateOrganization(concOrg.id, { logoUrl: null }, userB.id)
+        ),
+      ]);
+
+      const orgState = await prisma.organizations.findUnique({ where: { id: concOrg.id } });
+      const activeLogos = await runWithRlsContext({ mode: 'tenant', organizationId: concOrg.id }, () =>
+        prisma.stored_files.findMany({
+          where: {
+            organization_id: concOrg.id,
+            entity_type: 'organization',
+            entity_id: concOrg.id,
+            field_name: 'logo',
+            deleted_at: null,
+            parent_file_id: null,
+          },
+        })
+      );
+      expect(activeLogos.length).toBeLessThanOrEqual(1);
+      if (activeLogos.length === 1) {
+        createdTenantFiles.push({ id: activeLogos[0].id, organizationId: concOrg.id });
+        expect(orgState.logo_url).toBe(`/api/public/${concOrg.slug}/organization/logo?v=${activeLogos[0].checksum.slice(0, 12)}`);
+      } else {
+        expect(orgState.logo_url).toBeNull();
+      }
+    }
+
+    // 3. Restore rejects missing physical file and rejects variant restore while parent is soft-deleted
+    const restoreOrg = await createOrganization({ legalName: 'Phase 2 Restore', slug: `p2-rest-${Date.now()}` });
+    const restActor = { scope: 'tenant', organizationId: restoreOrg.id, userId: userA.id };
+    const parentFile = await runWithRlsContext({ mode: 'tenant', organizationId: restoreOrg.id }, () =>
+      fileStorageService.storeFile({
+        actor: restActor,
+        entity: { entityType: 'evidence', entityId: 9101, fieldName: 'documents' },
+        file: { buffer: VALID_PNG, originalFilename: 'p.png', declaredMimeType: 'image/png' },
+        authorizeEntity: allowAll,
+      })
+    );
+    createdTenantFiles.push({ id: parentFile.id, organizationId: restoreOrg.id });
+    const variantFile = await runWithRlsContext({ mode: 'tenant', organizationId: restoreOrg.id }, () =>
+      fileStorageService.storeFileVariant({
+        parentFileId: parentFile.id,
+        variantKind: 'thumbnail',
+        actor: restActor,
+        file: { buffer: VALID_PNG, originalFilename: 'v.png', declaredMimeType: 'image/png' },
+        authorize: allowAll,
+      })
+    );
+    createdTenantFiles.push({ id: variantFile.id, organizationId: restoreOrg.id });
+
+    await runWithRlsContext({ mode: 'tenant', organizationId: restoreOrg.id }, () =>
+      fileStorageService.softDeleteFile({ fileId: variantFile.id, actor: restActor, authorize: allowAll })
+    );
+    await runWithRlsContext({ mode: 'tenant', organizationId: restoreOrg.id }, () =>
+      fileStorageService.softDeleteFile({ fileId: parentFile.id, actor: restActor, authorize: allowAll })
+    );
+
+    await expect(
+      runWithRlsContext({ mode: 'tenant', organizationId: restoreOrg.id }, () =>
+        fileStorageService.restoreFile({ fileId: variantFile.id, actor: restActor, authorize: allowAll })
+      )
+    ).rejects.toMatchObject({ statusCode: 409 });
+
+    // Delete parent physical file -> restore MUST fail with 409 and keep row soft-deleted
+    await fileStorageService.unlinkPhysicalFile(parentFile.storageKey);
+    await expect(
+      runWithRlsContext({ mode: 'tenant', organizationId: restoreOrg.id }, () =>
+        fileStorageService.restoreFile({ fileId: parentFile.id, actor: restActor, authorize: allowAll })
+      )
+    ).rejects.toMatchObject({ statusCode: 409 });
+    expect((await runWithRlsContext({ mode: 'tenant', organizationId: restoreOrg.id }, () =>
+      prisma.stored_files.findUnique({ where: { id: parentFile.id } })
+    )).deleted_at).not.toBeNull();
+
+    // 4. Documented RLS limitation check: tenant B sees 0 refs for tenant A's storage_key
+    const refsAsOwner = await runWithRlsContext({ mode: 'tenant', organizationId: restoreOrg.id }, () =>
+      fileStorageService.getFileReferenceCount(parentFile.storageKey, prisma, parentFile.storageBackend)
+    );
+    const refsAsOtherTenant = await runWithRlsContext({ mode: 'tenant', organizationId: orgB.id }, () =>
+      fileStorageService.getFileReferenceCount(parentFile.storageKey, prisma, parentFile.storageBackend)
+    );
+    expect(refsAsOwner.storedFilesCount).toBe(1);
+    expect(refsAsOtherTenant.storedFilesCount).toBe(0);
+  });
 });

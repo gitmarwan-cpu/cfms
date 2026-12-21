@@ -405,6 +405,13 @@ const RESTORE_CONFLICT_MESSAGE = 'لا يمكن استعادة الملف لوج
 const PARENT_HAS_VARIANTS_MESSAGE = 'لا يمكن الحذف النهائي للملف قبل حذف جميع النسخ المشتقة المرتبطة به';
 
 const ACTIVE_FILE_PURGE_CONFLICT_MESSAGE = 'لا يمكن الحذف النهائي لملف نشط؛ يجب حذفه منطقياً أولاً';
+const RESTORE_MISSING_PAYLOAD_MESSAGE = 'لا يمكن استعادة الملف لأن محتواه الفعلي غير موجود';
+const RESTORE_STORAGE_UNAVAILABLE_MESSAGE = 'تعذر التحقق من وجود محتوى الملف في نظام التخزين';
+const RESTORE_PARENT_UNAVAILABLE_MESSAGE = 'لا يمكن استعادة النسخة المشتقة لأن الملف الأصلي محذوف أو غير متاح';
+const INTERNAL_ORG_LOGO_PATH_PATTERN = /^\/api\/public\/([a-z0-9]+(?:-[a-z0-9]+)*)\/organization\/logo(?:\?v=([a-zA-Z0-9_-]+))?$/;
+
+const buildManagedLogoUrl = (slug: string, checksum: string): string =>
+  `/api/public/${slug}/organization/logo?v=${checksum.slice(0, 12)}`;
 
 const lockStoredFileRow = async (
   tx: Prisma.TransactionClient,
@@ -412,6 +419,16 @@ const lockStoredFileRow = async (
 ): Promise<boolean> => {
   const rows = await tx.$queryRaw<Array<{ id: number }>>`
     SELECT id FROM stored_files WHERE id = ${fileId} FOR UPDATE
+  `;
+  return Array.isArray(rows) && rows.length > 0;
+};
+
+const lockParentStoredFileShared = async (
+  tx: Prisma.TransactionClient,
+  parentFileId: number
+): Promise<boolean> => {
+  const rows = await tx.$queryRaw<Array<{ id: number }>>`
+    SELECT id FROM stored_files WHERE id = ${parentFileId} FOR SHARE
   `;
   return Array.isArray(rows) && rows.length > 0;
 };
@@ -431,6 +448,29 @@ const readLockedStoredFile = async (
   return row ? mapStoredFile(row) : null;
 };
 
+const logStorageCleanupFailure = (details: {
+  event: 'stored_file_post_commit_cleanup_failed' | 'stored_file_rollback_cleanup_failed';
+  operation: 'create' | 'replace' | 'delete' | 'purge';
+  fileId: number | null;
+  organizationId: number | null;
+  storageBackend: string;
+  storageKey: string;
+  error: unknown;
+}): void => {
+  console.warn(
+    JSON.stringify({
+      event: details.event,
+      operation: details.operation,
+      fileId: details.fileId,
+      organizationId: details.organizationId,
+      storageBackend: details.storageBackend,
+      storageKey: details.storageKey,
+      error: details.error instanceof Error ? details.error.message : String(details.error),
+      retryable: true,
+    })
+  );
+};
+
 const cleanupPhysicalFileAfterCommit = async (context: {
   operation: 'replace' | 'delete' | 'purge';
   fileId: number;
@@ -447,20 +487,43 @@ const cleanupPhysicalFileAfterCommit = async (context: {
       context.storageBackend
     );
   } catch (err) {
-    console.warn(
-      JSON.stringify({
-        event: 'stored_file_post_commit_cleanup_failed',
-        retryable: true,
-        operation: context.operation,
-        fileId: context.fileId,
-        organizationId: context.organizationId,
-        storageBackend: context.storageBackend,
-        storageKey: context.storageKey,
-        error: err instanceof Error ? err.message : String(err),
-      })
-    );
+    logStorageCleanupFailure({
+      event: 'stored_file_post_commit_cleanup_failed',
+      operation: context.operation,
+      fileId: context.fileId,
+      organizationId: context.organizationId,
+      storageBackend: context.storageBackend,
+      storageKey: context.storageKey,
+      error: err,
+    });
     return false;
   }
+};
+
+/**
+ * Clears `organizations.logo_url` inside the caller's transaction ONLY when it
+ * currently holds a managed internal logo path (never wipes explicit external URLs).
+ */
+const clearManagedOrganizationLogoUrlIfInternal = async (
+  tx: Prisma.TransactionClient,
+  organizationId: number,
+  actorUserId: number | null
+): Promise<void> => {
+  const org = await tx.organizations.findUnique({
+    where: { id: organizationId },
+    select: { id: true, slug: true, logo_url: true },
+  });
+  if (!org || typeof org.logo_url !== 'string') return;
+  if (!INTERNAL_ORG_LOGO_PATH_PATTERN.test(org.logo_url)) return;
+
+  await tx.organizations.update({
+    where: { id: organizationId },
+    data: {
+      logo_url: null,
+      write_date: new Date(),
+      write_uid: actorUserId,
+    },
+  });
 };
 
 const enforceEntityAuthorizer = async (
@@ -491,25 +554,52 @@ const enforceResourceAuthorizer = async (
   }
 };
 
+const isValidNonNegativeCount = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+/**
+ * Counts references to `storageKey` (optionally scoped to `backendName`) visible
+ * to the supplied Prisma client / RLS context across both active and soft-deleted
+ * `stored_files` rows and legacy `complaint_attachments`.
+ *
+ * Security / RLS note: Because runtime role `cfms_app` is `NOBYPASSRLS`, calling
+ * this inside a tenant or platform_admin RLS context only sees rows visible to
+ * that context (it is NOT a global cross-tenant count). Cross-tenant collisions
+ * are avoided by 192-bit random storage keys. A true global aggregate count
+ * requires a separate approved `SECURITY DEFINER` database migration.
+ */
 export const getFileReferenceCount = async (
   storageKey: string,
-  client: DbClient = prisma
+  client: DbClient = prisma,
+  backendName?: string
 ): Promise<FileReferenceCount> => {
-  const storedFilesCount = await client.stored_files.count({
-    where: { storage_key: storageKey },
-  });
+  const normalizedBackend = backendName?.trim().toLowerCase() || undefined;
+  const storedFilesWhere: Prisma.stored_filesWhereInput = {
+    storage_key: storageKey,
+    ...(normalizedBackend ? { storage_backend: normalizedBackend } : {}),
+  };
+
+  const storedFilesCount = await client.stored_files.count({ where: storedFilesWhere });
   const activeStoredFilesCount = await client.stored_files.count({
-    where: { storage_key: storageKey, deleted_at: null },
+    where: { ...storedFilesWhere, deleted_at: null },
   });
 
-  let legacyAttachmentsCount = 0;
+  if (!isValidNonNegativeCount(storedFilesCount) || !isValidNonNegativeCount(activeStoredFilesCount)) {
+    throw new Error('Unable to establish valid stored_files reference count');
+  }
+
   const attachmentClient = (client as any).complaint_attachments;
-  if (attachmentClient && typeof attachmentClient.count === 'function') {
-    const bareName = path.basename(storageKey);
-    const candidates = bareName !== storageKey ? [storageKey, bareName] : [storageKey];
-    legacyAttachmentsCount = await attachmentClient.count({
-      where: { stored_file_name: { in: candidates } },
-    });
+  if (!attachmentClient || typeof attachmentClient.count !== 'function') {
+    throw new Error('Unable to establish legacy complaint_attachments reference count');
+  }
+
+  const bareName = path.basename(storageKey);
+  const candidates = bareName !== storageKey ? [storageKey, bareName] : [storageKey];
+  const legacyAttachmentsCount = await attachmentClient.count({
+    where: { stored_file_name: { in: candidates } },
+  });
+  if (!isValidNonNegativeCount(legacyAttachmentsCount)) {
+    throw new Error('Unable to establish valid legacy complaint_attachments reference count');
   }
 
   return {
@@ -522,9 +612,10 @@ export const getFileReferenceCount = async (
 
 export const isStorageKeyReferenced = async (
   storageKey: string,
-  client: DbClient = prisma
+  client: DbClient = prisma,
+  backendName?: string
 ): Promise<boolean> => {
-  const counts = await getFileReferenceCount(storageKey, client);
+  const counts = await getFileReferenceCount(storageKey, client, backendName);
   return counts.totalCount > 0;
 };
 
@@ -534,7 +625,8 @@ export const deletePhysicalFileIfUnreferenced = async (
   options: StorageOptions = {},
   backendName?: string
 ): Promise<boolean> => {
-  const stillReferenced = await isStorageKeyReferenced(storageKey, client);
+  if (!isSafeStorageKey(storageKey)) return false;
+  const stillReferenced = await isStorageKeyReferenced(storageKey, client, backendName);
   if (stillReferenced) return false;
   const driver = getStorageDriver(backendName, options);
   return driver.remove(storageKey);
@@ -593,7 +685,17 @@ const storeFileInternal = async (params: {
     });
     return created;
   } catch (err) {
-    await driver.remove(written.storageKey).catch(() => undefined);
+    await driver.remove(written.storageKey).catch((cleanupErr) => {
+      logStorageCleanupFailure({
+        event: 'stored_file_rollback_cleanup_failed',
+        operation: 'create',
+        fileId: null,
+        organizationId: params.organizationId,
+        storageBackend: written.backendName,
+        storageKey: written.storageKey,
+        error: cleanupErr,
+      });
+    });
     if (isUniqueConstraintError(err) && params.cardinality === 'single') {
       throw new ApiError(409, SINGLE_CARDINALITY_CONFLICT_MESSAGE);
     }
@@ -1106,18 +1208,15 @@ export const replaceFile = async (params: {
     });
   } catch (err) {
     await newDriver.remove(written.storageKey).catch((cleanupErr) => {
-      console.warn(
-        JSON.stringify({
-          event: 'stored_file_rollback_cleanup_failed',
-          retryable: true,
-          operation: 'replace',
-          fileId: previous.id,
-          organizationId: previous.organizationId,
-          storageBackend: written.backendName,
-          storageKey: written.storageKey,
-          error: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
-        })
-      );
+      logStorageCleanupFailure({
+        event: 'stored_file_rollback_cleanup_failed',
+        operation: 'replace',
+        fileId: previous.id,
+        organizationId: previous.organizationId,
+        storageBackend: written.backendName,
+        storageKey: written.storageKey,
+        error: cleanupErr,
+      });
     });
     throw err;
   }
@@ -1186,6 +1285,12 @@ export const softDeleteFile = async (params: {
     const mapped = mapStoredFile(row);
     if (params.onBeforeCommit) {
       await params.onBeforeCommit(tx, mapped);
+    } else if (
+      isOrganizationLogoEntity(mapped)
+      && mapped.parentFileId === null
+      && mapped.organizationId !== null
+    ) {
+      await clearManagedOrganizationLogoUrlIfInternal(tx, mapped.organizationId, actorUserId);
     }
     return mapped;
   });
@@ -1195,7 +1300,9 @@ export const restoreFile = async (params: {
   fileId: number;
   actor: FileActorContext;
   expectedEntity?: Partial<FileEntityRef>;
+  storageOptions?: StorageOptions;
   authorize?: FileResourceAuthorizer;
+  onBeforeCommit?: (tx: Prisma.TransactionClient, restored: StoredFileMetadata) => Promise<void>;
 }): Promise<StoredFileMetadata> => {
   const existing = await getFileMetadata(params.fileId, params.actor, params.expectedEntity, {
     includeDeleted: true,
@@ -1212,6 +1319,25 @@ export const restoreFile = async (params: {
 
   try {
     return await prisma.$transaction(async (tx) => {
+      // Lock order: parent (FOR SHARE) -> child (FOR UPDATE) -> organizations (if logo).
+      if (existing.parentFileId !== null) {
+        const parentLocked = await lockParentStoredFileShared(tx, existing.parentFileId);
+        if (!parentLocked) {
+          throw new ApiError(409, RESTORE_PARENT_UNAVAILABLE_MESSAGE);
+        }
+        const activeParent = await tx.stored_files.findFirst({
+          where: {
+            id: existing.parentFileId,
+            organization_id: existing.organizationId,
+            deleted_at: null,
+          },
+          select: { id: true },
+        });
+        if (!activeParent) {
+          throw new ApiError(409, RESTORE_PARENT_UNAVAILABLE_MESSAGE);
+        }
+      }
+
       const current = await readLockedStoredFile(
         tx,
         existing.id,
@@ -1223,6 +1349,32 @@ export const restoreFile = async (params: {
         throw new ApiError(404, NOT_FOUND_MESSAGE);
       }
       if (!current.deletedAt) return current;
+
+      // Guard against the rare case where parentFileId changed before lock acquisition.
+      if (current.parentFileId !== existing.parentFileId && current.parentFileId !== null) {
+        const activeParent = await tx.stored_files.findFirst({
+          where: {
+            id: current.parentFileId,
+            organization_id: current.organizationId,
+            deleted_at: null,
+          },
+          select: { id: true },
+        });
+        if (!activeParent) {
+          throw new ApiError(409, RESTORE_PARENT_UNAVAILABLE_MESSAGE);
+        }
+      }
+
+      let payloadExists: boolean;
+      try {
+        const driver = getStorageDriver(current.storageBackend, params.storageOptions);
+        payloadExists = await driver.exists(current.storageKey);
+      } catch {
+        throw new ApiError(503, RESTORE_STORAGE_UNAVAILABLE_MESSAGE);
+      }
+      if (!payloadExists) {
+        throw new ApiError(409, RESTORE_MISSING_PAYLOAD_MESSAGE);
+      }
 
       if ((current.cardinality === 'single' || isOrganizationLogoEntity(current)) && current.parentFileId === null) {
         const conflictingActive = await tx.stored_files.findFirst({
@@ -1252,7 +1404,37 @@ export const restoreFile = async (params: {
         },
         select: STORED_FILE_SELECT,
       });
-      return mapStoredFile(row);
+      const mapped = mapStoredFile(row);
+
+      if (params.onBeforeCommit) {
+        await params.onBeforeCommit(tx, mapped);
+      } else if (
+        isOrganizationLogoEntity(mapped)
+        && mapped.parentFileId === null
+        && mapped.organizationId !== null
+        && mapped.entityId === mapped.organizationId
+      ) {
+        if (mapped.isPublic) {
+          const org = await tx.organizations.findUnique({
+            where: { id: mapped.organizationId },
+            select: { slug: true },
+          });
+          if (org) {
+            await tx.organizations.update({
+              where: { id: mapped.organizationId },
+              data: {
+                logo_url: buildManagedLogoUrl(org.slug, mapped.checksum),
+                write_date: new Date(),
+                write_uid: actorUserId,
+              },
+            });
+          }
+        } else {
+          await clearManagedOrganizationLogoUrlIfInternal(tx, mapped.organizationId, actorUserId);
+        }
+      }
+
+      return mapped;
     });
   } catch (err) {
     if (isUniqueConstraintError(err)) {

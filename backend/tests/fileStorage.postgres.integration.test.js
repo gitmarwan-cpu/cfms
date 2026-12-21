@@ -777,4 +777,183 @@ describe('Centralized file storage PostgreSQL RLS, audit trigger, and FK integri
     expect(publicLogo).not.toBeNull();
     expect(publicLogo.metadata.id).toBe(uploadedFileId);
   });
+
+  it('serializes purgeDeletedFile/restoreFile, concurrent replaceFile, deleteFile/replaceFile, and replaceFile/softDeleteFile under PostgreSQL FOR UPDATE', async () => {
+    const raceOrg = await createOrganization({ legalName: 'Lock Race Org', slug: `lock-race-${Date.now()}` });
+    const actor = { scope: 'tenant', organizationId: raceOrg.id, userId: userA.id };
+
+    const listDiskKeysFor = (keys) => keys.filter((k) => fs.existsSync(fileStorageService.resolveStoragePath(k)));
+
+    // 1. Concurrent purgeDeletedFile vs restoreFile on a soft-deleted file:
+    //    Either purge wins (row gone, file gone, restore gets 404)
+    //    OR restore wins (row active, file EXISTS, purge gets 409 — active file NEVER deleted).
+    for (let i = 0; i < 6; i += 1) {
+      const f = await runWithRlsContext({ mode: 'tenant', organizationId: raceOrg.id }, () =>
+        fileStorageService.storeFile({
+          actor,
+          entity: { entityType: 'evidence', entityId: 7000 + i, fieldName: 'documents' },
+          file: { buffer: VALID_PNG, originalFilename: `pr-${i}.png`, declaredMimeType: 'image/png' },
+          authorizeEntity: allowAll,
+        })
+      );
+      createdTenantFiles.push({ id: f.id, organizationId: raceOrg.id });
+
+      await runWithRlsContext({ mode: 'tenant', organizationId: raceOrg.id }, () =>
+        fileStorageService.softDeleteFile({ fileId: f.id, actor, authorize: allowAll })
+      );
+
+      const [purgeRes, restoreRes] = await Promise.allSettled([
+        runWithRlsContext({ mode: 'tenant', organizationId: raceOrg.id }, () =>
+          fileStorageService.purgeDeletedFile({ fileId: f.id, actor, authorize: allowAll })
+        ),
+        runWithRlsContext({ mode: 'tenant', organizationId: raceOrg.id }, () =>
+          fileStorageService.restoreFile({ fileId: f.id, actor, authorize: allowAll })
+        ),
+      ]);
+
+      const row = await runWithRlsContext({ mode: 'tenant', organizationId: raceOrg.id }, () =>
+        prisma.stored_files.findUnique({ where: { id: f.id } })
+      );
+      const existsOnDisk = fs.existsSync(fileStorageService.resolveStoragePath(f.storageKey));
+
+      if (row) {
+        // Restore won -> file MUST be active, intact on disk, and purge MUST have failed with 409
+        expect(row.deleted_at).toBeNull();
+        expect(existsOnDisk).toBe(true);
+        expect(restoreRes.status).toBe('fulfilled');
+        expect(purgeRes.status).toBe('rejected');
+        expect(purgeRes.reason).toMatchObject({ statusCode: 409 });
+      } else {
+        // Purge won -> row & disk file removed, and restore MUST have failed with 404
+        expect(existsOnDisk).toBe(false);
+        expect(purgeRes.status).toBe('fulfilled');
+        expect(restoreRes.status).toBe('rejected');
+        expect(restoreRes.reason).toMatchObject({ statusCode: 404 });
+      }
+    }
+
+    // 2. Concurrent replaceFile vs replaceFile: zero orphaned files left on disk
+    const repFile = await runWithRlsContext({ mode: 'tenant', organizationId: raceOrg.id }, () =>
+      fileStorageService.storeFile({
+        actor,
+        entity: { entityType: 'organization', entityId: raceOrg.id, fieldName: 'branding' },
+        file: { buffer: VALID_PNG, originalFilename: 'rep-v0.png', declaredMimeType: 'image/png' },
+        authorizeEntity: allowAll,
+      })
+    );
+    createdTenantFiles.push({ id: repFile.id, organizationId: raceOrg.id });
+
+    const observedKeys = new Set([repFile.storageKey]);
+    const replaceResults = await Promise.all([
+      runWithRlsContext({ mode: 'tenant', organizationId: raceOrg.id }, () =>
+        fileStorageService.replaceFile({
+          existingFileId: repFile.id,
+          actor,
+          file: { buffer: VALID_JPEG, originalFilename: 'rep-a.jpg', declaredMimeType: 'image/jpeg' },
+          authorize: allowAll,
+        })
+      ),
+      runWithRlsContext({ mode: 'tenant', organizationId: raceOrg.id }, () =>
+        fileStorageService.replaceFile({
+          existingFileId: repFile.id,
+          actor,
+          file: { buffer: VALID_PNG, originalFilename: 'rep-b.png', declaredMimeType: 'image/png' },
+          authorize: allowAll,
+        })
+      ),
+    ]);
+    replaceResults.forEach((r) => observedKeys.add(r.storageKey));
+
+    const finalRepRow = await runWithRlsContext({ mode: 'tenant', organizationId: raceOrg.id }, () =>
+      prisma.stored_files.findUnique({ where: { id: repFile.id } })
+    );
+    expect(finalRepRow).not.toBeNull();
+    expect(listDiskKeysFor([...observedKeys])).toEqual([finalRepRow.storage_key]);
+
+    // 3. Concurrent deleteFile vs replaceFile: row is deleted and ZERO observed files remain on disk
+    for (let i = 0; i < 4; i += 1) {
+      const drFile = await runWithRlsContext({ mode: 'tenant', organizationId: raceOrg.id }, () =>
+        fileStorageService.storeFile({
+          actor,
+          entity: { entityType: 'evidence', entityId: 8000 + i, fieldName: 'documents' },
+          file: { buffer: VALID_PNG, originalFilename: `dr-${i}.png`, declaredMimeType: 'image/png' },
+          authorizeEntity: allowAll,
+        })
+      );
+      createdTenantFiles.push({ id: drFile.id, organizationId: raceOrg.id });
+
+      const drKeys = new Set([drFile.storageKey]);
+      const [delRes, repRes] = await Promise.allSettled([
+        runWithRlsContext({ mode: 'tenant', organizationId: raceOrg.id }, () =>
+          fileStorageService.deleteFile({ fileId: drFile.id, actor, authorize: allowAll })
+        ),
+        runWithRlsContext({ mode: 'tenant', organizationId: raceOrg.id }, () =>
+          fileStorageService.replaceFile({
+            existingFileId: drFile.id,
+            actor,
+            file: { buffer: VALID_JPEG, originalFilename: `dr-new-${i}.jpg`, declaredMimeType: 'image/jpeg' },
+            authorize: allowAll,
+          })
+        ),
+      ]);
+
+      expect(delRes.status).toBe('fulfilled');
+      drKeys.add(delRes.value.storageKey);
+      if (repRes.status === 'fulfilled') {
+        drKeys.add(repRes.value.storageKey);
+      } else {
+        expect(repRes.reason).toMatchObject({ statusCode: 404 });
+      }
+
+      const afterDrRow = await runWithRlsContext({ mode: 'tenant', organizationId: raceOrg.id }, () =>
+        prisma.stored_files.findUnique({ where: { id: drFile.id } })
+      );
+      expect(afterDrRow).toBeNull();
+      expect(listDiskKeysFor([...drKeys])).toEqual([]);
+    }
+
+    // 4. Concurrent replaceFile vs softDeleteFile: if softDeleteFile wins, replaceFile rejects (404)
+    //    and the soft-deleted restorable file remains intact on disk.
+    for (let i = 0; i < 4; i += 1) {
+      const sdFile = await runWithRlsContext({ mode: 'tenant', organizationId: raceOrg.id }, () =>
+        fileStorageService.storeFile({
+          actor,
+          entity: { entityType: 'evidence', entityId: 9000 + i, fieldName: 'documents' },
+          file: { buffer: VALID_PNG, originalFilename: `sd-${i}.png`, declaredMimeType: 'image/png' },
+          authorizeEntity: allowAll,
+        })
+      );
+      createdTenantFiles.push({ id: sdFile.id, organizationId: raceOrg.id });
+
+      const [sdRes, sdRepRes] = await Promise.allSettled([
+        runWithRlsContext({ mode: 'tenant', organizationId: raceOrg.id }, () =>
+          fileStorageService.softDeleteFile({ fileId: sdFile.id, actor, authorize: allowAll })
+        ),
+        runWithRlsContext({ mode: 'tenant', organizationId: raceOrg.id }, () =>
+          fileStorageService.replaceFile({
+            existingFileId: sdFile.id,
+            actor,
+            file: { buffer: VALID_JPEG, originalFilename: `sd-new-${i}.jpg`, declaredMimeType: 'image/jpeg' },
+            authorize: allowAll,
+          })
+        ),
+      ]);
+
+      expect(sdRes.status).toBe('fulfilled');
+      const afterSdRow = await runWithRlsContext({ mode: 'tenant', organizationId: raceOrg.id }, () =>
+        prisma.stored_files.findUnique({ where: { id: sdFile.id } })
+      );
+      expect(afterSdRow).not.toBeNull();
+      expect(afterSdRow.deleted_at).not.toBeNull();
+      expect(fs.existsSync(fileStorageService.resolveStoragePath(afterSdRow.storage_key))).toBe(true);
+
+      if (sdRepRes.status === 'fulfilled') {
+        expect(afterSdRow.storage_key).toBe(sdRepRes.value.storageKey);
+        expect(fs.existsSync(fileStorageService.resolveStoragePath(sdFile.storageKey))).toBe(false);
+      } else {
+        expect(sdRepRes.reason).toMatchObject({ statusCode: 404 });
+        expect(afterSdRow.storage_key).toBe(sdFile.storageKey);
+      }
+    }
+  });
 });

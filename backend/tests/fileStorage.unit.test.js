@@ -13,6 +13,8 @@ let forceNextCreateFail = false;
 let forceNextCreateUniqueError = false;
 let forceNextUpdateUniqueError = false;
 let forceNextOrgUpdateFail = false;
+let nextBeforeLockHook = null;
+const lockQueries = [];
 
 const allowAll = () => true;
 
@@ -165,16 +167,66 @@ const mockPrisma = {
       return { ...updated };
     }),
   },
+  $queryRaw: jest.fn(async (strings, ...values) => {
+    const sql = Array.isArray(strings) ? strings.join('?') : String(strings);
+    if (/SELECT\s+id\s+FROM\s+stored_files\s+WHERE\s+id\s*=\s*\?\s+FOR\s+UPDATE/i.test(sql)) {
+      const targetId = values[0];
+      lockQueries.push({ sql, targetId });
+      if (typeof nextBeforeLockHook === 'function') {
+        const hook = nextBeforeLockHook;
+        nextBeforeLockHook = null;
+        await hook(targetId);
+      }
+      const row = mockStoredFilesRows.get(targetId);
+      return row ? [{ id: row.id }] : [];
+    }
+    throw new Error(`Unexpected $queryRaw SQL in mock: ${sql}`);
+  }),
   $transaction: jest.fn(async (cb) => {
-    const snapshot = new Map([...mockStoredFilesRows.entries()].map(([k, v]) => [k, { ...v }]));
-    const orgSnapshot = new Map([...mockOrganizations.entries()].map(([k, v]) => [k, { ...v }]));
+    let txWrote = false;
+    let snapshot = new Map([...mockStoredFilesRows.entries()].map(([k, v]) => [k, { ...v }]));
+    let orgSnapshot = new Map([...mockOrganizations.entries()].map(([k, v]) => [k, { ...v }]));
+    const markWrite = () => {
+      if (!txWrote) {
+        snapshot = new Map([...mockStoredFilesRows.entries()].map(([k, v]) => [k, { ...v }]));
+        orgSnapshot = new Map([...mockOrganizations.entries()].map(([k, v]) => [k, { ...v }]));
+        txWrote = true;
+      }
+    };
+    const tx = {
+      ...mockPrisma,
+      stored_files: {
+        ...mockPrisma.stored_files,
+        create: async (args) => {
+          markWrite();
+          return mockPrisma.stored_files.create(args);
+        },
+        update: async (args) => {
+          markWrite();
+          return mockPrisma.stored_files.update(args);
+        },
+        delete: async (args) => {
+          markWrite();
+          return mockPrisma.stored_files.delete(args);
+        },
+      },
+      organizations: {
+        ...mockPrisma.organizations,
+        update: async (args) => {
+          markWrite();
+          return mockPrisma.organizations.update(args);
+        },
+      },
+    };
     try {
-      return await cb(mockPrisma);
+      return await cb(tx);
     } catch (err) {
-      mockStoredFilesRows.clear();
-      snapshot.forEach((v, k) => mockStoredFilesRows.set(k, v));
-      mockOrganizations.clear();
-      orgSnapshot.forEach((v, k) => mockOrganizations.set(k, v));
+      if (txWrote) {
+        mockStoredFilesRows.clear();
+        snapshot.forEach((v, k) => mockStoredFilesRows.set(k, v));
+        mockOrganizations.clear();
+        orgSnapshot.forEach((v, k) => mockOrganizations.set(k, v));
+      }
       throw err;
     }
   }),
@@ -215,6 +267,8 @@ beforeEach(() => {
   forceNextCreateUniqueError = false;
   forceNextUpdateUniqueError = false;
   forceNextOrgUpdateFail = false;
+  nextBeforeLockHook = null;
+  lockQueries.length = 0;
   process.env.CFMS_STORAGE_ROOT = storageRoot;
   delete process.env.CFMS_UPLOAD_DIR;
   jest.clearAllMocks();
@@ -1042,5 +1096,277 @@ describe('Platform-wide ir.attachment foundation capabilities', () => {
     await expect(
       fileStorageService.restoreFile({ fileId: v1.id, actor, authorize: allowAll })
     ).rejects.toMatchObject({ statusCode: 409 });
+  });
+});
+
+describe('File storage concurrency races (Phase 1)', () => {
+  const listStorageFiles = () =>
+    fs.readdirSync(storageRoot, { recursive: true })
+      .filter((entry) => typeof entry === 'string' && /\.(png|jpg|webp|pdf)$/i.test(entry))
+      .map((entry) => entry.replace(/\\/g, '/'))
+      .sort();
+
+  it('prevents purgeDeletedFile from deleting a file restored concurrently before lock acquisition', async () => {
+    const actor = { scope: 'tenant', organizationId: 1, userId: 50 };
+    const created = await fileStorageService.storeFile({
+      actor,
+      entity: { entityType: 'evidence', entityId: 501, fieldName: 'documents' },
+      file: { buffer: VALID_PNG, originalFilename: 'restorable.png', declaredMimeType: 'image/png' },
+      authorizeEntity: allowAll,
+    });
+    const physicalPath = fileStorageService.resolveStoragePath(created.storageKey);
+
+    await fileStorageService.softDeleteFile({ fileId: created.id, actor, authorize: allowAll });
+
+    // Simulate restoreFile committing right after purgeDeletedFile's pre-check and before FOR UPDATE
+    nextBeforeLockHook = async (id) => {
+      const row = mockStoredFilesRows.get(id);
+      mockStoredFilesRows.set(id, { ...row, deleted_at: null, deleted_uid: null });
+    };
+
+    await expect(
+      fileStorageService.purgeDeletedFile({ fileId: created.id, actor, authorize: allowAll })
+    ).rejects.toMatchObject({ statusCode: 409 });
+
+    expect(lockQueries.some((q) => q.targetId === created.id)).toBe(true);
+    expect(mockStoredFilesRows.has(created.id)).toBe(true);
+    expect(mockStoredFilesRows.get(created.id).deleted_at).toBeNull();
+    expect(fs.existsSync(physicalPath)).toBe(true);
+  });
+
+  it('prevents replaceFile from overwriting a soft-deleted row and cleans up the uncommitted new file', async () => {
+    const actor = { scope: 'tenant', organizationId: 1, userId: 50 };
+    const created = await fileStorageService.storeFile({
+      actor,
+      entity: { entityType: 'organization', entityId: 1, fieldName: 'logo' },
+      file: { buffer: VALID_PNG, originalFilename: 'logo-v1.png', declaredMimeType: 'image/png' },
+      authorizeEntity: allowAll,
+    });
+    const originalPath = fileStorageService.resolveStoragePath(created.storageKey);
+    const filesBeforeReplace = listStorageFiles();
+
+    // Simulate softDeleteFile committing right after replaceFile writes the new file and before FOR UPDATE
+    nextBeforeLockHook = async (id) => {
+      const row = mockStoredFilesRows.get(id);
+      mockStoredFilesRows.set(id, { ...row, deleted_at: new Date(), deleted_uid: 77 });
+    };
+
+    await expect(
+      fileStorageService.replaceFile({
+        existingFileId: created.id,
+        actor,
+        file: { buffer: VALID_JPEG, originalFilename: 'logo-v2.jpg', declaredMimeType: 'image/jpeg' },
+        authorize: allowAll,
+      })
+    ).rejects.toMatchObject({ statusCode: 404 });
+
+    // Previous restorable file and metadata remain untouched; uncommitted new file was removed
+    expect(mockStoredFilesRows.get(created.id).storage_key).toBe(created.storageKey);
+    expect(mockStoredFilesRows.get(created.id).deleted_at).not.toBeNull();
+    expect(fs.existsSync(originalPath)).toBe(true);
+    expect(listStorageFiles()).toEqual(filesBeforeReplace);
+  });
+
+  it('uses the locked actual previous storage_key and storage_backend during concurrent replaceFile', async () => {
+    const actor = { scope: 'tenant', organizationId: 1, userId: 50 };
+    const v1 = await fileStorageService.storeFile({
+      actor,
+      entity: { entityType: 'organization', entityId: 1, fieldName: 'logo' },
+      file: { buffer: VALID_PNG, originalFilename: 'v1.png', declaredMimeType: 'image/png' },
+      authorizeEntity: allowAll,
+    });
+    const v1Path = fileStorageService.resolveStoragePath(v1.storageKey);
+
+    // Register a fake secondary backend to confirm actual previous storage_backend is used for cleanup
+    const removedKeysByBackend = [];
+    const customBackendName = 'mock_prev_backend';
+    const customDriver = {
+      backendName: customBackendName,
+      ensureReady: async () => storageRoot,
+      write: async (buf, mime) => fileStorageService.getStorageDriver('local').write(buf, mime),
+      read: async (k) => fileStorageService.getStorageDriver('local').read(k),
+      resolveLocalPath: async (k) => fileStorageService.getStorageDriver('local').resolveLocalPath(k),
+      exists: async (k) => fileStorageService.getStorageDriver('local').exists(k),
+      remove: async (k) => {
+        removedKeysByBackend.push({ backend: customBackendName, key: k });
+        return fileStorageService.unlinkPhysicalFile(k);
+      },
+    };
+    fileStorageService.registerStorageDriver(customBackendName, () => customDriver);
+
+    // Write a simulated intermediate file (v2) committed by another replaceFile before lock acquisition
+    const v2Written = await fileStorageService.writeBinaryToStorage(VALID_WEBP, 'image/webp');
+    const v2Path = fileStorageService.resolveStoragePath(v2Written.storageKey);
+
+    let seenPreviousInHook = null;
+    nextBeforeLockHook = async (id) => {
+      const row = mockStoredFilesRows.get(id);
+      mockStoredFilesRows.set(id, {
+        ...row,
+        storage_backend: customBackendName,
+        storage_key: v2Written.storageKey,
+        checksum: v2Written.checksum,
+        mime_type: 'image/webp',
+        file_size: v2Written.fileSize,
+      });
+      await fileStorageService.unlinkPhysicalFile(v1.storageKey);
+    };
+
+    const v3 = await fileStorageService.replaceFile({
+      existingFileId: v1.id,
+      actor,
+      file: { buffer: VALID_JPEG, originalFilename: 'v3.jpg', declaredMimeType: 'image/jpeg' },
+      backendName: 'local',
+      authorize: allowAll,
+      onBeforeCommit: async (_tx, _updated, previous) => {
+        seenPreviousInHook = previous;
+      },
+    });
+    const v3Path = fileStorageService.resolveStoragePath(v3.storageKey);
+
+    expect(seenPreviousInHook.storageKey).toBe(v2Written.storageKey);
+    expect(seenPreviousInHook.storageBackend).toBe(customBackendName);
+    expect(removedKeysByBackend).toEqual([{ backend: customBackendName, key: v2Written.storageKey }]);
+    expect(fs.existsSync(v1Path)).toBe(false);
+    expect(fs.existsSync(v2Path)).toBe(false);
+    expect(fs.existsSync(v3Path)).toBe(true);
+    expect(mockStoredFilesRows.get(v1.id).storage_key).toBe(v3.storageKey);
+  });
+
+  it('deletes the actual locked storage_key when replaceFile commits right before deleteFile acquires the lock', async () => {
+    const actor = { scope: 'tenant', organizationId: 1, userId: 50 };
+    const v1 = await fileStorageService.storeFile({
+      actor,
+      entity: { entityType: 'evidence', entityId: 601, fieldName: 'documents' },
+      file: { buffer: VALID_PNG, originalFilename: 'v1.png', declaredMimeType: 'image/png' },
+      authorizeEntity: allowAll,
+    });
+    const v1Path = fileStorageService.resolveStoragePath(v1.storageKey);
+
+    // Simulate replaceFile committing v1 -> v2 right before deleteFile locks the row
+    const v2Written = await fileStorageService.writeBinaryToStorage(VALID_JPEG, 'image/jpeg');
+    const v2Path = fileStorageService.resolveStoragePath(v2Written.storageKey);
+    nextBeforeLockHook = async (id) => {
+      const row = mockStoredFilesRows.get(id);
+      mockStoredFilesRows.set(id, {
+        ...row,
+        storage_key: v2Written.storageKey,
+        checksum: v2Written.checksum,
+        mime_type: 'image/jpeg',
+        file_size: v2Written.fileSize,
+      });
+      await fileStorageService.unlinkPhysicalFile(v1.storageKey);
+    };
+
+    const deleted = await fileStorageService.deleteFile({
+      fileId: v1.id,
+      actor,
+      authorize: allowAll,
+    });
+
+    expect(deleted.storageKey).toBe(v2Written.storageKey);
+    expect(mockStoredFilesRows.has(v1.id)).toBe(false);
+    expect(fs.existsSync(v1Path)).toBe(false);
+    expect(fs.existsSync(v2Path)).toBe(false);
+  });
+
+  it('cleans up the uncommitted new file when deleteFile removes the row before replaceFile acquires the lock', async () => {
+    const actor = { scope: 'tenant', organizationId: 1, userId: 50 };
+    const v1 = await fileStorageService.storeFile({
+      actor,
+      entity: { entityType: 'evidence', entityId: 602, fieldName: 'documents' },
+      file: { buffer: VALID_PNG, originalFilename: 'v1.png', declaredMimeType: 'image/png' },
+      authorizeEntity: allowAll,
+    });
+    const filesBefore = listStorageFiles().filter((f) => f !== v1.storageKey);
+
+    // Simulate deleteFile committing right before replaceFile acquires the row lock
+    nextBeforeLockHook = async (id) => {
+      mockStoredFilesRows.delete(id);
+      await fileStorageService.unlinkPhysicalFile(v1.storageKey);
+    };
+
+    await expect(
+      fileStorageService.replaceFile({
+        existingFileId: v1.id,
+        actor,
+        file: { buffer: VALID_JPEG, originalFilename: 'orphan-check.jpg', declaredMimeType: 'image/jpeg' },
+        authorize: allowAll,
+      })
+    ).rejects.toMatchObject({ statusCode: 404 });
+
+    expect(mockStoredFilesRows.has(v1.id)).toBe(false);
+    expect(listStorageFiles()).toEqual(filesBefore);
+  });
+
+  it('logs a structured retryable warning without failing committed deleteFile or replaceFile when post-commit cleanup throws', async () => {
+    const actor = { scope: 'tenant', organizationId: 1, userId: 50 };
+    const failingBackend = 'mock_cleanup_throw';
+    fileStorageService.registerStorageDriver(failingBackend, () => ({
+      backendName: failingBackend,
+      ensureReady: async () => storageRoot,
+      write: async (buf, mime) => {
+        const res = await fileStorageService.getStorageDriver('local').write(buf, mime);
+        return { ...res, backendName: failingBackend };
+      },
+      read: async (k) => fileStorageService.getStorageDriver('local').read(k),
+      resolveLocalPath: async (k) => fileStorageService.getStorageDriver('local').resolveLocalPath(k),
+      exists: async (k) => fileStorageService.getStorageDriver('local').exists(k),
+      remove: async () => {
+        throw new Error('simulated post-commit unlink failure');
+      },
+    }));
+
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const f1 = await fileStorageService.storeFile({
+        actor,
+        entity: { entityType: 'evidence', entityId: 603, fieldName: 'documents' },
+        file: { buffer: VALID_PNG, originalFilename: 'v1.png', declaredMimeType: 'image/png' },
+        backendName: failingBackend,
+        authorizeEntity: allowAll,
+      });
+
+      const replaced = await fileStorageService.replaceFile({
+        existingFileId: f1.id,
+        actor,
+        file: { buffer: VALID_JPEG, originalFilename: 'v2.jpg', declaredMimeType: 'image/jpeg' },
+        backendName: failingBackend,
+        authorize: allowAll,
+      });
+      expect(replaced.id).toBe(f1.id);
+      expect(replaced.storageKey).not.toBe(f1.storageKey);
+
+      const deleted = await fileStorageService.deleteFile({
+        fileId: f1.id,
+        actor,
+        authorize: allowAll,
+      });
+      expect(deleted.storageKey).toBe(replaced.storageKey);
+      expect(mockStoredFilesRows.has(f1.id)).toBe(false);
+
+      const warnings = warnSpy.mock.calls.map(([msg]) => JSON.parse(msg));
+      expect(warnings).toHaveLength(2);
+      expect(warnings[0]).toMatchObject({
+        event: 'stored_file_post_commit_cleanup_failed',
+        retryable: true,
+        operation: 'replace',
+        fileId: f1.id,
+        organizationId: 1,
+        storageBackend: failingBackend,
+        storageKey: f1.storageKey,
+      });
+      expect(warnings[1]).toMatchObject({
+        event: 'stored_file_post_commit_cleanup_failed',
+        retryable: true,
+        operation: 'delete',
+        fileId: f1.id,
+        organizationId: 1,
+        storageBackend: failingBackend,
+        storageKey: replaced.storageKey,
+      });
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

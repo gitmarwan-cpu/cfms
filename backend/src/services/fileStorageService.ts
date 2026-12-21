@@ -404,6 +404,65 @@ const SINGLE_CARDINALITY_CONFLICT_MESSAGE = 'يوجد ملف نشط بالفعل
 const RESTORE_CONFLICT_MESSAGE = 'لا يمكن استعادة الملف لوجود ملف نشط آخر مرتبط بنفس الحقل';
 const PARENT_HAS_VARIANTS_MESSAGE = 'لا يمكن الحذف النهائي للملف قبل حذف جميع النسخ المشتقة المرتبطة به';
 
+const ACTIVE_FILE_PURGE_CONFLICT_MESSAGE = 'لا يمكن الحذف النهائي لملف نشط؛ يجب حذفه منطقياً أولاً';
+
+const lockStoredFileRow = async (
+  tx: Prisma.TransactionClient,
+  fileId: number
+): Promise<boolean> => {
+  const rows = await tx.$queryRaw<Array<{ id: number }>>`
+    SELECT id FROM stored_files WHERE id = ${fileId} FOR UPDATE
+  `;
+  return Array.isArray(rows) && rows.length > 0;
+};
+
+const readLockedStoredFile = async (
+  tx: Prisma.TransactionClient,
+  fileId: number,
+  actor: FileActorContext,
+  expectedEntity?: Partial<FileEntityRef>,
+  options: { includeDeleted?: boolean } = {}
+): Promise<StoredFileMetadata | null> => {
+  const locked = await lockStoredFileRow(tx, fileId);
+  if (!locked) return null;
+
+  const where = buildTenantOrPlatformWhere(fileId, actor, expectedEntity, options);
+  const row = await tx.stored_files.findFirst({ where, select: STORED_FILE_SELECT });
+  return row ? mapStoredFile(row) : null;
+};
+
+const cleanupPhysicalFileAfterCommit = async (context: {
+  operation: 'replace' | 'delete' | 'purge';
+  fileId: number;
+  organizationId: number | null;
+  storageKey: string;
+  storageBackend: string;
+  storageOptions?: StorageOptions;
+}): Promise<boolean> => {
+  try {
+    return await deletePhysicalFileIfUnreferenced(
+      context.storageKey,
+      prisma,
+      context.storageOptions,
+      context.storageBackend
+    );
+  } catch (err) {
+    console.warn(
+      JSON.stringify({
+        event: 'stored_file_post_commit_cleanup_failed',
+        retryable: true,
+        operation: context.operation,
+        fileId: context.fileId,
+        organizationId: context.organizationId,
+        storageBackend: context.storageBackend,
+        storageKey: context.storageKey,
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
+    return false;
+  }
+};
+
 const enforceEntityAuthorizer = async (
   context: FileEntityAuthorizationContext,
   actor: FileActorContext,
@@ -1010,11 +1069,22 @@ export const replaceFile = async (params: {
   const newDriver = getStorageDriver(params.backendName ?? previous.storageBackend, params.storageOptions);
   const written = await newDriver.write(validated.buffer, validated.mimeType);
 
-  let updated: StoredFileMetadata;
+  let committed: { updated: StoredFileMetadata; previous: StoredFileMetadata };
   try {
-    updated = await prisma.$transaction(async (tx) => {
+    committed = await prisma.$transaction(async (tx) => {
+      const currentPrevious = await readLockedStoredFile(
+        tx,
+        previous.id,
+        params.actor,
+        params.expectedEntity,
+        { includeDeleted: false }
+      );
+      if (!currentPrevious) {
+        throw new ApiError(404, NOT_FOUND_MESSAGE);
+      }
+
       const row = await tx.stored_files.update({
-        where: { id: previous.id },
+        where: { id: currentPrevious.id },
         data: {
           storage_backend: written.backendName,
           storage_key: written.storageKey,
@@ -1030,25 +1100,43 @@ export const replaceFile = async (params: {
       });
       const mapped = mapStoredFile(row);
       if (params.onBeforeCommit) {
-        await params.onBeforeCommit(tx, mapped, previous);
+        await params.onBeforeCommit(tx, mapped, currentPrevious);
       }
-      return mapped;
+      return { updated: mapped, previous: currentPrevious };
     });
   } catch (err) {
-    await newDriver.remove(written.storageKey).catch(() => undefined);
+    await newDriver.remove(written.storageKey).catch((cleanupErr) => {
+      console.warn(
+        JSON.stringify({
+          event: 'stored_file_rollback_cleanup_failed',
+          retryable: true,
+          operation: 'replace',
+          fileId: previous.id,
+          organizationId: previous.organizationId,
+          storageBackend: written.backendName,
+          storageKey: written.storageKey,
+          error: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
+        })
+      );
+    });
     throw err;
   }
 
-  if (previous.storageKey !== updated.storageKey || previous.storageBackend !== updated.storageBackend) {
-    await deletePhysicalFileIfUnreferenced(
-      previous.storageKey,
-      prisma,
-      params.storageOptions,
-      previous.storageBackend
-    );
+  if (
+    committed.previous.storageKey !== committed.updated.storageKey
+    || committed.previous.storageBackend !== committed.updated.storageBackend
+  ) {
+    await cleanupPhysicalFileAfterCommit({
+      operation: 'replace',
+      fileId: committed.updated.id,
+      organizationId: committed.updated.organizationId,
+      storageKey: committed.previous.storageKey,
+      storageBackend: committed.previous.storageBackend,
+      storageOptions: params.storageOptions,
+    });
   }
 
-  return updated;
+  return committed.updated;
 };
 
 /**
@@ -1073,9 +1161,20 @@ export const softDeleteFile = async (params: {
   }
 
   return prisma.$transaction(async (tx) => {
+    const current = await readLockedStoredFile(
+      tx,
+      existing.id,
+      params.actor,
+      params.expectedEntity,
+      { includeDeleted: false }
+    );
+    if (!current) {
+      throw new ApiError(404, NOT_FOUND_MESSAGE);
+    }
+
     const now = new Date();
     const row = await tx.stored_files.update({
-      where: { id: existing.id },
+      where: { id: current.id },
       data: {
         deleted_at: now,
         deleted_uid: actorUserId,
@@ -1112,17 +1211,29 @@ export const restoreFile = async (params: {
   }
 
   try {
-    const row = await prisma.$transaction(async (tx) => {
-      if ((existing.cardinality === 'single' || isOrganizationLogoEntity(existing)) && existing.parentFileId === null) {
+    return await prisma.$transaction(async (tx) => {
+      const current = await readLockedStoredFile(
+        tx,
+        existing.id,
+        params.actor,
+        params.expectedEntity,
+        { includeDeleted: true }
+      );
+      if (!current) {
+        throw new ApiError(404, NOT_FOUND_MESSAGE);
+      }
+      if (!current.deletedAt) return current;
+
+      if ((current.cardinality === 'single' || isOrganizationLogoEntity(current)) && current.parentFileId === null) {
         const conflictingActive = await tx.stored_files.findFirst({
           where: {
-            organization_id: existing.organizationId,
-            entity_type: existing.entityType,
-            entity_id: existing.entityId,
-            field_name: existing.fieldName,
+            organization_id: current.organizationId,
+            entity_type: current.entityType,
+            entity_id: current.entityId,
+            field_name: current.fieldName,
             deleted_at: null,
             parent_file_id: null,
-            id: { not: existing.id },
+            id: { not: current.id },
           },
           select: { id: true },
         });
@@ -1131,8 +1242,8 @@ export const restoreFile = async (params: {
         }
       }
 
-      return tx.stored_files.update({
-        where: { id: existing.id },
+      const row = await tx.stored_files.update({
+        where: { id: current.id },
         data: {
           deleted_at: null,
           deleted_uid: null,
@@ -1141,14 +1252,81 @@ export const restoreFile = async (params: {
         },
         select: STORED_FILE_SELECT,
       });
+      return mapStoredFile(row);
     });
-    return mapStoredFile(row);
   } catch (err) {
     if (isUniqueConstraintError(err)) {
       throw new ApiError(409, RESTORE_CONFLICT_MESSAGE);
     }
     throw err;
   }
+};
+
+const deleteFileInternal = async (
+  params: {
+    fileId: number;
+    actor: FileActorContext;
+    expectedEntity?: Partial<FileEntityRef>;
+    includeDeleted?: boolean;
+    storageOptions?: StorageOptions;
+    authorize?: FileResourceAuthorizer;
+    onBeforeCommit?: (tx: Prisma.TransactionClient, deleted: StoredFileMetadata) => Promise<void>;
+  },
+  options: { requireSoftDeleted?: boolean } = {}
+): Promise<StoredFileMetadata> => {
+  const existing = await getFileMetadata(params.fileId, params.actor, params.expectedEntity, {
+    includeDeleted: params.includeDeleted,
+    authorize: params.authorize,
+  });
+  if (options.requireSoftDeleted && !existing.deletedAt) {
+    throw new ApiError(409, ACTIVE_FILE_PURGE_CONFLICT_MESSAGE);
+  }
+
+  let deleted: StoredFileMetadata;
+  try {
+    deleted = await prisma.$transaction(async (tx) => {
+      const current = await readLockedStoredFile(
+        tx,
+        existing.id,
+        params.actor,
+        params.expectedEntity,
+        { includeDeleted: params.includeDeleted }
+      );
+      if (!current) {
+        throw new ApiError(404, NOT_FOUND_MESSAGE);
+      }
+      if (options.requireSoftDeleted && !current.deletedAt) {
+        throw new ApiError(409, ACTIVE_FILE_PURGE_CONFLICT_MESSAGE);
+      }
+
+      const variantCount = await tx.stored_files.count({
+        where: { parent_file_id: current.id },
+      });
+      if (variantCount > 0) {
+        throw new ApiError(409, PARENT_HAS_VARIANTS_MESSAGE);
+      }
+      if (params.onBeforeCommit) {
+        await params.onBeforeCommit(tx, current);
+      }
+      await tx.stored_files.delete({ where: { id: current.id } });
+      return current;
+    });
+  } catch (err) {
+    if (isForeignKeyConstraintError(err)) {
+      throw new ApiError(409, PARENT_HAS_VARIANTS_MESSAGE);
+    }
+    throw err;
+  }
+
+  await cleanupPhysicalFileAfterCommit({
+    operation: options.requireSoftDeleted ? 'purge' : 'delete',
+    fileId: deleted.id,
+    organizationId: deleted.organizationId,
+    storageKey: deleted.storageKey,
+    storageBackend: deleted.storageBackend,
+    storageOptions: params.storageOptions,
+  });
+  return deleted;
 };
 
 /**
@@ -1165,43 +1343,11 @@ export const deleteFile = async (params: {
   storageOptions?: StorageOptions;
   authorize?: FileResourceAuthorizer;
   onBeforeCommit?: (tx: Prisma.TransactionClient, deleted: StoredFileMetadata) => Promise<void>;
-}): Promise<StoredFileMetadata> => {
-  const existing = await getFileMetadata(params.fileId, params.actor, params.expectedEntity, {
-    includeDeleted: params.includeDeleted,
-    authorize: params.authorize,
-  });
-
-  try {
-    await prisma.$transaction(async (tx) => {
-      const variantCount = await tx.stored_files.count({
-        where: { parent_file_id: existing.id },
-      });
-      if (variantCount > 0) {
-        throw new ApiError(409, PARENT_HAS_VARIANTS_MESSAGE);
-      }
-      if (params.onBeforeCommit) {
-        await params.onBeforeCommit(tx, existing);
-      }
-      await tx.stored_files.delete({ where: { id: existing.id } });
-    });
-  } catch (err) {
-    if (isForeignKeyConstraintError(err)) {
-      throw new ApiError(409, PARENT_HAS_VARIANTS_MESSAGE);
-    }
-    throw err;
-  }
-
-  await deletePhysicalFileIfUnreferenced(
-    existing.storageKey,
-    prisma,
-    params.storageOptions,
-    existing.storageBackend
-  );
-  return existing;
-};
+}): Promise<StoredFileMetadata> => deleteFileInternal(params, { requireSoftDeleted: false });
 
 /**
  * Permanently purges a logically deleted file (and refuses to purge active files).
+ * Re-validates `deleted_at IS NOT NULL` under row lock inside the transaction.
  * Physical cleanup still checks reference counts first.
  */
 export const purgeDeletedFile = async (params: {
@@ -1210,16 +1356,11 @@ export const purgeDeletedFile = async (params: {
   expectedEntity?: Partial<FileEntityRef>;
   storageOptions?: StorageOptions;
   authorize?: FileResourceAuthorizer;
-}): Promise<StoredFileMetadata> => {
-  const existing = await getFileMetadata(params.fileId, params.actor, params.expectedEntity, {
-    includeDeleted: true,
-    authorize: params.authorize,
-  });
-  if (!existing.deletedAt) {
-    throw new ApiError(409, 'لا يمكن الحذف النهائي لملف نشط؛ يجب حذفه منطقياً أولاً');
-  }
-  return deleteFile({
-    ...params,
-    includeDeleted: true,
-  });
-};
+}): Promise<StoredFileMetadata> =>
+  deleteFileInternal(
+    {
+      ...params,
+      includeDeleted: true,
+    },
+    { requireSoftDeleted: true }
+  );

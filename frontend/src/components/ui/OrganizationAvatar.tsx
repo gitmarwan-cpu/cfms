@@ -15,12 +15,10 @@ export interface OrganizationAvatarProps {
 const SIZE_CONFIG = {
   sm: {
     container: 'h-8 w-8 text-[11px]',
-    pixels: 32,
     icon: 15,
   },
   md: {
     container: 'h-9 w-9 text-xs',
-    pixels: 36,
     icon: 16,
   },
 } as const;
@@ -28,8 +26,10 @@ const SIZE_CONFIG = {
 /**
  * Displays an organization's logo inside a fixed-size square container with
  * automatic fallback to initials (or Building2 icon when the name is empty).
- * Uses `object-cover` with explicit dimensions to prevent distortion and layout
- * shift, neutral token-based fallback colors, and zero brand-altering filters.
+ * Uses `object-contain` with container-only sizing so logos of any aspect
+ * ratio render completely without cropping, distortion, or layout shift, with
+ * neutral token-based fallback colors and a light backdrop for transparent
+ * logos in both light and dark modes.
  * Error state is keyed to the resolved URL so switching organizations or saving
  * a new logo always attempts to load the updated asset.
  */
@@ -63,10 +63,8 @@ export default function OrganizationAvatar({
           key={resolvedUrl}
           src={resolvedUrl!}
           alt=""
-          width={config.pixels}
-          height={config.pixels}
           decoding="async"
-          className="block h-full w-full object-cover"
+          className="block h-full w-full object-contain"
           onError={() => setFailedUrl(resolvedUrl)}
         />
       ) : initials ? (
